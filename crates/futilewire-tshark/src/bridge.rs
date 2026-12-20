@@ -176,9 +176,9 @@ impl TsharkBridge {
             if token.is_empty() {
                 continue;
             }
-            let frame = token.parse::<u32>().map_err(|err| {
-                TsharkError::ParseError(format!("无法解析帧号 {token:?}：{err}"))
-            })?;
+            let frame = token
+                .parse::<u32>()
+                .map_err(|err| TsharkError::ParseError(format!("无法解析帧号 {token:?}：{err}")))?;
             frames.push(frame);
         }
         Ok(frames)

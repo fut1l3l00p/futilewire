@@ -1,5 +1,7 @@
 //! Default clue discovery (flags, credentials, uploads) and custom regex search.
 
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -83,15 +85,22 @@ fn stream_might_be_ftp(index: &CaptureIndex, stream: &crate::model::StreamSummar
     if stream.src_port == 21 || stream.dst_port == 21 {
         return true;
     }
-    index
-        .packets_for_stream(stream.id)
-        .iter()
-        .any(|&idx| {
-            index
-                .packets
-                .get(idx as usize)
-                .is_some_and(|p| (p.proto_flags & proto::FTP) != 0)
-        })
+    index.packets_for_stream(stream.id).iter().any(|&idx| {
+        index
+            .packets
+            .get(idx as usize)
+            .is_some_and(|p| (p.proto_flags & proto::FTP) != 0)
+    })
+}
+
+/// Values that are empty or consist solely of parameter separators do not
+/// represent real credentials/tokens.
+fn is_blank_or_separator_value(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.is_empty()
+        || trimmed
+            .chars()
+            .all(|c| c.is_whitespace() || matches!(c, '&' | '/' | ';' | '?' | '=' | ',' | ':'))
 }
 
 fn push_flag_matches(
@@ -99,6 +108,7 @@ fn push_flag_matches(
     text: &str,
     source: &str,
     stream_id: Option<u32>,
+    frame_number: Option<u32>,
     out: &mut Vec<ClueHit>,
     max_hits: usize,
 ) {
@@ -109,7 +119,7 @@ fn push_flag_matches(
         out.push(ClueHit {
             kind: ClueKind::Flag,
             stream_id,
-            frame_number: None,
+            frame_number,
             source: source.to_string(),
             matched: m.as_str().to_string(),
             snippet: snippet_around(text, m.start(), m.end()),
@@ -129,8 +139,8 @@ pub fn find_default_clues(
     }
     let mut out = Vec::new();
     let flag_re = Regex::new(r"(?i)(?:flag|ctf)\{[^}\r\n]{1,256}\}").expect("flag regex");
-    let pass_re = Regex::new(r#"(?i)(?:^|[?&;\s])(pass|password|pwd)=([^&\s;"']*)"#)
-        .expect("password regex");
+    let pass_re =
+        Regex::new(r#"(?i)(?:^|[?&;\s])(pass|password|pwd)=([^&\s;"']*)"#).expect("password regex");
     let ftp_re = Regex::new(r"(?im)^\s*(USER|PASS)\s+(\S+)").expect("ftp regex");
 
     for txn in txns {
@@ -149,6 +159,7 @@ pub fn find_default_clues(
                 &req_text,
                 "HTTP 请求",
                 Some(txn.stream_id),
+                txn.request_frame,
                 &mut out,
                 max_hits,
             );
@@ -162,6 +173,7 @@ pub fn find_default_clues(
                 &resp_text,
                 "HTTP 响应",
                 Some(txn.stream_id),
+                txn.response_frame,
                 &mut out,
                 max_hits,
             );
@@ -175,6 +187,7 @@ pub fn find_default_clues(
                 &url_text,
                 "HTTP URL",
                 Some(txn.stream_id),
+                txn.request_frame,
                 &mut out,
                 max_hits,
             );
@@ -190,36 +203,44 @@ pub fn find_default_clues(
             }
             if name.eq_ignore_ascii_case("authorization") {
                 let trimmed = value.trim();
-                if let Some((scheme, token)) = trimmed.split_once(char::is_whitespace) {
-                    if scheme.eq_ignore_ascii_case("basic") {
-                        let token = token.trim();
-                        let decoded = base64::engine::general_purpose::STANDARD
-                            .decode(token.as_bytes())
-                            .or_else(|_| {
-                                let mut padded = token.to_string();
-                                while padded.len() % 4 != 0 {
-                                    padded.push('=');
-                                }
-                                base64::engine::general_purpose::STANDARD
-                                    .decode(padded.as_bytes())
-                            })
-                            .map(|b| String::from_utf8_lossy(&b).into_owned())
-                            .unwrap_or_else(|_| token.to_string());
-                        out.push(ClueHit {
-                            kind: ClueKind::Credential,
-                            stream_id: Some(txn.stream_id),
-                            frame_number: None,
-                            source: "HTTP Authorization Basic".to_string(),
-                            matched: decoded.clone(),
-                            snippet: format!("Authorization: Basic {token} => {decoded}"),
-                        });
+                if let Some((scheme, token)) = trimmed.split_once(char::is_whitespace)
+                    && scheme.eq_ignore_ascii_case("basic")
+                {
+                    let token = token.trim();
+                    if is_blank_or_separator_value(token) {
+                        continue;
                     }
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(token.as_bytes())
+                        .or_else(|_| {
+                            let mut padded = token.to_string();
+                            while padded.len() % 4 != 0 {
+                                padded.push('=');
+                            }
+                            base64::engine::general_purpose::STANDARD.decode(padded.as_bytes())
+                        })
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_else(|_| token.to_string());
+                    if is_blank_or_separator_value(&decoded) {
+                        continue;
+                    }
+                    out.push(ClueHit {
+                        kind: ClueKind::Credential,
+                        stream_id: Some(txn.stream_id),
+                        frame_number: txn.request_frame,
+                        source: "HTTP Authorization Basic".to_string(),
+                        matched: decoded.clone(),
+                        snippet: format!("Authorization: Basic {token} => {decoded}"),
+                    });
                 }
             }
         }
 
         // Common password fields in URL query and POST form bodies.
-        for (label, text) in [("HTTP URL 参数", url_text.as_str()), ("HTTP POST 表单", req_text.as_str())] {
+        for (label, text) in [
+            ("HTTP URL 参数", url_text.as_str()),
+            ("HTTP POST 表单", req_text.as_str()),
+        ] {
             if out.len() >= max_hits {
                 return out;
             }
@@ -234,6 +255,9 @@ pub fn find_default_clues(
                 let key = cap.get(1).map(|m| m.as_str()).unwrap_or("");
                 let val = cap.get(2).map(|m| m.as_str()).unwrap_or("");
                 let decoded_val = percent_decode(val);
+                if is_blank_or_separator_value(&decoded_val) {
+                    continue;
+                }
                 let trimmed = whole.trim_start_matches(['?', '&', ';', ' ', '\t', '\n', '\r']);
                 let matched = if decoded_val == val {
                     trimmed.to_string()
@@ -245,7 +269,7 @@ pub fn find_default_clues(
                 out.push(ClueHit {
                     kind: ClueKind::Credential,
                     stream_id: Some(txn.stream_id),
-                    frame_number: None,
+                    frame_number: txn.request_frame,
                     source: label.to_string(),
                     matched,
                     snippet: snippet_around(text, start, end),
@@ -264,7 +288,7 @@ pub fn find_default_clues(
             out.push(ClueHit {
                 kind: ClueKind::UploadFilename,
                 stream_id: Some(txn.stream_id),
-                frame_number: None,
+                frame_number: txn.request_frame,
                 source: "HTTP Multipart 上传".to_string(),
                 matched: upload.filename.clone(),
                 snippet: format!(
@@ -309,16 +333,67 @@ pub fn find_default_clues(
                 }
                 let cmd = cap.get(1).map(|m| m.as_str()).unwrap_or("");
                 let arg = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_blank_or_separator_value(arg) {
+                    continue;
+                }
                 let start = cap.get(0).map(|m| m.start()).unwrap_or(0);
                 let end = cap.get(0).map(|m| m.end()).unwrap_or(start);
                 out.push(ClueHit {
                     kind: ClueKind::Credential,
                     stream_id: Some(stream.id),
-                    frame_number: None,
+                    frame_number: Some(stream.first_pkt),
                     source: "FTP".to_string(),
                     matched: format!("{} {}", cmd.to_ascii_uppercase(), arg),
                     snippet: snippet_around(&text, start, end).trim().to_string(),
                 });
+            }
+        }
+    }
+    if out.len() >= max_hits {
+        return out;
+    }
+
+    // Scan remaining non-HTTP streams (TCP/UDP/SMTP/DNS/ICMP, etc.) for flags
+    // with a per-stream byte cap.
+    let http_stream_ids: HashSet<u32> = txns.iter().map(|t| t.stream_id).collect();
+    for stream in &index.streams {
+        if out.len() >= max_hits {
+            break;
+        }
+        if http_stream_ids.contains(&stream.id) {
+            continue;
+        }
+        let Ok(payload) = index.follow_stream(stream.id, DEFAULT_STREAM_SCAN_BYTES) else {
+            continue;
+        };
+        let mut a2b = Vec::new();
+        let mut b2a = Vec::new();
+        let mut budget = DEFAULT_STREAM_SCAN_BYTES;
+        for seg in &payload.segments {
+            if budget == 0 {
+                break;
+            }
+            let take = seg.data.len().min(budget);
+            let target = if seg.is_b2a { &mut b2a } else { &mut a2b };
+            target.extend_from_slice(&seg.data[..take]);
+            budget -= take;
+        }
+        for (label, bytes) in [("原始流 A→B", &a2b), ("原始流 B→A", &b2a)] {
+            if bytes.is_empty() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            push_flag_matches(
+                &flag_re,
+                &text,
+                label,
+                Some(stream.id),
+                Some(stream.first_pkt),
+                &mut out,
+                max_hits,
+            );
+            if out.len() >= max_hits {
+                return out;
             }
         }
     }

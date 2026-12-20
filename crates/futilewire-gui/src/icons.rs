@@ -44,28 +44,64 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             let y1 = c.y - r * 0.42;
             let y2 = c.y + r * 0.42;
             painter.line_segment([pos2(c.x - r, y1), pos2(c.x + r, y1)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.45, y1 - r * 0.38), pos2(c.x + r, y1)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.45, y1 + r * 0.38), pos2(c.x + r, y1)], stroke);
+            painter.line_segment(
+                [pos2(c.x + r * 0.45, y1 - r * 0.38), pos2(c.x + r, y1)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + r * 0.45, y1 + r * 0.38), pos2(c.x + r, y1)],
+                stroke,
+            );
             painter.line_segment([pos2(c.x + r, y2), pos2(c.x - r, y2)], stroke);
-            painter.line_segment([pos2(c.x - r * 0.45, y2 - r * 0.38), pos2(c.x - r, y2)], stroke);
-            painter.line_segment([pos2(c.x - r * 0.45, y2 + r * 0.38), pos2(c.x - r, y2)], stroke);
+            painter.line_segment(
+                [pos2(c.x - r * 0.45, y2 - r * 0.38), pos2(c.x - r, y2)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - r * 0.45, y2 + r * 0.38), pos2(c.x - r, y2)],
+                stroke,
+            );
         }
         IconKind::Decode => {
-            painter.line_segment([pos2(c.x - r * 0.35, c.y - r * 0.6), pos2(c.x - r, c.y)], stroke);
-            painter.line_segment([pos2(c.x - r, c.y), pos2(c.x - r * 0.35, c.y + r * 0.6)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.35, c.y - r * 0.6), pos2(c.x + r, c.y)], stroke);
-            painter.line_segment([pos2(c.x + r, c.y), pos2(c.x + r * 0.35, c.y + r * 0.6)], stroke);
-            painter.line_segment([pos2(c.x + r * 0.15, c.y - r * 0.75), pos2(c.x - r * 0.15, c.y + r * 0.75)], stroke);
+            painter.line_segment(
+                [pos2(c.x - r * 0.35, c.y - r * 0.6), pos2(c.x - r, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x - r, c.y), pos2(c.x - r * 0.35, c.y + r * 0.6)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + r * 0.35, c.y - r * 0.6), pos2(c.x + r, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos2(c.x + r, c.y), pos2(c.x + r * 0.35, c.y + r * 0.6)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.15, c.y - r * 0.75),
+                    pos2(c.x - r * 0.15, c.y + r * 0.75),
+                ],
+                stroke,
+            );
         }
         IconKind::Files => {
             let box_r = Rect::from_center_size(c, Vec2::new(r * 1.6, r * 1.9));
             painter.rect_stroke(box_r, 1.5, stroke, egui::StrokeKind::Middle);
             painter.line_segment(
-                [pos2(c.x - r * 0.45, c.y - r * 0.25), pos2(c.x + r * 0.45, c.y - r * 0.25)],
+                [
+                    pos2(c.x - r * 0.45, c.y - r * 0.25),
+                    pos2(c.x + r * 0.45, c.y - r * 0.25),
+                ],
                 stroke,
             );
             painter.line_segment(
-                [pos2(c.x - r * 0.45, c.y + r * 0.25), pos2(c.x + r * 0.45, c.y + r * 0.25)],
+                [
+                    pos2(c.x - r * 0.45, c.y + r * 0.25),
+                    pos2(c.x + r * 0.45, c.y + r * 0.25),
+                ],
                 stroke,
             );
         }
@@ -107,7 +143,10 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             let center = pos2(c.x - r * 0.18, c.y - r * 0.18);
             painter.circle_stroke(center, r * 0.62, stroke);
             painter.line_segment(
-                [pos2(center.x + r * 0.44, center.y + r * 0.44), pos2(c.x + r * 0.95, c.y + r * 0.95)],
+                [
+                    pos2(center.x + r * 0.44, center.y + r * 0.44),
+                    pos2(c.x + r * 0.95, c.y + r * 0.95),
+                ],
                 stroke,
             );
         }

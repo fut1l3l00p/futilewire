@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use egui::{Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2,
+};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, ClueHit, ExtractedArtifact, FilterError, HttpPathNode, HttpTransaction,
@@ -43,10 +45,10 @@ enum StreamViewMode {
 }
 
 fn split_endpoint_ip(ep: &str) -> (&str, bool) {
-    if let Some(rest) = ep.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            return (&rest[..end], true);
-        }
+    if let Some(rest) = ep.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return (&rest[..end], true);
     }
     if ep.matches(':').count() >= 2 {
         return (ep, true);
@@ -800,8 +802,10 @@ impl FutilewireApp {
             t.text_secondary
         };
 
-        let icon_rect =
-            egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), vec2(18.0, 18.0));
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 20.0, rect.center().y),
+            vec2(18.0, 18.0),
+        );
         paint_icon(painter, icon_rect, icon, fg);
 
         let text_pos = egui::pos2(rect.left() + 36.0, rect.center().y);
@@ -844,21 +848,34 @@ impl FutilewireApp {
                         .strong()
                         .color(t.text_primary),
                 );
-                ui.label(
-                    RichText::new("离线流量取证")
-                        .size(10.5)
-                        .color(t.text_muted),
-                );
+                ui.label(RichText::new("离线流量取证").size(10.5).color(t.text_muted));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pin_label = if self.sidebar_pinned { "已固定" } else { "固定" };
-                let pin_btn = egui::Button::new(
-                    RichText::new(pin_label)
-                        .size(10.5)
-                        .color(if self.sidebar_pinned { t.primary } else { t.text_secondary }),
-                )
-                .fill(if self.sidebar_pinned { t.bg_active_nav } else { t.bg_elevated })
-                .stroke(Stroke::new(1.0, if self.sidebar_pinned { t.primary } else { t.border }))
+                let pin_label = if self.sidebar_pinned {
+                    "已固定"
+                } else {
+                    "固定"
+                };
+                let pin_btn = egui::Button::new(RichText::new(pin_label).size(10.5).color(
+                    if self.sidebar_pinned {
+                        t.primary
+                    } else {
+                        t.text_secondary
+                    },
+                ))
+                .fill(if self.sidebar_pinned {
+                    t.bg_active_nav
+                } else {
+                    t.bg_elevated
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if self.sidebar_pinned {
+                        t.primary
+                    } else {
+                        t.border
+                    },
+                ))
                 .corner_radius(CornerRadius::same(4))
                 .min_size(vec2(42.0, 22.0));
                 if ui
@@ -944,10 +961,42 @@ impl FutilewireApp {
         ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
         ui.add_space(4.0);
 
-        Self::nav_item(ui, &t, IconKind::Decode, "解码工作台", Some("M2"), false, false);
-        Self::nav_item(ui, &t, IconKind::Endpoints, "端点与心跳", Some("M3"), false, false);
-        Self::nav_item(ui, &t, IconKind::Timeline, "攻击线", Some("M3"), false, false);
-        Self::nav_item(ui, &t, IconKind::Wireless, "无线专项", Some("M4"), false, false);
+        Self::nav_item(
+            ui,
+            &t,
+            IconKind::Decode,
+            "解码工作台",
+            Some("M2"),
+            false,
+            false,
+        );
+        Self::nav_item(
+            ui,
+            &t,
+            IconKind::Endpoints,
+            "端点与心跳",
+            Some("M3"),
+            false,
+            false,
+        );
+        Self::nav_item(
+            ui,
+            &t,
+            IconKind::Timeline,
+            "攻击线",
+            Some("M3"),
+            false,
+            false,
+        );
+        Self::nav_item(
+            ui,
+            &t,
+            IconKind::Wireless,
+            "无线专项",
+            Some("M4"),
+            false,
+            false,
+        );
 
         // Bottom area: theme switcher + engine pill
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -998,11 +1047,13 @@ impl FutilewireApp {
                 let mut next_theme = None;
                 for candidate in AppTheme::ALL {
                     let active = self.theme == candidate;
-                    let btn = egui::Button::new(
-                        RichText::new(candidate.label())
-                            .size(11.5)
-                            .color(if active { t.primary_text } else { t.text_secondary }),
-                    )
+                    let btn = egui::Button::new(RichText::new(candidate.label()).size(11.5).color(
+                        if active {
+                            t.primary_text
+                        } else {
+                            t.text_secondary
+                        },
+                    ))
                     .fill(if active { t.primary } else { t.bg_elevated })
                     .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
                     .corner_radius(CornerRadius::same(5))
@@ -1064,8 +1115,10 @@ impl FutilewireApp {
                 .fixed_pos(egui::pos2(0.0, screen.top()))
                 .interactable(false)
                 .show(ctx, |ui| {
-                    let rail_rect =
-                        egui::Rect::from_min_size(egui::pos2(0.0, screen.top()), vec2(10.0, screen.height()));
+                    let rail_rect = egui::Rect::from_min_size(
+                        egui::pos2(0.0, screen.top()),
+                        vec2(10.0, screen.height()),
+                    );
                     let hovered = pointer.is_some_and(|p| p.x <= 22.0);
                     if hovered {
                         ui.painter().rect_filled(
@@ -1074,7 +1127,12 @@ impl FutilewireApp {
                                 vec2(3.0, screen.height()),
                             ),
                             0.0,
-                            Color32::from_rgba_unmultiplied(t.primary.r(), t.primary.g(), t.primary.b(), 140),
+                            Color32::from_rgba_unmultiplied(
+                                t.primary.r(),
+                                t.primary.g(),
+                                t.primary.b(),
+                                140,
+                            ),
                         );
                     }
                     // Centered subtle pill handle
@@ -1164,7 +1222,10 @@ impl FutilewireApp {
 
                     if let Some(cap) = self.capture.clone() {
                         if ui
-                            .add(egui::Button::new(RichText::new("重新索引").size(12.5)).min_size(vec2(72.0, 28.0)))
+                            .add(
+                                egui::Button::new(RichText::new("重新索引").size(12.5))
+                                    .min_size(vec2(72.0, 28.0)),
+                            )
                             .clicked()
                         {
                             self.open_capture(cap.path.clone());
@@ -1222,12 +1283,19 @@ impl FutilewireApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(candidate.label())
-                                            .size(11.0)
-                                            .color(if active { t.primary_text } else { t.text_secondary }),
+                                        RichText::new(candidate.label()).size(11.0).color(
+                                            if active {
+                                                t.primary_text
+                                            } else {
+                                                t.text_secondary
+                                            },
+                                        ),
                                     )
                                     .fill(if active { t.primary } else { t.bg_elevated })
-                                    .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if active { t.primary } else { t.border },
+                                    ))
                                     .corner_radius(CornerRadius::same(5))
                                     .min_size(vec2(42.0, 24.0)),
                                 )
@@ -1252,11 +1320,14 @@ impl FutilewireApp {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(err).color(t.err).size(12.5));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.small_button("关闭").clicked() {
-                                        self.error_banner = None;
-                                    }
-                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("关闭").clicked() {
+                                            self.error_banner = None;
+                                        }
+                                    },
+                                );
                             });
                         });
                 }
@@ -1270,17 +1341,15 @@ impl FutilewireApp {
                     } else {
                         0.0
                     };
-                    let bar = egui::ProgressBar::new(frac)
-                        .fill(t.primary)
-                        .text(format!(
-                            "正在索引 {}：已扫描 {} 包（{} / {}）",
-                            path.file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            self.load_progress.packets_indexed,
-                            Self::format_bytes(self.load_progress.bytes_read),
-                            Self::format_bytes(self.load_progress.total_bytes),
-                        ));
+                    let bar = egui::ProgressBar::new(frac).fill(t.primary).text(format!(
+                        "正在索引 {}：已扫描 {} 包（{} / {}）",
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        self.load_progress.packets_indexed,
+                        Self::format_bytes(self.load_progress.bytes_read),
+                        Self::format_bytes(self.load_progress.total_bytes),
+                    ));
                     ui.add(bar);
                 }
             });
@@ -1373,10 +1442,18 @@ impl FutilewireApp {
             .resizable(true)
             .default_width(560.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(self.tshark.summary_line()).strong().color(t.text_primary));
+                ui.label(
+                    RichText::new(self.tshark.summary_line())
+                        .strong()
+                        .color(t.text_primary),
+                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("自定义路径").size(12.0).color(t.text_secondary));
+                    ui.label(
+                        RichText::new("自定义路径")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut self.tshark_path_input)
                             .hint_text("留空则自动探测 PATH / 默认目录")
@@ -1511,7 +1588,9 @@ impl FutilewireApp {
         };
         let t = self.tokens;
 
-        if let Some(act) = show_overview_dashboard(ui, &t, &cap, &self.overview_stats, &mut self.overview_ui) {
+        if let Some(act) =
+            show_overview_dashboard(ui, &t, &cap, &self.overview_stats, &mut self.overview_ui)
+        {
             match act {
                 OverviewAction::ApplyFilter(expr) => {
                     self.filter_input = expr;
@@ -1709,15 +1788,15 @@ impl FutilewireApp {
                                 let r = ui.max_rect();
                                 ui.painter().rect_filled(r, 0.0, t.bg_elevated);
                                 ui.painter().line_segment(
-                                    [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+                                    [
+                                        egui::pos2(r.left(), r.bottom()),
+                                        egui::pos2(r.right(), r.bottom()),
+                                    ],
                                     Stroke::new(1.0, t.border),
                                 );
                                 ui.add_space(7.0);
                                 ui.label(
-                                    RichText::new(h)
-                                        .size(11.5)
-                                        .strong()
-                                        .color(t.text_secondary),
+                                    RichText::new(h).size(11.5).strong().color(t.text_secondary),
                                 );
                             });
                         }
@@ -1746,14 +1825,15 @@ impl FutilewireApp {
                                     ui.painter().rect_filled(r, 0.0, bg);
                                 }
                                 ui.painter().line_segment(
-                                    [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+                                    [
+                                        egui::pos2(r.left(), r.bottom()),
+                                        egui::pos2(r.right(), r.bottom()),
+                                    ],
                                     Stroke::new(0.5, t.border),
                                 );
                                 if first_col && is_selected {
-                                    let strip = egui::Rect::from_min_size(
-                                        r.min,
-                                        vec2(3.0, r.height()),
-                                    );
+                                    let strip =
+                                        egui::Rect::from_min_size(r.min, vec2(3.0, r.height()));
                                     ui.painter().rect_filled(strip, 0.0, t.primary);
                                 }
                             };
@@ -1780,7 +1860,27 @@ impl FutilewireApp {
                                 ui.add_space(6.0);
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("{:.6}", rec.ts_rel_us as f64 / 1_000_000.0))
+                                        RichText::new(format!(
+                                            "{:.6}",
+                                            rec.ts_rel_us as f64 / 1_000_000.0
+                                        ))
+                                        .monospace()
+                                        .size(11.8)
+                                        .color(t.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&src)
                                             .monospace()
                                             .size(11.8)
                                             .color(t.text_primary),
@@ -1796,21 +1896,14 @@ impl FutilewireApp {
                                 paint_bg(ui, false);
                                 ui.add_space(6.0);
                                 let resp = ui.add(
-                                    egui::Label::new(RichText::new(&src).monospace().size(11.8).color(t.text_primary))
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
-                                );
-                                row_clicked |= resp.clicked();
-                                row_dbl_clicked |= resp.double_clicked();
-                            });
-
-                            row.col(|ui| {
-                                paint_bg(ui, false);
-                                ui.add_space(6.0);
-                                let resp = ui.add(
-                                    egui::Label::new(RichText::new(&dst).monospace().size(11.8).color(t.text_primary))
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
+                                    egui::Label::new(
+                                        RichText::new(&dst)
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(t.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
                                 );
                                 row_clicked |= resp.clicked();
                                 row_dbl_clicked |= resp.double_clicked();
@@ -1866,14 +1959,13 @@ impl FutilewireApp {
                                 };
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new(st)
-                                            .monospace()
-                                            .size(11.8)
-                                            .color(if rec.stream_id == NO_STREAM {
+                                        RichText::new(st).monospace().size(11.8).color(
+                                            if rec.stream_id == NO_STREAM {
                                                 t.text_muted
                                             } else {
                                                 t.primary
-                                            }),
+                                            },
+                                        ),
                                     )
                                     .truncate()
                                     .sense(egui::Sense::click()),
@@ -1887,7 +1979,9 @@ impl FutilewireApp {
                                 ui.add_space(6.0);
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new(summary.clone()).size(12.0).color(t.text_primary),
+                                        RichText::new(summary.clone())
+                                            .size(12.0)
+                                            .color(t.text_primary),
                                     )
                                     .truncate()
                                     .sense(egui::Sense::click()),
@@ -1900,31 +1994,64 @@ impl FutilewireApp {
                                 let dst_ip_owned = dst_ip_only.to_string();
                                 let sid_val = rec.stream_id;
                                 resp.context_menu(|ui| {
-                                    if sid_val != NO_STREAM && ui.button(format!("追踪流 #{sid_val}")).clicked() {
+                                    if sid_val != NO_STREAM
+                                        && ui.button(format!("追踪流 #{sid_val}")).clicked()
+                                    {
                                         follow_stream_id = Some(sid_val);
                                         ui.close();
                                     }
-                                    if sid_val != NO_STREAM && ui.button(format!("过滤此会话流 (tcp/udp.stream == {sid_val})")).clicked() {
-                                        ctx_filter_expr = Some(if rec.proto_flags & futilewire_core::proto::UDP != 0 {
-                                            format!("udp.stream == {sid_val}")
+                                    if sid_val != NO_STREAM {
+                                        let is_udp =
+                                            rec.proto_flags & futilewire_core::proto::UDP != 0;
+                                        let want_proto = if is_udp {
+                                            futilewire_core::TransportProto::Udp
                                         } else {
-                                            format!("tcp.stream == {sid_val}")
-                                        });
-                                        ui.close();
-                                    }
-                                    if !src_ip_owned.is_empty() && (src_is_v6 || src_ip_owned.contains('.')) {
-                                        let field = if src_is_v6 { "ipv6.src" } else { "ip.src" };
-                                        let label = if src_is_v6 { "过滤源 IPv6" } else { "过滤源 IP" };
-                                        if ui.button(format!("{label} ({src_ip_owned})")).clicked() {
-                                            ctx_filter_expr = Some(format!("{field} == {src_ip_owned}"));
+                                            futilewire_core::TransportProto::Tcp
+                                        };
+                                        let ord = cap
+                                            .streams
+                                            .iter()
+                                            .filter(|s| s.proto == want_proto)
+                                            .position(|s| s.id == sid_val)
+                                            .unwrap_or(sid_val as usize);
+                                        let field =
+                                            if is_udp { "udp.stream" } else { "tcp.stream" };
+                                        let expr = format!("{field} == {ord}");
+                                        if ui.button(format!("过滤此会话流 ({expr})")).clicked()
+                                        {
+                                            ctx_filter_expr = Some(expr);
                                             ui.close();
                                         }
                                     }
-                                    if !dst_ip_owned.is_empty() && (dst_is_v6 || dst_ip_owned.contains('.')) {
+                                    if !src_ip_owned.is_empty()
+                                        && (src_is_v6 || src_ip_owned.contains('.'))
+                                    {
+                                        let field = if src_is_v6 { "ipv6.src" } else { "ip.src" };
+                                        let label = if src_is_v6 {
+                                            "过滤源 IPv6"
+                                        } else {
+                                            "过滤源 IP"
+                                        };
+                                        if ui.button(format!("{label} ({src_ip_owned})")).clicked()
+                                        {
+                                            ctx_filter_expr =
+                                                Some(format!("{field} == {src_ip_owned}"));
+                                            ui.close();
+                                        }
+                                    }
+                                    if !dst_ip_owned.is_empty()
+                                        && (dst_is_v6 || dst_ip_owned.contains('.'))
+                                    {
                                         let field = if dst_is_v6 { "ipv6.dst" } else { "ip.dst" };
-                                        let label = if dst_is_v6 { "过滤目的 IPv6" } else { "过滤目的 IP" };
-                                        if ui.button(format!("{label} ({dst_ip_owned})")).clicked() {
-                                            ctx_filter_expr = Some(format!("{field} == {dst_ip_owned}"));
+                                        let label = if dst_is_v6 {
+                                            "过滤目的 IPv6"
+                                        } else {
+                                            "过滤目的 IP"
+                                        };
+                                        if ui.button(format!("{label} ({dst_ip_owned})")).clicked()
+                                        {
+                                            ctx_filter_expr =
+                                                Some(format!("{field} == {dst_ip_owned}"));
                                             ui.close();
                                         }
                                     }
@@ -1932,7 +2059,11 @@ impl FutilewireApp {
                                     if ui.button("添加到书签").clicked() {
                                         ctx_bookmark = Some(Bookmark {
                                             frame_idx: Some(pkt_idx),
-                                            stream_id: if sid_val == NO_STREAM { None } else { Some(sid_val) },
+                                            stream_id: if sid_val == NO_STREAM {
+                                                None
+                                            } else {
+                                                Some(sid_val)
+                                            },
                                             label: summary.clone(),
                                             note: String::new(),
                                         });
@@ -1968,7 +2099,8 @@ impl FutilewireApp {
         }
         if let Some(bm) = ctx_bookmark {
             self.workbench_ui.bookmarks.push(bm);
-            self.workbench_ui.status_msg = Some(("已添加书签到「文件与线索 → 书签与批注」".to_string(), false));
+            self.workbench_ui.status_msg =
+                Some(("已添加书签到「文件与线索 → 书签与批注」".to_string(), false));
         }
         if let Some(txt) = ctx_copy_text {
             ui.ctx().copy_text(txt);
@@ -1985,10 +2117,8 @@ impl FutilewireApp {
         }
 
         // Draggable horizontal splitter (Wireshark classic feel)
-        let (h_rect, h_resp) = ui.allocate_exact_size(
-            vec2(ui.available_width(), splitter_h),
-            egui::Sense::drag(),
-        );
+        let (h_rect, h_resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), splitter_h), egui::Sense::drag());
         if h_resp.hovered() || h_resp.dragged() {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
         }
@@ -2037,7 +2167,12 @@ impl FutilewireApp {
                         |ui| {
                             ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("协议层详情").strong().size(12.5).color(t.text_primary));
+                                ui.label(
+                                    RichText::new("协议层详情")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(t.text_primary),
+                                );
                                 if let Some(ref d) = detail {
                                     if let Some(sid) = d.stream_id
                                         && ui.small_button(format!("追踪流 #{sid}")).clicked()
@@ -2048,7 +2183,9 @@ impl FutilewireApp {
                                         if ui
                                             .add_enabled(
                                                 !self.tshark_tree_loading,
-                                                egui::Button::new(RichText::new("tshark -V").small()),
+                                                egui::Button::new(
+                                                    RichText::new("tshark -V").small(),
+                                                ),
                                             )
                                             .clicked()
                                         {
@@ -2077,24 +2214,27 @@ impl FutilewireApp {
                                                     .color(t.primary),
                                             )
                                             .default_open(true)
-                                            .show(ui, |ui| {
-                                                for (k, v) in &layer.fields {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            RichText::new(format!("{k}:"))
-                                                                .monospace()
-                                                                .size(11.6)
-                                                                .color(t.text_secondary),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(v)
-                                                                .monospace()
-                                                                .size(11.6)
-                                                                .color(t.text_primary),
-                                                        );
-                                                    });
-                                                }
-                                            });
+                                            .show(
+                                                ui,
+                                                |ui| {
+                                                    for (k, v) in &layer.fields {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!("{k}:"))
+                                                                    .monospace()
+                                                                    .size(11.6)
+                                                                    .color(t.text_secondary),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(v)
+                                                                    .monospace()
+                                                                    .size(11.6)
+                                                                    .color(t.text_primary),
+                                                            );
+                                                        });
+                                                    }
+                                                },
+                                            );
                                         }
 
                                         if let Some(tree) = &self.tshark_tree_text {
@@ -2105,15 +2245,18 @@ impl FutilewireApp {
                                                     .color(t.ok),
                                             )
                                             .default_open(true)
-                                            .show(ui, |ui| {
-                                                let mut s = tree.as_str();
-                                                ui.add(
-                                                    egui::TextEdit::multiline(&mut s)
-                                                        .font(egui::TextStyle::Monospace)
-                                                        .desired_width(f32::INFINITY)
-                                                        .frame(Frame::NONE),
-                                                );
-                                            });
+                                            .show(
+                                                ui,
+                                                |ui| {
+                                                    let mut s = tree.as_str();
+                                                    ui.add(
+                                                        egui::TextEdit::multiline(&mut s)
+                                                            .font(egui::TextStyle::Monospace)
+                                                            .desired_width(f32::INFINITY)
+                                                            .frame(Frame::NONE),
+                                                    );
+                                                },
+                                            );
                                         }
                                     } else {
                                         ui.label(
@@ -2213,14 +2356,15 @@ impl FutilewireApp {
                             .desired_width(84.0)
                             .font(egui::TextStyle::Monospace),
                     );
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if (ui
                         .add(
-                            egui::Button::new(RichText::new("加载流").color(t.primary_text).size(12.5))
-                                .fill(t.primary)
-                                .stroke(Stroke::NONE)
-                                .min_size(vec2(64.0, 26.0)),
+                            egui::Button::new(
+                                RichText::new("加载流").color(t.primary_text).size(12.5),
+                            )
+                            .fill(t.primary)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(64.0, 26.0)),
                         )
                         .clicked()
                         || enter)
@@ -2335,7 +2479,8 @@ impl FutilewireApp {
             return;
         };
         let t = self.tokens;
-        let scanning = self.workbench_scanning_gen == Some(self.capture_gen) || self.clues_searching;
+        let scanning =
+            self.workbench_scanning_gen == Some(self.capture_gen) || self.clues_searching;
         let prev_preserve = self.workbench_ui.export_preserve_name;
         let act = show_workbench(
             ui,
@@ -2398,7 +2543,8 @@ impl FutilewireApp {
                 .selected_frame_idx
                 .and_then(|idx| self.visible_indices.iter().position(|&v| v == idx))
                 .unwrap_or(0) as isize;
-            let next_pos = (cur_pos + step).clamp(0, self.visible_indices.len() as isize - 1) as usize;
+            let next_pos =
+                (cur_pos + step).clamp(0, self.visible_indices.len() as isize - 1) as usize;
             let next_idx = self.visible_indices[next_pos];
             self.select_packet(next_idx);
         }
@@ -2421,7 +2567,11 @@ impl eframe::App for FutilewireApp {
 
         let bg_app = self.tokens.bg_app;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(bg_app).inner_margin(Margin::symmetric(14, 10)))
+            .frame(
+                Frame::new()
+                    .fill(bg_app)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Overview => self.show_overview(ui),
                 ActiveTab::Packets => self.show_packets_view(ui),

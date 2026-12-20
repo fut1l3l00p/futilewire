@@ -34,6 +34,8 @@ pub struct HttpTransaction {
     pub is_static_ext: bool,
     pub spoof_exempt: bool,
     pub spoof_reason: Option<String>,
+    pub request_frame: Option<u32>,
+    pub response_frame: Option<u32>,
 }
 
 /// Aggregated view of one `(host, path)` pair across HTTP transactions.
@@ -115,7 +117,31 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             break;
         };
         if size == 0 {
-            consumed = next_line;
+            // Terminal chunk: skip optional trailer lines up to the blank line.
+            let mut p = next_line;
+            loop {
+                if p >= raw.len() {
+                    consumed = raw.len();
+                    break;
+                }
+                if raw[p] == b'\r' && p + 1 < raw.len() && raw[p + 1] == b'\n' {
+                    p += 2;
+                    consumed = p;
+                    break;
+                }
+                if raw[p] == b'\n' {
+                    p += 1;
+                    consumed = p;
+                    break;
+                }
+                match raw[p..].iter().position(|&b| b == b'\n') {
+                    Some(rel) => p += rel + 1,
+                    None => {
+                        consumed = raw.len();
+                        break;
+                    }
+                }
+            }
             break;
         }
         let data_start = next_line;
@@ -254,8 +280,7 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
 }
 
 fn parse_content_length(headers: &[(String, String)]) -> Option<usize> {
-    header_value(headers, "content-length")
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    header_value(headers, "content-length").and_then(|v| v.trim().parse::<usize>().ok())
 }
 
 fn parse_transfer_chunked(headers: &[(String, String)]) -> bool {
@@ -310,10 +335,7 @@ fn parse_http_requests(buf: &[u8], max_body: usize) -> Vec<HttpMessage> {
             let avail = buf.len().saturating_sub(body_start);
             let take = len.min(avail);
             let raw = &buf[body_start..body_start + take];
-            (
-                decompress_body(raw, &encoding, max_body),
-                body_start + take,
-            )
+            (decompress_body(raw, &encoding, max_body), body_start + take)
         } else {
             (Vec::new(), body_start)
         };
@@ -330,6 +352,41 @@ fn parse_http_requests(buf: &[u8], max_body: usize) -> Vec<HttpMessage> {
         pos = next_pos;
     }
     out
+}
+
+fn looks_like_http_response_start(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"HTTP/1.") {
+        return false;
+    }
+    let mut line = match bytes.iter().position(|&b| b == b'\n') {
+        Some(nl) => &bytes[..nl],
+        None => bytes,
+    };
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    line.len() >= 12 && line.get(8) == Some(&b' ') && line[9..12].iter().all(u8::is_ascii_digit)
+}
+
+/// Return the byte offset at which a conservative pipelined next-response
+/// boundary starts, excluding a preceding CRLF/LF delimiter.
+fn find_next_http_response_boundary(raw: &[u8]) -> Option<usize> {
+    if looks_like_http_response_start(raw) {
+        return Some(0);
+    }
+    let mut from = 0usize;
+    while let Some(rel) = find_subslice_from(raw, b"HTTP/1.", from) {
+        if looks_like_http_response_start(&raw[rel..]) {
+            if rel >= 2 && &raw[rel - 2..rel] == b"\r\n" {
+                return Some(rel - 2);
+            }
+            if rel >= 1 && raw[rel - 1] == b'\n' {
+                return Some(rel - 1);
+            }
+        }
+        from = rel + 7;
+    }
+    None
 }
 
 fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec<HttpMessage> {
@@ -364,10 +421,14 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
             .collect();
         let body_start = pos + consumed;
         let informational = matches!(status, Some(100..=199));
-        let head_response = head_hints.get(out.len()).copied().unwrap_or(false);
-        let no_body = informational
-            || head_response
-            || matches!(status, Some(204) | Some(304));
+        // Informational responses do not occupy a slot in `out`, so they must
+        // not consume a `head_hints` entry either.
+        let head_response = if informational {
+            false
+        } else {
+            head_hints.get(out.len()).copied().unwrap_or(false)
+        };
+        let no_body = informational || head_response || matches!(status, Some(204) | Some(304));
         let chunked = parse_transfer_chunked(&hdrs);
         let encoding = header_value(&hdrs, "content-encoding")
             .unwrap_or("")
@@ -387,15 +448,17 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
             let avail = buf.len().saturating_sub(body_start);
             let take = len.min(avail);
             let raw = &buf[body_start..body_start + take];
-            (
-                decompress_body(raw, &encoding, max_body),
-                body_start + take,
-            )
+            (decompress_body(raw, &encoding, max_body), body_start + take)
         } else {
             let raw = &buf[body_start..];
+            // No framing headers: a keep-alive body ends at the next
+            // pipelined HTTP/1.x response if one is present in the buffer.
+            let boundary = find_next_http_response_boundary(raw);
+            let body_end = boundary.unwrap_or(raw.len());
+            let chunk = &raw[..body_end];
             (
-                decompress_body(raw, &encoding, max_body),
-                buf.len(),
+                decompress_body(chunk, &encoding, max_body),
+                body_start + body_end,
             )
         };
         if !informational {
@@ -418,8 +481,7 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
 fn strip_quotes(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('\'') && t.ends_with('\'')))
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
     {
         t[1..t.len() - 1].to_string()
     } else {
@@ -427,25 +489,104 @@ fn strip_quotes(s: &str) -> String {
     }
 }
 
+/// Split a header value on `;`, ignoring semicolons inside double quotes.
+fn split_header_params(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ';' if !in_quotes => {
+                parts.push(&value[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&value[start..]);
+    parts
+}
+
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h = (bytes[i + 1] as char).to_digit(16);
+            let l = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (h, l) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Decode an RFC 5987 extended parameter value such as
+/// `UTF-8''%E6%B5%8B%E8%AF%95.txt`.
+fn decode_rfc5987(value: &str) -> String {
+    let v = value.trim();
+    let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    };
+    let mut pieces = v.splitn(3, '\'');
+    let charset = pieces.next().unwrap_or("");
+    let _lang = pieces.next();
+    let encoded = match (pieces.next(), _lang) {
+        (Some(rest), Some(_)) => rest,
+        _ => v,
+    };
+    let bytes = percent_decode_bytes(encoded);
+    let charset = charset.trim().to_ascii_lowercase();
+    if charset == "iso-8859-1" || charset == "latin1" {
+        bytes.into_iter().map(|b| b as char).collect()
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
 /// Extract a parameter value from a header such as `Content-Disposition` or
-/// `Content-Type`, matching parameter names case-insensitively.
+/// `Content-Type`, matching parameter names case-insensitively. Supports
+/// quoted values containing `;` and RFC 5987 `key*=` extended syntax.
 fn header_param(value: &str, key: &str) -> Option<String> {
-    for part in value.split(';').skip(1) {
+    let mut plain: Option<String> = None;
+    let mut extended: Option<String> = None;
+    for part in split_header_params(value) {
         let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
-        if k.trim().eq_ignore_ascii_case(key) {
-            return Some(strip_quotes(v));
+        let k = k.trim();
+        if k.eq_ignore_ascii_case(key) {
+            if plain.is_none() {
+                plain = Some(strip_quotes(v));
+            }
+        } else if k.len() == key.len() + 1
+            && k.ends_with('*')
+            && k[..key.len()].eq_ignore_ascii_case(key)
+            && extended.is_none()
+        {
+            extended = Some(decode_rfc5987(v));
         }
     }
-    // Also handle `key=value` as the first token (defensive).
-    if let Some((k, v)) = value.split_once('=') {
-        if k.trim().eq_ignore_ascii_case(key) {
-            return Some(strip_quotes(v));
-        }
-    }
-    None
+    extended.or(plain)
 }
 
 fn parse_multipart(req_content_type: &str, body: &[u8]) -> Vec<MultipartFile> {
@@ -477,10 +618,10 @@ fn parse_multipart(req_content_type: &str, body: &[u8]) -> Vec<MultipartFile> {
             } else if end >= 1 && body[end - 1] == b'\n' {
                 end -= 1;
             }
-            if end > start {
-                if let Some(file) = parse_multipart_part(&body[start..end]) {
-                    files.push(file);
-                }
+            if end > start
+                && let Some(file) = parse_multipart_part(&body[start..end])
+            {
+                files.push(file);
             }
         }
         if is_closing {
@@ -588,10 +729,7 @@ fn is_image_extension(ext: &str) -> bool {
 }
 
 fn tail_has_payload(tail: &[u8]) -> bool {
-    tail.len() >= 4
-        && tail
-            .iter()
-            .any(|b| *b != 0 && !b.is_ascii_whitespace())
+    tail.len() >= 4 && tail.iter().any(|b| *b != 0 && !b.is_ascii_whitespace())
 }
 
 /// Strictly parse GIF87a/GIF89a block structure and return the offset just
@@ -761,13 +899,12 @@ fn is_dangerous_detected_mime(mime: &str) -> bool {
         || m.contains("java-archive")
 }
 
-fn static_spoof_reasons(
-    method: &str,
-    ext: &str,
-    data: &[u8],
-) -> Vec<String> {
+fn static_spoof_reasons(method: &str, ext: &str, data: &[u8]) -> Vec<String> {
     let mut reasons = Vec::new();
-    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") && !method.is_empty() {
+    if !method.eq_ignore_ascii_case("GET")
+        && !method.eq_ignore_ascii_case("HEAD")
+        && !method.is_empty()
+    {
         reasons.push(format!("静态资源使用了非 GET/HEAD 方法：{method}"));
     }
     if data.is_empty() {
@@ -796,7 +933,9 @@ fn static_spoof_reasons(
         || data.starts_with(b"Rar!")
         || data.starts_with(b"7z\xbc\xaf\x27\x1c")
     {
-        reasons.push(format!("响应体以可执行/压缩文件魔数开头，与声明的静态资源后缀 .{ext} 矛盾"));
+        reasons.push(format!(
+            "响应体以可执行/压缩文件魔数开头，与声明的静态资源后缀 .{ext} 矛盾"
+        ));
     }
     let lower = data.to_ascii_lowercase();
     if find_subslice(&lower, b"<?php").is_some() {
@@ -841,9 +980,10 @@ pub fn extract_http_transactions_budgeted(
             || matches!(stream.dst_port, 80 | 8080 | 8000);
         let has_http_packet = !app_http
             && !http_port
-            && index.packets_for_stream(stream.id).iter().any(|&idx| {
-                (index.packets[idx as usize].proto_flags & proto::HTTP) != 0
-            });
+            && index
+                .packets_for_stream(stream.id)
+                .iter()
+                .any(|&idx| (index.packets[idx as usize].proto_flags & proto::HTTP) != 0);
         if !(app_http || http_port || has_http_packet) {
             continue;
         }
@@ -888,12 +1028,25 @@ pub fn extract_http_transactions_budgeted(
         if count == 0 {
             continue;
         }
+        let mut req_frames: Vec<u32> = Vec::new();
+        let mut resp_frames: Vec<u32> = Vec::new();
+        for &idx in index.packets_for_stream(stream.id).iter() {
+            let Some(meta) = index.meta.get(&idx) else {
+                continue;
+            };
+            if meta.http_method.is_some() {
+                req_frames.push(idx);
+            }
+            if let Some(status) = meta.http_status
+                && !(100..=199).contains(&status)
+            {
+                resp_frames.push(idx);
+            }
+        }
         for i in 0..count {
             let req = requests.get(i);
             let resp = responses.get(i);
-            let method = req
-                .and_then(|r| r.method.clone())
-                .unwrap_or_default();
+            let method = req.and_then(|r| r.method.clone()).unwrap_or_default();
             let uri = req.and_then(|r| r.uri.clone()).unwrap_or_default();
             let (path, query, uri_host) = split_uri(&uri);
             let req_headers = req.map(|r| r.headers.clone()).unwrap_or_default();
@@ -955,6 +1108,8 @@ pub fn extract_http_transactions_budgeted(
                 is_static_ext,
                 spoof_exempt,
                 spoof_reason,
+                request_frame: req_frames.get(i).copied(),
+                response_frame: resp_frames.get(i).copied(),
             });
         }
     }
@@ -1004,10 +1159,10 @@ pub fn build_http_path_tree(txns: &[HttpTransaction]) -> Vec<HttpPathNode> {
         }
         if tx.spoof_exempt {
             node.spoof_exempt = true;
-            if let Some(reason) = &tx.spoof_reason {
-                if !node.spoof_reasons.contains(reason) {
-                    node.spoof_reasons.push(reason.clone());
-                }
+            if let Some(reason) = &tx.spoof_reason
+                && !node.spoof_reasons.contains(reason)
+            {
+                node.spoof_reasons.push(reason.clone());
             }
         }
         if !node.stream_ids.contains(&tx.stream_id) {
@@ -1020,10 +1175,7 @@ pub fn build_http_path_tree(txns: &[HttpTransaction]) -> Vec<HttpPathNode> {
             let total: u32 = node.status_counts.iter().map(|(_, c)| *c).sum();
             total == node.count
                 && !node.status_counts.is_empty()
-                && node
-                    .status_counts
-                    .iter()
-                    .all(|(code, _)| *code == 404)
+                && node.status_counts.iter().all(|(code, _)| *code == 404)
         };
     }
     map.into_values().collect()

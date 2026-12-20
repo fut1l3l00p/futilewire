@@ -12,9 +12,7 @@ use crate::model::{
     PacketMeta, PacketRecord, ReassemblyConfig, StreamSummary, TransportProto, proto,
 };
 use crate::protocols;
-use crate::reassembly::{
-    FragmentKey, FragmentOutcome, IpFragmentReassembler,
-};
+use crate::reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler};
 
 const PCAP_MAGIC_LE_US: [u8; 4] = [0xd4, 0xc3, 0xb2, 0xa1];
 const PCAP_MAGIC_BE_US: [u8; 4] = [0xa1, 0xb2, 0xc3, 0xd4];
@@ -210,6 +208,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         (self.on_progress)(progress);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_packet(
         &mut self,
         bytes: &[u8],
@@ -219,6 +218,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         file_offset: u64,
         ts_us: Option<i64>,
         bytes_read: u64,
+        b2a_override: Option<bool>,
     ) {
         let packet_index = self.packets.len();
         let missing_ts = ts_us.is_none();
@@ -236,45 +236,34 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             parsed.proto_flags |= proto::TRUNCATED;
         }
 
-        if let Some(frag) = parsed.ipv4_fragment.clone() {
-            if let (Some(IpAddr::V4(src)), Some(IpAddr::V4(dst))) =
-                (parsed.src_ip, parsed.dst_ip)
+        if let Some(frag) = parsed.ipv4_fragment.clone()
+            && let (Some(IpAddr::V4(src)), Some(IpAddr::V4(dst))) = (parsed.src_ip, parsed.dst_ip)
+        {
+            let start = frag.payload_offset;
+            if let Some(end) = start.checked_add(frag.payload_len)
+                && end <= bytes.len()
             {
-                let start = frag.payload_offset;
-                if let Some(end) = start.checked_add(frag.payload_len) {
-                    if end <= bytes.len() {
-                        let key = FragmentKey::new(src, dst, frag.id, frag.protocol);
-                        let now_us =
-                            ts_us.unwrap_or_else(|| self.max_ts_us.unwrap_or(0));
-                        match self.fragments.push(
-                            key,
-                            frag.offset,
-                            frag.more_fragments,
-                            &bytes[start..end],
-                            now_us,
-                        ) {
-                            FragmentOutcome::Complete(full) => {
-                                let max_frag_cache_bytes =
-                                    (self.config.max_global_bytes / 4)
-                                        .min(64 * 1024 * 1024);
-                                if self.frag_cache_bytes.saturating_add(full.len())
-                                    <= max_frag_cache_bytes
-                                {
-                                    self.frag_cache_bytes += full.len();
-                                    self.reassembled_frags.insert(
-                                        packet_index as u32,
-                                        (frag.protocol, full.clone()),
-                                    );
-                                }
-                                protocols::reparse_reassembled(
-                                    &mut parsed,
-                                    frag.protocol,
-                                    &full,
-                                );
-                            }
-                            FragmentOutcome::Pending | FragmentOutcome::Dropped => {}
+                let key = FragmentKey::new(src, dst, frag.id, frag.protocol);
+                let now_us = ts_us.unwrap_or_else(|| self.max_ts_us.unwrap_or(0));
+                match self.fragments.push(
+                    key,
+                    frag.offset,
+                    frag.more_fragments,
+                    &bytes[start..end],
+                    now_us,
+                ) {
+                    FragmentOutcome::Complete(full) => {
+                        let max_frag_cache_bytes =
+                            (self.config.max_global_bytes / 4).min(64 * 1024 * 1024);
+                        if self.frag_cache_bytes.saturating_add(full.len()) <= max_frag_cache_bytes
+                        {
+                            self.frag_cache_bytes += full.len();
+                            self.reassembled_frags
+                                .insert(packet_index as u32, (frag.protocol, full.clone()));
                         }
+                        protocols::reparse_reassembled(&mut parsed, frag.protocol, &full);
                     }
+                    FragmentOutcome::Pending | FragmentOutcome::Dropped => {}
                 }
             }
         }
@@ -288,106 +277,107 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         if matches!(
             transport_kind,
             Some(TransportProto::Tcp) | Some(TransportProto::Udp)
+        ) && let (Some(src_ip), Some(dst_ip), Some(sp), Some(dp)) = (
+            parsed.src_ip,
+            parsed.dst_ip,
+            parsed.src_port,
+            parsed.dst_port,
         ) {
-            if let (Some(src_ip), Some(dst_ip), Some(sp), Some(dp)) = (
-                parsed.src_ip,
-                parsed.dst_ip,
-                parsed.src_port,
-                parsed.dst_port,
-            ) {
-                let proto_num = if transport_kind == Some(TransportProto::Tcp) {
-                    6u8
-                } else {
-                    17u8
-                };
-                let key = FlowKey::new(proto_num, src_ip, sp, dst_ip, dp);
-                let is_tcp = transport_kind == Some(TransportProto::Tcp);
-                let tcp_flags = parsed.tcp_flags;
-                let is_pure_syn =
-                    is_tcp && (tcp_flags & 0x02 != 0) && (tcp_flags & 0x10 == 0);
-                let tcp_seq = parsed.tcp_seq.unwrap_or(0);
-                let should_split = self.flows.get(&key).is_some_and(|state| {
-                    is_pure_syn
-                        && (state.seen_fin_or_rst
-                            || state
-                                .initial_syn_seq
-                                .is_some_and(|s| Some(s) != parsed.tcp_seq))
+            let proto_num = if transport_kind == Some(TransportProto::Tcp) {
+                6u8
+            } else {
+                17u8
+            };
+            let key = FlowKey::new(proto_num, src_ip, sp, dst_ip, dp);
+            let is_tcp = transport_kind == Some(TransportProto::Tcp);
+            let tcp_flags = parsed.tcp_flags;
+            let is_pure_syn = is_tcp && (tcp_flags & 0x02 != 0) && (tcp_flags & 0x10 == 0);
+            let tcp_seq = parsed.tcp_seq.unwrap_or(0);
+            let should_split = self.flows.get(&key).is_some_and(|state| {
+                is_pure_syn
+                    && (state.seen_fin_or_rst
+                        || state
+                            .initial_syn_seq
+                            .is_some_and(|s| Some(s) != parsed.tcp_seq))
+            });
+            let id = if should_split || !self.flows.contains_key(&key) {
+                let id = self.streams.len() as u32;
+                self.streams.push(StreamSummary {
+                    id,
+                    proto: transport_kind.unwrap_or(TransportProto::Other(proto_num)),
+                    src_ip,
+                    dst_ip,
+                    src_port: sp,
+                    dst_port: dp,
+                    packet_count: 0,
+                    bytes_a2b: 0,
+                    bytes_b2a: 0,
+                    first_pkt: packet_index as u32,
+                    last_pkt: packet_index as u32,
+                    truncated: false,
+                    app_proto: None,
                 });
-                let id = if should_split || !self.flows.contains_key(&key) {
-                    let id = self.streams.len() as u32;
-                    self.streams.push(StreamSummary {
-                        id,
-                        proto: transport_kind.unwrap_or(TransportProto::Other(proto_num)),
-                        src_ip,
-                        dst_ip,
-                        src_port: sp,
-                        dst_port: dp,
-                        packet_count: 0,
-                        bytes_a2b: 0,
-                        bytes_b2a: 0,
-                        first_pkt: packet_index as u32,
-                        last_pkt: packet_index as u32,
-                        truncated: false,
-                        app_proto: None,
-                    });
-                    self.stream_packets.push(Vec::new());
-                    self.flows.insert(
-                        key,
-                        FlowState {
-                            stream_id: id,
-                            seen_fin_or_rst: false,
-                            initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
-                        },
-                    );
-                    id
-                } else {
-                    let state = self
-                        .flows
-                        .get_mut(&key)
-                        .expect("flow exists for existing stream");
-                    if is_pure_syn && state.initial_syn_seq.is_none() {
-                        state.initial_syn_seq = Some(tcp_seq);
-                    }
-                    state.stream_id
-                };
-                if is_tcp && (tcp_flags & 0x01 != 0 || tcp_flags & 0x04 != 0) {
-                    if let Some(state) = self.flows.get_mut(&key) {
-                        state.seen_fin_or_rst = true;
-                    }
+                self.stream_packets.push(Vec::new());
+                self.flows.insert(
+                    key,
+                    FlowState {
+                        stream_id: id,
+                        seen_fin_or_rst: false,
+                        initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
+                    },
+                );
+                id
+            } else {
+                let state = self
+                    .flows
+                    .get_mut(&key)
+                    .expect("flow exists for existing stream");
+                if is_pure_syn && state.initial_syn_seq.is_none() {
+                    state.initial_syn_seq = Some(tcp_seq);
                 }
-                stream_id = id;
-                if let Some(list) = self.stream_packets.get_mut(id as usize) {
-                    list.push(packet_index as u32);
-                }
-                let summary = &mut self.streams[id as usize];
-                is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
-                let payload_len = parsed.l4_payload_len as u64;
-                summary.packet_count = summary.packet_count.saturating_add(1);
-                summary.last_pkt = packet_index as u32;
-                if is_b2a {
-                    summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
-                } else {
-                    summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
-                }
-                if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
-                    summary.truncated = true;
-                }
-                if caplen < origlen {
-                    summary.truncated = true;
-                }
-                if summary.app_proto.is_none() {
-                    summary.app_proto = app_proto_name(flags);
-                }
+                state.stream_id
+            };
+            if is_tcp
+                && (tcp_flags & 0x01 != 0 || tcp_flags & 0x04 != 0)
+                && let Some(state) = self.flows.get_mut(&key)
+            {
+                state.seen_fin_or_rst = true;
+            }
+            stream_id = id;
+            if let Some(list) = self.stream_packets.get_mut(id as usize) {
+                list.push(packet_index as u32);
+            }
+            let summary = &mut self.streams[id as usize];
+            is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
+            let payload_len = parsed.l4_payload_len as u64;
+            summary.packet_count = summary.packet_count.saturating_add(1);
+            summary.last_pkt = packet_index as u32;
+            if is_b2a {
+                summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
+            } else {
+                summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
+            }
+            if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
+                summary.truncated = true;
+            }
+            if caplen < origlen {
+                summary.truncated = true;
+            }
+            if summary.app_proto.is_none() {
+                summary.app_proto = app_proto_name(flags);
             }
         }
 
-        if stream_id == NO_STREAM {
-            if let (Some(src), Some(dst)) = (parsed.src_ip, parsed.dst_ip) {
-                if self.non_stream_endpoints.len() < 200_000 {
-                    self.non_stream_endpoints
-                        .insert(packet_index as u32, (src, dst));
-                }
-            }
+        if let Some(dir) = b2a_override {
+            is_b2a = dir;
+        }
+
+        if stream_id == NO_STREAM
+            && let (Some(src), Some(dst)) = (parsed.src_ip, parsed.dst_ip)
+            && self.non_stream_endpoints.len() < 200_000
+        {
+            self.non_stream_endpoints
+                .insert(packet_index as u32, (src, dst));
         }
 
         if flags & proto::MALFORMED != 0 {
@@ -585,8 +575,7 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             break;
         }
         if got < 16 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         let ts_sec = read_u32(&rh, 0, le) as i64;
@@ -594,26 +583,25 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
         let caplen = read_u32(&rh, 8, le);
         let origlen = read_u32(&rh, 12, le);
         if caplen as u64 > tf.remaining() {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         if caplen as u64 > builder.config.max_packet_bytes as u64 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(caplen as u64)?;
             continue;
         }
         let file_offset = tf.pos;
         let data = tf.read_vec(caplen as usize)?;
         if data.len() != caplen as usize {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
-        let ts_us = ts_sec
-            .saturating_mul(1_000_000)
-            .saturating_add(if nanos { ts_sub / 1000 } else { ts_sub });
+        let ts_us = ts_sec.saturating_mul(1_000_000).saturating_add(if nanos {
+            ts_sub / 1000
+        } else {
+            ts_sub
+        });
         let bytes_read = tf.pos;
         builder.process_packet(
             &data,
@@ -623,6 +611,7 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             file_offset,
             Some(ts_us),
             bytes_read,
+            None,
         );
     }
     Ok(())
@@ -726,8 +715,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             break;
         }
         if got < 8 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         let raw_type = [hdr[0], hdr[1], hdr[2], hdr[3]];
@@ -736,8 +724,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             let mut bom = [0u8; 4];
             let got = tf.read_full(&mut bom)?;
             if got < 4 {
-                builder.stats.malformed_count =
-                    builder.stats.malformed_count.saturating_add(1);
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
                 break;
             }
             let new_le = if bom == [0x4d, 0x3c, 0x2b, 0x1a] {
@@ -752,21 +739,25 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             le = new_le;
             saw_shb = true;
             let total_len = read_u32(&hdr, 4, le) as u64;
-            if total_len < 28 || total_len % 4 != 0 {
-                builder.stats.malformed_count =
-                    builder.stats.malformed_count.saturating_add(1);
+            if total_len < 28 || !total_len.is_multiple_of(4) {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
                 break;
             }
             let already = 12u64;
             let need = total_len - already;
-            if need > tf.remaining() {
-                builder.stats.malformed_count =
-                    builder.stats.malformed_count.saturating_add(1);
+            if need < 4 || need > tf.remaining() {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
                 let rem = tf.remaining();
                 tf.discard(rem)?;
                 break;
             }
-            tf.discard(need)?;
+            tf.discard(need - 4)?;
+            let mut tr = [0u8; 4];
+            let got = tf.read_full(&mut tr)?;
+            if got < 4 || read_u32(&tr, 0, le) as u64 != total_len {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
             interfaces.clear();
             continue;
         }
@@ -778,23 +769,26 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
 
         let block_type = read_u32(&hdr, 0, le);
         let total_len = read_u32(&hdr, 4, le) as u64;
-        if total_len < 12 || total_len % 4 != 0 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+        if total_len < 12 || !total_len.is_multiple_of(4) {
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         let body_len = (total_len - 12) as usize;
         if body_len as u64 + 4 > tf.remaining() {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             let rem = tf.remaining();
             tf.discard(rem)?;
             break;
         }
         if body_len > builder.config.max_packet_bytes {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
-            tf.discard(body_len as u64 + 4)?;
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+            tf.discard(body_len as u64)?;
+            let mut tr = [0u8; 4];
+            let got = tf.read_full(&mut tr)?;
+            if got < 4 || read_u32(&tr, 0, le) as u64 != total_len {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
             continue;
         }
 
@@ -803,8 +797,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             let mut tr = [0u8; 4];
             let got = tf.read_full(&mut tr)?;
             if got < 4 {
-                builder.stats.malformed_count =
-                    builder.stats.malformed_count.saturating_add(1);
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
                 break;
             }
             (Some(body), Some(tr))
@@ -813,13 +806,16 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             let mut tr = [0u8; 4];
             let got = tf.read_full(&mut tr)?;
             if got < 4 {
-                builder.stats.malformed_count =
-                    builder.stats.malformed_count.saturating_add(1);
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
                 break;
             }
             (None, Some(tr))
         };
-        let _ = trailing.map(|tr| read_u32(&tr, 0, le));
+        let trailer_ok = trailing.is_some_and(|tr| read_u32(&tr, 0, le) as u64 == total_len);
+        if !trailer_ok {
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+            break;
+        }
 
         match block_type {
             1 => {
@@ -870,6 +866,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         file_offset,
                         Some(ts_us),
                         bytes_read,
+                        None,
                     );
                 }
             }
@@ -907,6 +904,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         file_offset,
                         None,
                         bytes_read,
+                        None,
                     );
                 }
             }
@@ -943,7 +941,9 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
     let mut header = [0u8; 16];
     let got = tf.read_full(&mut header)?;
     if got < 16 {
-        return Err(CoreError::Malformed("btsnoop 文件头不足 16 字节".to_string()));
+        return Err(CoreError::Malformed(
+            "btsnoop 文件头不足 16 字节".to_string(),
+        ));
     }
     if &header[..8] != BTSNOOP_MAGIC {
         return Err(CoreError::UnsupportedFormat(
@@ -951,9 +951,14 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
         ));
     }
     let _version = read_u32(&header, 8, false);
-    let _datalink = read_u32(&header, 12, false);
-    // btsnoop records are HCI H4 payloads; expose them as Bluetooth HCI link type.
-    let link_type = 201u16;
+    let datalink = read_u32(&header, 12, false);
+    // Map btsnoop datalink types to capture link types.
+    let link_type = match datalink {
+        1001 | 1002 => 201u16, // H1/H4 HCI UART (unencapsulated / H4)
+        1003 => 195u16,
+        1004 => 200u16,
+        _ => 201u16,
+    };
 
     loop {
         if tf.remaining() == 0 {
@@ -965,29 +970,28 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             break;
         }
         if got < 24 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         let origlen = read_u32(&rh, 0, false);
         let caplen = read_u32(&rh, 4, false);
+        let flags = read_u32(&rh, 8, false);
+        let is_recv = flags & 0x01 != 0;
+        let _cmd_or_event = flags & 0x02 != 0;
         let ts_raw = read_u64(&rh, 16, false) as i64;
         if caplen as u64 > tf.remaining() {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         if caplen as u64 > builder.config.max_packet_bytes as u64 {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(caplen as u64)?;
             continue;
         }
         let file_offset = tf.pos;
         let data = tf.read_vec(caplen as usize)?;
         if data.len() != caplen as usize {
-            builder.stats.malformed_count =
-                builder.stats.malformed_count.saturating_add(1);
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
         let ts_us = ts_raw.saturating_sub(BTSNOOP_EPOCH_DELTA);
@@ -1000,6 +1004,7 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             file_offset,
             Some(ts_us),
             bytes_read,
+            Some(is_recv),
         );
     }
     Ok(())
@@ -1203,7 +1208,11 @@ mod tests {
         ch.extend_from_slice(&exts);
         let mut hs = Vec::new();
         hs.push(0x01);
-        hs.extend_from_slice(&[(ch.len() >> 16) as u8, (ch.len() >> 8) as u8, ch.len() as u8]);
+        hs.extend_from_slice(&[
+            (ch.len() >> 16) as u8,
+            (ch.len() >> 8) as u8,
+            ch.len() as u8,
+        ]);
         hs.extend_from_slice(&ch);
         let mut record = Vec::new();
         record.push(0x16);
@@ -1359,11 +1368,12 @@ mod tests {
         frame
     }
 
+    #[allow(clippy::type_complexity)]
     fn sample_frames() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         let http_req_payload =
             b"GET /flag HTTP/1.1\r\nHost: ctf.local\r\nUser-Agent: test\r\n\r\n".to_vec();
-        let http_resp_payload = b"HTTP/1.1 200 OK\r\nHost: ctf.local\r\nContent-Length: 2\r\n\r\nOK"
-            .to_vec();
+        let http_resp_payload =
+            b"HTTP/1.1 200 OK\r\nHost: ctf.local\r\nContent-Length: 2\r\n\r\nOK".to_vec();
         let dns_payload = dns_query_message("example.com");
         let tls_payload = tls_client_hello("secure.example", "h2");
         let frames = (
@@ -1414,27 +1424,19 @@ mod tests {
                 0x18,
             ),
         );
-        (
-            frames.0,
-            frames.1,
-            frames.2,
-            frames.3,
-            frames.4,
-            frames.5,
-        )
+        (frames.0, frames.1, frames.2, frames.3, frames.4, frames.5)
     }
 
     #[test]
     fn indexes_pcap_le_and_supports_detail_follow_and_filters() {
         let (http_req, http_resp, dns, tls, ftp, smtp) = sample_frames();
-        let http_req_payload =
-            b"GET /flag HTTP/1.1\r\nHost: ctf.local\r\nUser-Agent: test\r\n\r\n";
+        let http_req_payload = b"GET /flag HTTP/1.1\r\nHost: ctf.local\r\nUser-Agent: test\r\n\r\n";
         let http_resp_payload =
             b"HTTP/1.1 200 OK\r\nHost: ctf.local\r\nContent-Length: 2\r\n\r\nOK";
         let dns_payload = dns_query_message("example.com");
         let icmp = ipv4_icmp_frame(&[8, 0, 0, 0, 0, 1, 0, 1], [10, 0, 0, 1], [10, 0, 0, 4]);
         let arp = arp_frame();
-        let all_frames = vec![
+        let all_frames = [
             http_req.clone(),
             http_resp.clone(),
             dns.clone(),
@@ -1524,7 +1526,11 @@ mod tests {
         assert_eq!(detail.stream_id, Some(0));
         assert_eq!(detail.raw, http_req);
         assert_eq!(
-            detail.layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            detail
+                .layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>(),
             vec!["Frame", "Ethernet II", "IPv4", "TCP", "HTTP"]
         );
         assert!(detail.summary.contains("GET /flag"));
@@ -1600,15 +1606,24 @@ mod tests {
             vec![3]
         );
         assert_eq!(filter_packets(&index, "tcp.port == 443").unwrap(), vec![3]);
-        assert_eq!(filter_packets(&index, "tcp.flags.syn == 1").unwrap(), vec![3]);
-        assert_eq!(filter_packets(&index, "tcp.flags.fin == 1").unwrap(), vec![1]);
+        assert_eq!(
+            filter_packets(&index, "tcp.flags.syn == 1").unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            filter_packets(&index, "tcp.flags.fin == 1").unwrap(),
+            vec![1]
+        );
         assert_eq!(
             filter_packets(&index, "tcp.flags.ack == 1").unwrap(),
             vec![0, 1, 4, 5]
         );
         assert_eq!(filter_packets(&index, "udp.port == 53").unwrap(), vec![2]);
-        assert_eq!(filter_packets(&index, "tcp.stream == 0").unwrap(), vec![0, 1]);
-        assert_eq!(filter_packets(&index, "udp.stream == 1").unwrap(), vec![2]);
+        assert_eq!(
+            filter_packets(&index, "tcp.stream == 0").unwrap(),
+            vec![0, 1]
+        );
+        assert_eq!(filter_packets(&index, "udp.stream == 0").unwrap(), vec![2]);
         assert_eq!(filter_packets(&index, "ftp").unwrap(), vec![4]);
         assert_eq!(filter_packets(&index, "smtp").unwrap(), vec![5]);
         assert_eq!(filter_packets(&index, "icmp").unwrap(), vec![6]);
@@ -1621,10 +1636,7 @@ mod tests {
             filter_packets(&index, "ip.src == 10.0.0.1 && tcp.dstport in {21, 25}").unwrap(),
             vec![4, 5]
         );
-        assert_eq!(
-            filter_packets(&index, "!(tcp || udp)").unwrap(),
-            vec![6, 7]
-        );
+        assert_eq!(filter_packets(&index, "!(tcp || udp)").unwrap(), vec![6, 7]);
         assert_eq!(
             filter_packets(&index, "frame.number == 1 || frame.number == 8").unwrap(),
             vec![0, 7]
@@ -1654,8 +1666,7 @@ mod tests {
             ],
         );
         let temp = TempCapture::new("be", &pcap);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.format, CaptureFormat::Pcap);
         assert_eq!(index.packets.len(), 2);
         assert_eq!(index.base_ts_us, 100_123_456);
@@ -1670,8 +1681,7 @@ mod tests {
 
     #[test]
     fn indexes_pcapng_multi_section_with_dsb_and_spb() {
-        let http_req_payload =
-            b"GET /pcapng HTTP/1.1\r\nHost: ng.local\r\n\r\n".to_vec();
+        let http_req_payload = b"GET /pcapng HTTP/1.1\r\nHost: ng.local\r\n\r\n".to_vec();
         let http_req = ipv4_tcp_frame(
             &http_req_payload,
             [10, 1, 0, 1],
@@ -1682,14 +1692,19 @@ mod tests {
             0x18,
         );
         let dns_payload = dns_query_message("section2.example");
-        let dns_frame =
-            ipv4_udp_frame(&dns_payload, [10, 2, 0, 1], [10, 2, 0, 2], 40001, 53);
+        let dns_frame = ipv4_udp_frame(&dns_payload, [10, 2, 0, 1], [10, 2, 0, 2], 40001, 53);
 
         let mut ng = Vec::new();
         ng.extend_from_slice(&pcapng_shb(true));
         ng.extend_from_slice(&pcapng_idb(true, 1, 65535, Some(9)));
         let ns_ticks = 1_700_000_000_000_000_000u64;
-        ng.extend_from_slice(&pcapng_epb(true, 0, ns_ticks, &http_req, http_req.len() as u32));
+        ng.extend_from_slice(&pcapng_epb(
+            true,
+            0,
+            ns_ticks,
+            &http_req,
+            http_req.len() as u32,
+        ));
         let secret = b"CLIENT_HANDSHAKE_TRAFFIC_SECRET 00 11\n";
         ng.extend_from_slice(&pcapng_dsb(true, 1, secret));
         // Second section, big-endian, default microsecond resolution.
@@ -1707,8 +1722,7 @@ mod tests {
         ng.extend_from_slice(&pcapng_idb(true, 1, 65535, None));
         ng.extend_from_slice(&pcapng_spb(true, http_req.len() as u32, &http_req));
         let temp = TempCapture::new("ng", &ng);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
 
         assert_eq!(index.format, CaptureFormat::PcapNg);
         assert_eq!(index.packets.len(), 3);
@@ -1753,8 +1767,7 @@ mod tests {
         // A truncated trailing block header must not abort the whole file.
         ng.extend_from_slice(&[0x06, 0x00, 0x00, 0x00, 0xff]);
         let temp = TempCapture::new("ngtrunc", &ng);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.packets.len(), 1);
         assert_eq!(index.read_packet_bytes(0).unwrap(), frame);
         assert!(index.stats.malformed_count >= 1);
@@ -1767,13 +1780,9 @@ mod tests {
         let unix_us = 1_700_000_000_000_000i64;
         let raw1 = (unix_us + BTSNOOP_EPOCH_DELTA) as u64;
         let raw2 = (unix_us + BTSNOOP_EPOCH_DELTA + 1_000_000) as u64;
-        let bytes = build_btsnoop(&[
-            (raw1, payload1.clone()),
-            (raw2, payload2.clone()),
-        ]);
+        let bytes = build_btsnoop(&[(raw1, payload1.clone()), (raw2, payload2.clone())]);
         let temp = TempCapture::new("bts", &bytes);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.format, CaptureFormat::Btsnoop);
         assert_eq!(index.packets.len(), 2);
         assert_eq!(index.base_ts_us, unix_us);
@@ -1825,8 +1834,7 @@ mod tests {
             ],
         );
         let temp = TempCapture::new("frag", &pcap);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.packets.len(), 2);
         assert!(index.packets[0].proto_flags & proto::FRAGMENTED != 0);
         assert!(index.packets[1].proto_flags & proto::FRAGMENTED != 0);
@@ -1840,10 +1848,11 @@ mod tests {
         assert_eq!(index.read_packet_bytes(0).unwrap(), frag1);
         assert_eq!(index.read_packet_bytes(1).unwrap(), frag2);
 
-        let mut strict_cfg = ReassemblyConfig::default();
-        strict_cfg.max_frag_count = 1;
-        let limited =
-            index_capture(temp.path(), &strict_cfg, |_| {}).unwrap();
+        let strict_cfg = ReassemblyConfig {
+            max_frag_count: 1,
+            ..Default::default()
+        };
+        let limited = index_capture(temp.path(), &strict_cfg, |_| {}).unwrap();
         assert_eq!(limited.stats.fragment_drops, 1);
         assert!(limited.packets[1].proto_flags & proto::UDP == 0);
     }
@@ -1869,15 +1878,8 @@ mod tests {
         l4.extend_from_slice(&[0, 0, 0, 0]);
         l4.extend_from_slice(payload);
         let split = 24usize;
-        let frag1 = ipv4_fragment_frame(
-            [10, 8, 0, 1],
-            [10, 8, 0, 2],
-            0x42,
-            6,
-            0,
-            true,
-            &l4[..split],
-        );
+        let frag1 =
+            ipv4_fragment_frame([10, 8, 0, 1], [10, 8, 0, 2], 0x42, 6, 0, true, &l4[..split]);
         let frag2 = ipv4_fragment_frame(
             [10, 8, 0, 1],
             [10, 8, 0, 2],
@@ -1897,8 +1899,7 @@ mod tests {
             ],
         );
         let temp = TempCapture::new("tcpreasm", &pcap);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.streams.len(), 1);
         assert_eq!(index.packets[1].stream_id, 0);
         assert_eq!(index.packets_for_stream(0), &[1]);
@@ -1924,17 +1925,9 @@ mod tests {
     #[test]
     fn tcp_flow_splits_on_new_isn_or_after_fin_but_not_syn_retransmit() {
         let syn = |seq: u32, flags: u8| {
-            ipv4_tcp_frame(
-                b"",
-                [10, 10, 0, 1],
-                [10, 10, 0, 2],
-                5000,
-                80,
-                seq,
-                flags,
-            )
+            ipv4_tcp_frame(b"", [10, 10, 0, 1], [10, 10, 0, 2], 5000, 80, seq, flags)
         };
-        let frames = vec![
+        let frames = [
             syn(100, 0x02),
             syn(100, 0x02),
             syn(101, 0x11),
@@ -1948,8 +1941,7 @@ mod tests {
             .collect();
         let pcap = build_pcap(true, false, 1, &packets);
         let temp = TempCapture::new("flows", &pcap);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.streams.len(), 3);
         let ids: Vec<u32> = index.packets.iter().map(|p| p.stream_id).collect();
         assert_eq!(ids, vec![0, 0, 0, 1, 2]);
@@ -1961,24 +1953,12 @@ mod tests {
     #[test]
     fn mixed_spb_and_epb_pcapng_ignores_missing_timestamps() {
         let dns_payload = dns_query_message("mixed.example");
-        let frame = ipv4_udp_frame(
-            &dns_payload,
-            [10, 11, 0, 1],
-            [10, 11, 0, 2],
-            53000,
-            53,
-        );
+        let frame = ipv4_udp_frame(&dns_payload, [10, 11, 0, 1], [10, 11, 0, 2], 53000, 53);
         let base_ticks = 1_700_000_000_000_000u64;
         let mut ng = Vec::new();
         ng.extend_from_slice(&pcapng_shb(true));
         ng.extend_from_slice(&pcapng_idb(true, 1, 65535, None));
-        ng.extend_from_slice(&pcapng_epb(
-            true,
-            0,
-            base_ticks,
-            &frame,
-            frame.len() as u32,
-        ));
+        ng.extend_from_slice(&pcapng_epb(true, 0, base_ticks, &frame, frame.len() as u32));
         ng.extend_from_slice(&pcapng_spb(true, frame.len() as u32, &frame));
         ng.extend_from_slice(&pcapng_epb(
             true,
@@ -1988,8 +1968,7 @@ mod tests {
             frame.len() as u32,
         ));
         let temp = TempCapture::new("mixedts", &ng);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(index.packets.len(), 3);
         assert_eq!(index.packets[0].ts_rel_us, 0);
         assert_eq!(index.packets[1].ts_rel_us, 0);
@@ -2007,17 +1986,15 @@ mod tests {
         let http_frame = ipv4_tcp_frame(
             http_payload,
             [10, 7, 0, 1],
-            [10, 7, 0,2],
+            [10, 7, 0, 2],
             51000,
             80,
             1,
             0x18,
         );
         let dns_payload = dns_query_message("fast.example");
-        let dns_frame =
-            ipv4_udp_frame(&dns_payload, [10, 7, 0, 1], [8, 8, 8, 8], 52000, 53);
-        let icmp_frame =
-            ipv4_icmp_frame(&[8, 0, 0, 0, 0, 1, 0, 1], [10, 7, 0, 9], [10, 7, 0, 10]);
+        let dns_frame = ipv4_udp_frame(&dns_payload, [10, 7, 0, 1], [8, 8, 8, 8], 52000, 53);
+        let icmp_frame = ipv4_icmp_frame(&[8, 0, 0, 0, 0, 1, 0, 1], [10, 7, 0, 9], [10, 7, 0, 10]);
         let pcap = build_pcap(
             true,
             false,
@@ -2029,8 +2006,7 @@ mod tests {
             ],
         );
         let temp = TempCapture::new("fastpath", &pcap);
-        let index =
-            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
         std::fs::remove_file(temp.path()).unwrap();
         assert!(!index.path.exists());
 

@@ -366,7 +366,17 @@ fn show_artifacts_tab(
             .column(Column::initial(52.0).at_least(40.0))
             .column(Column::remainder().at_least(140.0))
             .header(24.0, |mut h| {
-                for name in ["#", "来源", "流", "文件名", "声明类型", "真实魔数", "大小", "熵", "风险标记"] {
+                for name in [
+                    "#",
+                    "来源",
+                    "流",
+                    "文件名",
+                    "声明类型",
+                    "真实魔数",
+                    "大小",
+                    "熵",
+                    "风险标记",
+                ] {
                     h.col(|ui| {
                         ui.label(RichText::new(name).size(11.3).strong().color(t.text_muted));
                     });
@@ -382,17 +392,33 @@ fn show_artifacts_tab(
                     let mut clicked = false;
                     row.col(|ui| {
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(a.id.to_string()).monospace().size(11.2)).sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(a.id.to_string()).monospace().size(11.2),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(source_label(a.source)).size(11.2).color(t.primary)).sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(source_label(a.source))
+                                        .size(11.2)
+                                        .color(t.primary),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
                         if ui
-                            .link(RichText::new(format!("#{}", a.stream_id)).monospace().size(11.2))
+                            .link(
+                                RichText::new(format!("#{}", a.stream_id))
+                                    .monospace()
+                                    .size(11.2),
+                            )
                             .clicked()
                         {
                             action = Some(WorkbenchAction::FollowStream(a.stream_id));
@@ -400,12 +426,25 @@ fn show_artifacts_tab(
                     });
                     row.col(|ui| {
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(&a.filename).size(11.5)).truncate().sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(RichText::new(&a.filename).size(11.5))
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(&a.declared_mime).monospace().size(10.8).color(t.text_secondary)).truncate().sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(&a.declared_mime)
+                                        .monospace()
+                                        .size(10.8)
+                                        .color(t.text_secondary),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
@@ -420,7 +459,11 @@ fn show_artifacts_tab(
                                     })
                                     .monospace()
                                     .size(10.8)
-                                    .color(if mismatch { t.err } else { t.ok }),
+                                    .color(if mismatch {
+                                        t.err
+                                    } else {
+                                        t.ok
+                                    }),
                                 )
                                 .truncate()
                                 .sense(egui::Sense::click()),
@@ -446,31 +489,61 @@ fn show_artifacts_tab(
                             .clicked();
                     });
                     row.col(|ui| {
-                        let ec = if a.entropy > 7.4 { t.warn } else { t.text_secondary };
+                        let ec = if a.entropy > 7.4 {
+                            t.warn
+                        } else {
+                            t.text_secondary
+                        };
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(format!("{:.2}", a.entropy)).monospace().size(11.2).color(ec)).sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(format!("{:.2}", a.entropy))
+                                        .monospace()
+                                        .size(11.2)
+                                        .color(ec),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
                         if a.risks.is_empty() {
                             clicked |= ui
-                                .add(egui::Label::new(RichText::new("正常").size(11.0).color(t.text_muted)).sense(egui::Sense::click()))
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new("正常").size(11.0).color(t.text_muted),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
                                 .clicked();
                         } else {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 for r in &a.risks {
                                     let c = match r {
-                                        ArtifactRisk::ExtMismatch | ArtifactRisk::Executable => t.err,
-                                        ArtifactRisk::PolyglotTail | ArtifactRisk::EmbeddedMagic => t.warn,
+                                        ArtifactRisk::ExtMismatch | ArtifactRisk::Executable => {
+                                            t.err
+                                        }
+                                        ArtifactRisk::PolyglotTail
+                                        | ArtifactRisk::EmbeddedMagic => t.warn,
                                         ArtifactRisk::HighEntropy => t.primary,
                                     };
                                     Frame::new()
-                                        .fill(Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28))
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            c.r(),
+                                            c.g(),
+                                            c.b(),
+                                            28,
+                                        ))
                                         .corner_radius(CornerRadius::same(4))
                                         .inner_margin(Margin::symmetric(5, 1))
                                         .show(ui, |ui| {
-                                            ui.label(RichText::new(risk_label(*r)).size(10.5).strong().color(c));
+                                            ui.label(
+                                                RichText::new(risk_label(*r))
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(c),
+                                            );
                                         });
                                 }
                             });
@@ -498,21 +571,24 @@ fn show_artifacts_tab(
             card_frame(t).show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&art.filename).strong().size(13.5).color(t.text_primary));
+                        ui.label(
+                            RichText::new(&art.filename)
+                                .strong()
+                                .size(13.5)
+                                .color(t.text_primary),
+                        );
                         ui.label(
                             RichText::new(format!("({})", fmt_bytes(art.size)))
                                 .size(12.0)
                                 .color(t.text_muted),
                         );
                         if art.truncated {
-                            ui.label(
-                                RichText::new("[已截断]")
-                                    .size(11.5)
-                                    .strong()
-                                    .color(t.warn),
-                            );
+                            ui.label(RichText::new("[已截断]").size(11.5).strong().color(t.warn));
                         }
-                        if ui.small_button(format!("追踪流 #{}", art.stream_id)).clicked() {
+                        if ui
+                            .small_button(format!("追踪流 #{}", art.stream_id))
+                            .clicked()
+                        {
                             action = Some(WorkbenchAction::FollowStream(art.stream_id));
                         }
                         if ui.small_button("写入只读隔离区").clicked() {
@@ -562,10 +638,8 @@ fn show_artifacts_tab(
             let qdir = default_quarantine_dir();
             match write_quarantined_artifact(&artifacts[sel], capture_path, &qdir) {
                 Ok(p) => {
-                    state.status_msg = Some((
-                        format!("已隔离落盘（只读 .bin）：{}", p.display()),
-                        false,
-                    ));
+                    state.status_msg =
+                        Some((format!("已隔离落盘（只读 .bin）：{}", p.display()), false));
                 }
                 Err(e) => {
                     state.status_msg = Some((format!("隔离失败：{e}"), true));
@@ -592,6 +666,13 @@ fn show_artifacts_tab(
                         if let Ok(meta) = std::fs::metadata(&path) {
                             let mut perms = meta.permissions();
                             if perms.readonly() {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt as _;
+                                    perms.set_mode(0o600);
+                                }
+                                #[cfg(not(unix))]
+                                #[allow(clippy::permissions_set_readonly_false)]
                                 perms.set_readonly(false);
                                 let _ = std::fs::set_permissions(&path, perms);
                             }
@@ -647,7 +728,10 @@ fn show_http_tree_tab(
     card_frame(t).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut state.hide_404, "一键隐藏全 404 路径");
-            ui.checkbox(&mut state.fold_static, "折叠正常静态资源（伪装异常自动豁免）");
+            ui.checkbox(
+                &mut state.fold_static,
+                "折叠正常静态资源（伪装异常自动豁免）",
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut state.http_search)
                     .hint_text("筛选 Host / Path...")
@@ -692,7 +776,8 @@ fn show_http_tree_tab(
             .column(Column::initial(140.0).at_least(90.0))
             .column(Column::remainder().at_least(140.0))
             .header(24.0, |mut h| {
-                for name in ["分类", "Host", "路径", "请求数", "状态码分布", "说明 / 流"] {
+                for name in ["分类", "Host", "路径", "请求数", "状态码分布", "说明 / 流"]
+                {
                     h.col(|ui| {
                         ui.label(RichText::new(name).size(11.3).strong().color(t.text_muted));
                     });
@@ -714,11 +799,19 @@ fn show_http_tree_tab(
                         ui.label(RichText::new(lbl).size(11.2).strong().color(color));
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&n.host).monospace().size(11.2)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(&n.host).monospace().size(11.2))
+                                .truncate(),
+                        );
                     });
                     row.col(|ui| {
                         if ui
-                            .link(RichText::new(&n.path).monospace().size(11.3).color(t.primary))
+                            .link(
+                                RichText::new(&n.path)
+                                    .monospace()
+                                    .size(11.3)
+                                    .color(t.primary),
+                            )
                             .on_hover_text("点击在包列表中过滤该路径")
                             .clicked()
                         {
@@ -738,7 +831,15 @@ fn show_http_tree_tab(
                             .map(|(code, cnt)| format!("{code}×{cnt}"))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        ui.add(egui::Label::new(RichText::new(codes).monospace().size(10.8).color(t.text_secondary)).truncate());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(codes)
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(t.text_secondary),
+                            )
+                            .truncate(),
+                        );
                     });
                     row.col(|ui| {
                         ui.horizontal(|ui| {
@@ -894,16 +995,14 @@ fn show_bookmarks_tab(
         }
         for (i, bm) in state.bookmarks.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                if let Some(fidx) = bm.frame_idx {
-                    if ui.link(RichText::new(format!("包 #{}", fidx + 1)).monospace().color(t.primary)).clicked() {
+                if let Some(fidx) = bm.frame_idx
+                    && ui.link(RichText::new(format!("包 #{}", fidx + 1)).monospace().color(t.primary)).clicked() {
                         action = Some(WorkbenchAction::JumpPacket(fidx));
                     }
-                }
-                if let Some(sid) = bm.stream_id {
-                    if ui.link(RichText::new(format!("流 #{sid}")).monospace().color(t.ok)).clicked() {
+                if let Some(sid) = bm.stream_id
+                    && ui.link(RichText::new(format!("流 #{sid}")).monospace().color(t.ok)).clicked() {
                         action = Some(WorkbenchAction::FollowStream(sid));
                     }
-                }
                 ui.label(RichText::new(&bm.label).size(12.0).color(t.text_primary));
                 ui.add(
                     egui::TextEdit::singleline(&mut bm.note)

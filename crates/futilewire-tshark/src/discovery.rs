@@ -42,7 +42,9 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(windows)]
     {
         push(PathBuf::from(r"C:\Program Files\Wireshark\tshark.exe"));
-        push(PathBuf::from(r"C:\Program Files (x86)\Wireshark\tshark.exe"));
+        push(PathBuf::from(
+            r"C:\Program Files (x86)\Wireshark\tshark.exe",
+        ));
     }
     #[cfg(not(windows))]
     {

@@ -57,15 +57,17 @@ fn main() -> eframe::Result {
 
     // If default Wgpu initialization fails (e.g. VM/RDP without DX12/Vulkan),
     // re-launch once in Glow/OpenGL mode so Winit gets a clean EventLoop.
-    if res.is_err() && !explicit_renderer && renderer == eframe::Renderer::Wgpu {
-        if let Ok(exe) = std::env::current_exe() {
-            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-            let _ = std::process::Command::new(exe)
-                .args(args)
-                .env("FUTILEWIRE_RENDERER", "glow")
-                .spawn();
-            return Ok(());
-        }
+    if res.is_err()
+        && !explicit_renderer
+        && renderer == eframe::Renderer::Wgpu
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let _ = std::process::Command::new(exe)
+            .args(args)
+            .env("FUTILEWIRE_RENDERER", "glow")
+            .spawn();
+        return Ok(());
     }
 
     res

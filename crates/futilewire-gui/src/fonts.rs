@@ -51,7 +51,10 @@ pub fn configure_fonts(ctx: &egui::Context) -> LoadedFonts {
             r"C:\Windows\Fonts\lucon.ttf",
         ]
     } else if cfg!(target_os = "macos") {
-        &["/System/Library/Fonts/SFNSMono.ttf", "/Library/Fonts/Menlo.ttc"]
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/Library/Fonts/Menlo.ttc",
+        ]
     } else {
         &[
             "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",

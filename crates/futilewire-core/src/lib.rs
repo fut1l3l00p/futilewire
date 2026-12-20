@@ -28,9 +28,7 @@ pub use model::{
 };
 pub use protocols::{ParsedPacket, parse_packet};
 pub use reader::index_capture;
-pub use reassembly::{
-    FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStreamAssembler,
-};
+pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStreamAssembler};
 pub use search::{ClueHit, ClueKind, find_default_clues, search_clues};
 
 #[cfg(test)]

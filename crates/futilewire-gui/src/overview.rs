@@ -387,12 +387,26 @@ impl OverviewStats {
             }
         };
 
-        push_h(&mut hierarchy, 0, "Frame", "Frame", "", (total_packets, total_wire_bytes));
+        push_h(
+            &mut hierarchy,
+            0,
+            "Frame",
+            "Frame",
+            "",
+            (total_packets, total_wire_bytes),
+        );
         push_h(&mut hierarchy, 1, "Ethernet / IP 链路", "TCP", "", eth_c);
         push_h(&mut hierarchy, 1, "USB 捕获", "USB", "", usb_c);
         push_h(&mut hierarchy, 1, "IEEE 802.11", "802.11", "", wifi_c);
         push_h(&mut hierarchy, 1, "Bluetooth HCI", "Bluetooth", "", bt_c);
-        push_h(&mut hierarchy, 2, "IPv4", "IPv4", "ip.addr != 0.0.0.0", ipv4_c);
+        push_h(
+            &mut hierarchy,
+            2,
+            "IPv4",
+            "IPv4",
+            "ip.addr != 0.0.0.0",
+            ipv4_c,
+        );
         push_h(&mut hierarchy, 2, "IPv6", "IPv6", "", ipv6_c);
         push_h(&mut hierarchy, 2, "ARP", "ARP", "arp", arp_c);
         push_h(&mut hierarchy, 3, "TCP", "TCP", "tcp", tcp_c);
@@ -459,10 +473,7 @@ impl OverviewStats {
                 TransportProto::Icmp => "ICMP",
                 TransportProto::Other(_) => "Other",
             };
-            let proto_label = s
-                .app_proto
-                .clone()
-                .unwrap_or_else(|| trans_str.to_string());
+            let proto_label = s.app_proto.clone().unwrap_or_else(|| trans_str.to_string());
             let src = if s.src_port != 0 {
                 format!("{}:{}", s.src_ip, s.src_port)
             } else {
@@ -508,15 +519,17 @@ impl OverviewStats {
 
         let mut ports: Vec<PortRow> = port_map
             .into_iter()
-            .map(|((transport, port), (stream_count, packets, bytes))| PortRow {
-                port,
-                transport,
-                guess_service: well_known_service(port),
-                stream_count,
-                packets,
-                bytes,
-                byte_pct: bytes as f32 / tot_b * 100.0,
-            })
+            .map(
+                |((transport, port), (stream_count, packets, bytes))| PortRow {
+                    port,
+                    transport,
+                    guess_service: well_known_service(port),
+                    stream_count,
+                    packets,
+                    bytes,
+                    byte_pct: bytes as f32 / tot_b * 100.0,
+                },
+            )
             .collect();
         ports.sort_by_key(|p| std::cmp::Reverse(p.bytes));
 
@@ -729,12 +742,11 @@ fn sort_header_btn<T: Copy + Eq>(
         label.to_string()
     };
     let resp = ui.add(
-        egui::Label::new(
-            RichText::new(text)
-                .size(11.5)
-                .strong()
-                .color(if active { t.primary } else { t.text_secondary }),
-        )
+        egui::Label::new(RichText::new(text).size(11.5).strong().color(if active {
+            t.primary
+        } else {
+            t.text_secondary
+        }))
         .sense(egui::Sense::click()),
     );
     if resp.hovered() {

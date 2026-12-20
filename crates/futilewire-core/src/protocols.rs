@@ -123,10 +123,7 @@ pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
             out.summary = format!("USB capture ({} bytes, linktype {link_type})", bytes.len());
         }
         _ => {
-            if bytes
-                .first()
-                .is_some_and(|b| matches!(b >> 4, 4 | 6))
-            {
+            if bytes.first().is_some_and(|b| matches!(b >> 4, 4 | 6)) {
                 parse_raw_ip(&mut out, bytes);
             } else {
                 out.proto_flags |= proto::MALFORMED;
@@ -200,7 +197,11 @@ fn parse_loopback(out: &mut ParsedPacket, bytes: &[u8]) {
     }
     let le = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let be = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let family = if matches!(le, 2 | 10 | 24 | 28 | 30) { le } else { be };
+    let family = if matches!(le, 2 | 10 | 24 | 28 | 30) {
+        le
+    } else {
+        be
+    };
     let is_v6 = matches!(family, 10 | 24 | 28 | 30);
     let mut fields = Vec::new();
     field(&mut fields, "loopback.family", family);
@@ -312,6 +313,9 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
     }
     if subtype & 0x08 != 0 {
         header_len += 2; // QoS control
+        if flags & 0x80 != 0 {
+            header_len += 4; // HT control (Order bit)
+        }
     }
     if frame.len() < header_len {
         out.proto_flags |= proto::TRUNCATED;
@@ -432,9 +436,8 @@ fn parse_ipv4(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
             payload_offset: base + ihl,
             payload_len: available_end.saturating_sub(ihl),
         });
-        out.summary = format!(
-            "IPv4 fragment id=0x{id:04x} offset={frag_offset} mf={more_fragments}"
-        );
+        out.summary =
+            format!("IPv4 fragment id=0x{id:04x} offset={frag_offset} mf={more_fragments}");
         return;
     }
 
@@ -442,13 +445,7 @@ fn parse_ipv4(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
         out.summary = format!("IPv4 {src} -> {dst} proto={protocol}");
         return;
     }
-    parse_transport(
-        out,
-        protocol,
-        &bytes[ihl..available_end],
-        base + ihl,
-        4,
-    );
+    parse_transport(out, protocol, &bytes[ihl..available_end], base + ihl, 4);
 }
 
 fn parse_ipv6(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
@@ -690,7 +687,10 @@ fn parse_icmp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, v6: b
         (true, 129) => "ICMPv6 echo reply".to_string(),
         (true, 135) => "ICMPv6 neighbor solicitation".to_string(),
         (true, 136) => "ICMPv6 neighbor advertisement".to_string(),
-        _ => format!("ICMP{} type={icmp_type} code={code}", if v6 { "v6" } else { "" }),
+        _ => format!(
+            "ICMP{} type={icmp_type} code={code}",
+            if v6 { "v6" } else { "" }
+        ),
     };
 }
 
@@ -889,33 +889,28 @@ pub fn parse_tls_client_hello_metadata(payload: &[u8]) -> (Option<String>, Optio
             break;
         }
         for message in record.msg {
-            if let TlsMessage::Handshake(TlsMessageHandshake::ClientHello(hello)) = message {
-                if let Some(ext_bytes) = hello.ext {
-                    if let Ok((_, extensions)) = parse_tls_client_hello_extensions(ext_bytes) {
-                        for extension in extensions {
-                            match extension {
-                                TlsExtension::SNI(names) => {
-                                    for (_kind, name) in names {
-                                        if !name.is_empty() {
-                                            sni = Some(
-                                                String::from_utf8_lossy(name).into_owned(),
-                                            );
-                                            break;
-                                        }
-                                    }
+            if let TlsMessage::Handshake(TlsMessageHandshake::ClientHello(hello)) = message
+                && let Some(ext_bytes) = hello.ext
+                && let Ok((_, extensions)) = parse_tls_client_hello_extensions(ext_bytes)
+            {
+                for extension in extensions {
+                    match extension {
+                        TlsExtension::SNI(names) => {
+                            for (_kind, name) in names {
+                                if !name.is_empty() {
+                                    sni = Some(String::from_utf8_lossy(name).into_owned());
+                                    break;
                                 }
-                                TlsExtension::ALPN(protocols) => {
-                                    for proto in protocols {
-                                        if !proto.is_empty() {
-                                            alpns.push(
-                                                String::from_utf8_lossy(proto).into_owned(),
-                                            );
-                                        }
-                                    }
-                                }
-                                _ => {}
                             }
                         }
+                        TlsExtension::ALPN(protocols) => {
+                            for proto in protocols {
+                                if !proto.is_empty() {
+                                    alpns.push(String::from_utf8_lossy(proto).into_owned());
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1016,7 +1011,10 @@ fn classify_plaintext(line: &str, sport: u16, dport: u16) -> Option<PlainApp> {
             "150" | "200" | "213" | "226" | "227" | "230" | "257" | "331"
         );
     let smtp_resp = starts_code
-        && matches!(&upper[..3], "220" | "221" | "235" | "250" | "334" | "354" | "530" | "535");
+        && matches!(
+            &upper[..3],
+            "220" | "221" | "235" | "250" | "334" | "354" | "530" | "535"
+        );
 
     if ftp_port && !smtp_port {
         return Some(PlainApp::Ftp);
@@ -1059,13 +1057,26 @@ fn detect_application(
         };
         if msg.len() >= 12 {
             out.proto_flags |= proto::DNS;
+            let dns_flags = be16(msg, 2).unwrap_or(0);
+            let is_response = dns_flags & 0x8000 != 0;
+            let rcode = dns_flags & 0x000f;
+            let ancount = be16(msg, 6).unwrap_or(0);
+            let mut suffix = String::new();
+            if ancount > 0 {
+                suffix.push_str(&format!(" (ancount={ancount})"));
+            } else if rcode != 0 {
+                suffix.push_str(&format!(" (rcode={rcode})"));
+            }
             let parsed = parse_dns_qname(msg);
             let mut fields = Vec::new();
             if let Some((qname, qtype)) = parsed {
                 field(&mut fields, "dns.qry.name", &qname);
                 field(&mut fields, "dns.qry.type", qtype);
                 out.dns_qname = Some(qname.clone());
-                out.summary = format!("DNS query {qname} type {qtype}");
+                let kind = if is_response { "response" } else { "query" };
+                out.summary = format!("DNS {kind} {qname} type {qtype}{suffix}");
+            } else if is_response {
+                out.summary = format!("DNS response{suffix}");
             } else {
                 out.summary = "DNS".to_string();
             }
@@ -1120,10 +1131,8 @@ fn detect_application(
 
         let tls_port = matches!(src_port, 443 | 8443 | 465 | 993 | 995)
             || matches!(dst_port, 443 | 8443 | 465 | 993 | 995);
-        let looks_like_other_tls_record = tls_port
-            && payload
-                .first()
-                .is_some_and(|b| matches!(b, 0x14..=0x18));
+        let looks_like_other_tls_record =
+            tls_port && payload.first().is_some_and(|b| matches!(b, 0x14..=0x18));
         if looks_like_tls(payload) || looks_like_other_tls_record {
             out.proto_flags |= proto::TLS;
             let (sni, alpn) = parse_tls_client_hello_metadata(payload);
@@ -1167,16 +1176,13 @@ fn detect_application(
                     out.summary = format!("SMTP {line}");
                 }
             }
-            return;
         }
     } else if src_port == 21 || dst_port == 21 {
         out.proto_flags |= proto::FTP;
         out.summary = "FTP data".to_string();
-        return;
     } else if matches!(src_port, 25 | 587) || matches!(dst_port, 25 | 587) {
         out.proto_flags |= proto::SMTP;
         out.summary = "SMTP data".to_string();
-        return;
     }
 }
 
@@ -1190,13 +1196,12 @@ mod tests {
         let mut msg = vec![
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        let name = [7u8, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0];
+        let name = [
+            7u8, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0,
+        ];
         msg.extend_from_slice(&name);
         msg.extend_from_slice(&[0, 1, 0, 1]);
-        assert_eq!(
-            parse_dns_qname(&msg),
-            Some(("example.com".to_string(), 1))
-        );
+        assert_eq!(parse_dns_qname(&msg), Some(("example.com".to_string(), 1)));
 
         // Malicious self-pointer must terminate with None.
         let mut looped = vec![0u8; 12];

@@ -107,10 +107,10 @@ fn build_index(frames: Vec<FrameSpec>, streams: Vec<StreamSummary>) -> CaptureIn
     }
     let mut stream_packets = vec![Vec::new(); streams.len()];
     for (i, spec) in frames.iter().enumerate() {
-        if spec.stream_id != NO_STREAM {
-            if let Some(list) = stream_packets.get_mut(spec.stream_id as usize) {
-                list.push(i as u32);
-            }
+        if spec.stream_id != NO_STREAM
+            && let Some(list) = stream_packets.get_mut(spec.stream_id as usize)
+        {
+            list.push(i as u32);
         }
     }
     let ts_missing = vec![0u8; frames.len().div_ceil(8)];
@@ -161,8 +161,7 @@ fn stream_summary(
 #[test]
 fn chunked_and_gzip_decoding_works_with_caps() {
     let body = b"hello chunked gzip world";
-    let mut encoder =
-        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(body).unwrap();
     let gz = encoder.finish().unwrap();
     let mut chunked = Vec::new();
@@ -260,9 +259,11 @@ fn http_keepalive_static_spoof_and_all_404_tree() {
     assert!(!shell.spoof_reasons.is_empty());
 
     let artifacts = extract_artifacts(&index, &txns, 4096);
-    assert!(artifacts
-        .iter()
-        .any(|a| a.source == ArtifactSource::HttpUpload && a.filename == "a.png"));
+    assert!(
+        artifacts
+            .iter()
+            .any(|a| a.source == ArtifactSource::HttpUpload && a.filename == "a.png")
+    );
     let _ = std::fs::remove_file(&index.path);
 }
 
@@ -295,7 +296,15 @@ fn jpeg_png_polyglot_tail_detected_and_carved() {
         v.extend_from_slice(&jpeg);
         v
     };
-    streams.push(stream_summary(0, client, server, 41000, 80, Some("HTTP"), 2));
+    streams.push(stream_summary(
+        0,
+        client,
+        server,
+        41000,
+        80,
+        Some("HTTP"),
+        2,
+    ));
     frames.push(FrameSpec {
         stream_id: 0,
         is_b2a: false,
@@ -321,7 +330,15 @@ fn jpeg_png_polyglot_tail_detected_and_carved() {
         v.extend_from_slice(&png);
         v
     };
-    streams.push(stream_summary(1, client, server, 41001, 80, Some("HTTP"), 2));
+    streams.push(stream_summary(
+        1,
+        client,
+        server,
+        41001,
+        80,
+        Some("HTTP"),
+        2,
+    ));
     frames.push(FrameSpec {
         stream_id: 1,
         is_b2a: false,
@@ -341,7 +358,10 @@ fn jpeg_png_polyglot_tail_detected_and_carved() {
     let txns = extract_http_transactions(&index, 4096);
     let artifacts = extract_artifacts(&index, &txns, 4096);
     assert_eq!(artifacts.len(), 2);
-    let jpg_art = artifacts.iter().find(|a| a.filename == "photo.jpg").unwrap();
+    let jpg_art = artifacts
+        .iter()
+        .find(|a| a.filename == "photo.jpg")
+        .unwrap();
     assert_eq!(jpg_art.tail_offset, Some(jpeg_end));
     assert!(jpg_art.risks.contains(&ArtifactRisk::PolyglotTail));
     assert!(jpg_art.risks.contains(&ArtifactRisk::EmbeddedMagic));
@@ -402,12 +422,16 @@ fn ftp_pasv_retr_extracts_data_stream_and_credentials() {
     assert_eq!(artifacts[0].data, data);
 
     let clues = find_default_clues(&index, &[], 32);
-    assert!(clues
-        .iter()
-        .any(|c| c.kind == ClueKind::Credential && c.matched == "USER alice"));
-    assert!(clues
-        .iter()
-        .any(|c| c.kind == ClueKind::Credential && c.matched == "PASS s3cr3t"));
+    assert!(
+        clues
+            .iter()
+            .any(|c| c.kind == ClueKind::Credential && c.matched == "USER alice")
+    );
+    assert!(
+        clues
+            .iter()
+            .any(|c| c.kind == ClueKind::Credential && c.matched == "PASS s3cr3t")
+    );
     let _ = std::fs::remove_file(&index.path);
 }
 
@@ -490,9 +514,20 @@ fn export_sanitizes_names_and_quarantine_refuses_capture_dir() {
         format!("{}.bin", artifact.sha256)
     );
     assert_eq!(std::fs::read(&qpath).unwrap(), b"hello");
-    let mut perms = std::fs::metadata(&qpath).unwrap().permissions();
-    perms.set_readonly(false);
-    let _ = std::fs::set_permissions(&qpath, perms);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&qpath).unwrap().permissions();
+        perms.set_mode(0o600);
+        let _ = std::fs::set_permissions(&qpath, perms);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = std::fs::metadata(&qpath).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&qpath, perms);
+    }
     let _ = std::fs::remove_file(&qpath);
     let _ = std::fs::remove_dir_all(&qdir);
     let _ = std::fs::remove_dir_all(&dest);
@@ -524,6 +559,8 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         is_static_ext: false,
         spoof_exempt: false,
         spoof_reason: None,
+        request_frame: None,
+        response_frame: None,
     };
     let index = CaptureIndex {
         path: PathBuf::from("nonexistent.pcap"),
@@ -542,22 +579,29 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     let hits = find_default_clues(&index, std::slice::from_ref(&txn), 64);
-    assert!(hits
-        .iter()
-        .any(|h| h.kind == ClueKind::Flag && h.matched == "flag{unit_test_flag}"));
-    assert!(hits
-        .iter()
-        .any(|h| h.kind == ClueKind::Credential && h.matched == "alice:secret"));
-    assert!(hits
-        .iter()
-        .any(|h| h.kind == ClueKind::Credential && h.matched.contains("hunter2")));
-    assert!(hits
-        .iter()
-        .any(|h| h.kind == ClueKind::UploadFilename && h.matched == "shell.php"));
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == ClueKind::Flag && h.matched == "flag{unit_test_flag}")
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == ClueKind::Credential && h.matched == "alice:secret")
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == ClueKind::Credential && h.matched.contains("hunter2"))
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h.kind == ClueKind::UploadFilename && h.matched == "shell.php")
+    );
 
-    let regex_hits = search_clues(&index, std::slice::from_ref(&txn), r"flag\{[^}]+\}", 8)
-        .unwrap();
-    assert!(regex_hits.iter().any(|h| h.matched == "flag{unit_test_flag}"));
+    let regex_hits = search_clues(&index, std::slice::from_ref(&txn), r"flag\{[^}]+\}", 8).unwrap();
+    assert!(
+        regex_hits
+            .iter()
+            .any(|h| h.matched == "flag{unit_test_flag}")
+    );
 }
 
 #[test]
@@ -591,7 +635,15 @@ fn frame_time_relative_filter_works() {
         base_ts_us: 0,
         packets: records,
         dir_b2a: vec![0],
-        streams: vec![stream_summary(0, [10, 9, 0, 1], [10, 9, 0, 2], 5555, 80, None, 2)],
+        streams: vec![stream_summary(
+            0,
+            [10, 9, 0, 1],
+            [10, 9, 0, 2],
+            5555,
+            80,
+            None,
+            2,
+        )],
         meta: std::collections::HashMap::new(),
         secrets: Vec::new(),
         stats: CaptureStats::default(),
@@ -602,13 +654,25 @@ fn frame_time_relative_filter_works() {
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     assert_eq!(
-        filter_packets(&index, "frame.time_relative >= 10.5 && frame.time_relative <= 25.0")
-            .unwrap(),
+        filter_packets(
+            &index,
+            "frame.time_relative >= 10.5 && frame.time_relative <= 25.0"
+        )
+        .unwrap(),
         vec![1]
     );
-    assert_eq!(filter_packets(&index, "frame.time_relative == 5.0").unwrap(), vec![0]);
-    assert_eq!(filter_packets(&index, "frame.time_relative > 5.0").unwrap(), vec![1]);
-    assert_eq!(filter_packets(&index, "frame.time_relative != 5.0").unwrap(), vec![1]);
+    assert_eq!(
+        filter_packets(&index, "frame.time_relative == 5.0").unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        filter_packets(&index, "frame.time_relative > 5.0").unwrap(),
+        vec![1]
+    );
+    assert_eq!(
+        filter_packets(&index, "frame.time_relative != 5.0").unwrap(),
+        vec![1]
+    );
     let _ = std::fs::remove_file(&path);
 }
 
@@ -722,6 +786,8 @@ fn http_txn(path: &str, content_type: &str, body: &[u8]) -> HttpTransaction {
         is_static_ext: false,
         spoof_exempt: false,
         spoof_reason: None,
+        request_frame: None,
+        response_frame: None,
     }
 }
 
@@ -743,7 +809,10 @@ fn gif_tail_with_php_semicolons_detected() {
 fn valid_two_entry_zip_is_not_flagged_as_embedded_magic() {
     let zip = build_store_zip(&[("a.txt", b"hello"), ("b.txt", b"world")]);
     let second = zip.windows(4).skip(1).position(|w| w == b"PK\x03\x04");
-    assert!(second.is_some(), "zip must contain an internal local header");
+    assert!(
+        second.is_some(),
+        "zip must contain an internal local header"
+    );
     let index = build_index(Vec::new(), Vec::new());
     let txn = http_txn("/archive.zip", "application/zip", &zip);
     let artifacts = extract_artifacts(&index, &[txn], 4096);
@@ -760,7 +829,9 @@ fn valid_two_entry_zip_is_not_flagged_as_embedded_magic() {
 fn quarantine_write_is_idempotent_and_validates_sha() {
     let data = b"quarantine-idempotent-data";
     let artifact = sample_artifact(data);
-    let capture = temp_path("q_capture.pcap");
+    let cap_dir = temp_path("q_capture_dir");
+    std::fs::create_dir_all(&cap_dir).unwrap();
+    let capture = cap_dir.join("q_capture.pcap");
     std::fs::write(&capture, b"x").unwrap();
     let qdir = temp_path("q_idempotent_dir");
     let first = write_quarantined_artifact(&artifact, &capture, &qdir).unwrap();
@@ -768,16 +839,31 @@ fn quarantine_write_is_idempotent_and_validates_sha() {
     assert_eq!(first, second);
     assert_eq!(std::fs::read(&first).unwrap(), data);
 
+    // Subdirectory inside capture dir must be rejected (L-15).
+    let nested_qdir = cap_dir.join("nested_quarantine");
+    assert!(write_quarantined_artifact(&artifact, &capture, &nested_qdir).is_err());
+
     let mut bad = artifact.clone();
     bad.sha256 = "0".repeat(64);
     assert!(write_quarantined_artifact(&bad, &capture, &qdir).is_err());
 
-    let mut perms = std::fs::metadata(&first).unwrap().permissions();
-    perms.set_readonly(false);
-    let _ = std::fs::set_permissions(&first, perms);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&first).unwrap().permissions();
+        perms.set_mode(0o600);
+        let _ = std::fs::set_permissions(&first, perms);
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    {
+        let mut perms = std::fs::metadata(&first).unwrap().permissions();
+        perms.set_readonly(false);
+        let _ = std::fs::set_permissions(&first, perms);
+    }
     let _ = std::fs::remove_file(&first);
     let _ = std::fs::remove_dir_all(&qdir);
-    let _ = std::fs::remove_file(&capture);
+    let _ = std::fs::remove_dir_all(&cap_dir);
 }
 
 #[test]
@@ -813,7 +899,11 @@ fn http_artifact_filtering_and_truncation_budget() {
     assert!(!artifacts.iter().any(|a| a.filename == "index.html"));
     assert!(artifacts.iter().any(|a| a.filename == "download.bin"));
     assert!(artifacts.iter().any(|a| a.filename == "fake.js"));
-    assert!(artifacts.iter().any(|a| a.declared_mime == "application/octet-stream"));
+    assert!(
+        artifacts
+            .iter()
+            .any(|a| a.declared_mime == "application/octet-stream")
+    );
 
     let big_body = vec![b'A'; 200];
     let big = http_txn("/big.bin", "application/octet-stream", &big_body);
@@ -824,8 +914,8 @@ fn http_artifact_filtering_and_truncation_budget() {
 
     let mut budgeted_index = build_index(Vec::new(), Vec::new());
     budgeted_index.max_global_bytes = 60;
-    let t1 = http_txn("/one.bin", "application/octet-stream", &vec![b'B'; 50]);
-    let t2 = http_txn("/two.bin", "application/octet-stream", &vec![b'C'; 50]);
+    let t1 = http_txn("/one.bin", "application/octet-stream", &[b'B'; 50]);
+    let t2 = http_txn("/two.bin", "application/octet-stream", &[b'C'; 50]);
     let budgeted = extract_artifacts(&budgeted_index, &[t1, t2], 4096);
     assert_eq!(budgeted.len(), 2);
     let total: usize = budgeted.iter().map(|a| a.data.len()).sum();
@@ -858,7 +948,15 @@ fn write_pcap_packets(path: &Path, packets: &[(i64, Vec<u8>)]) {
     std::fs::write(path, out).unwrap();
 }
 
-fn eth_ipv4_frag(src: [u8; 4], dst: [u8; 4], id: u16, proto: u8, frag_off_bytes: u16, mf: bool, payload: &[u8]) -> Vec<u8> {
+fn eth_ipv4_frag(
+    src: [u8; 4],
+    dst: [u8; 4],
+    id: u16,
+    proto: u8,
+    frag_off_bytes: u16,
+    mf: bool,
+    payload: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
     out.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
@@ -890,6 +988,7 @@ fn tcp_segment(sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, payload: &
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tcp_frame(
     src: [u8; 4],
     dst: [u8; 4],
@@ -914,12 +1013,19 @@ fn fragmented_tcp_follow_stream_and_detail_restore_payload() {
     let p2 = eth_ipv4_frag([10, 0, 0, 1], [10, 0, 0, 2], 0x1234, 6, 16, false, frag2);
 
     let path = temp_path("frag_tcp_h03.pcap");
-    write_pcap_packets(&path, &[(1_700_000_000_000_000, p1), (1_700_000_000_010_000, p2)]);
+    write_pcap_packets(
+        &path,
+        &[(1_700_000_000_000_000, p1), (1_700_000_000_010_000, p2)],
+    );
 
     let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
     assert_eq!(index.streams.len(), 1);
     let followed = index.follow_stream(0, 4096).unwrap();
-    let collected: Vec<u8> = followed.segments.iter().flat_map(|s| s.data.iter().copied()).collect();
+    let collected: Vec<u8> = followed
+        .segments
+        .iter()
+        .flat_map(|s| s.data.iter().copied())
+        .collect();
     assert_eq!(collected, payload);
 
     let detail = index.read_packet_detail(1).unwrap();
@@ -937,7 +1043,8 @@ fn tcp_five_tuple_reuse_splits_streams_but_syn_retransmit_keeps_stream() {
     let syn1_retx = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 1000, 0, 0x02, b"");
     let fin1 = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 1001, 0, 0x11, b"");
     let syn2 = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 9000, 0, 0x02, b"");
-    let syn3_diff_isn = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 20000, 0, 0x02, b"");
+    let syn3_diff_isn =
+        build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 20000, 0, 0x02, b"");
 
     let path = temp_path("tcp_reuse_h05.pcap");
     write_pcap_packets(
@@ -951,9 +1058,18 @@ fn tcp_five_tuple_reuse_splits_streams_but_syn_retransmit_keeps_stream() {
         ],
     );
     let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
-    assert_eq!(index.packets[0].stream_id, index.packets[1].stream_id, "SYN retransmit must share stream");
-    assert_ne!(index.packets[0].stream_id, index.packets[3].stream_id, "SYN after FIN must open new stream");
-    assert_ne!(index.packets[3].stream_id, index.packets[4].stream_id, "pure SYN with new ISN must open new stream");
+    assert_eq!(
+        index.packets[0].stream_id, index.packets[1].stream_id,
+        "SYN retransmit must share stream"
+    );
+    assert_ne!(
+        index.packets[0].stream_id, index.packets[3].stream_id,
+        "SYN after FIN must open new stream"
+    );
+    assert_ne!(
+        index.packets[3].stream_id, index.packets[4].stream_id,
+        "pure SYN with new ISN must open new stream"
+    );
     assert_eq!(index.streams.len(), 3);
     let _ = std::fs::remove_file(&path);
 }
@@ -1037,7 +1153,248 @@ fn filter_fast_path_works_without_capture_file_on_disk() {
     std::fs::remove_file(&path).unwrap();
 
     assert_eq!(filter_packets(&index, "tcp").unwrap(), vec![0]);
-    assert_eq!(filter_packets(&index, "ip.addr == 10.8.0.1").unwrap(), vec![0]);
+    assert_eq!(
+        filter_packets(&index, "ip.addr == 10.8.0.1").unwrap(),
+        vec![0]
+    );
     assert_eq!(filter_packets(&index, "tcp.port == 443").unwrap(), vec![0]);
     assert_eq!(filter_packets(&index, "tcp.stream == 0").unwrap(), vec![0]);
+}
+
+#[test]
+fn pcapng_mismatched_trailer_increments_malformed_and_stops() {
+    let mut ng = Vec::new();
+    // SHB with valid trailer
+    let mut shb = Vec::new();
+    shb.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+    shb.extend_from_slice(&1u16.to_le_bytes());
+    shb.extend_from_slice(&0u16.to_le_bytes());
+    shb.extend_from_slice(&(-1i64).to_le_bytes());
+    let total = (12 + shb.len()) as u32;
+    ng.extend_from_slice(&0x0a0d_0d0au32.to_le_bytes());
+    ng.extend_from_slice(&total.to_le_bytes());
+    ng.extend_from_slice(&shb);
+    ng.extend_from_slice(&total.to_le_bytes());
+    // Corrupted IDB block with mismatched trailer
+    let idb_total = 20u32;
+    ng.extend_from_slice(&1u32.to_le_bytes());
+    ng.extend_from_slice(&idb_total.to_le_bytes());
+    ng.extend_from_slice(&[1, 0, 0, 0, 0xff, 0xff, 0, 0]);
+    ng.extend_from_slice(&999u32.to_le_bytes()); // bad trailer!
+
+    let path = temp_path("bad_trailer_l01.pcapng");
+    std::fs::write(&path, ng).unwrap();
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+    assert!(index.stats.malformed_count >= 1);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn ftp_state_machine_skips_list_stream_and_pairs_retr() {
+    let client = [10, 3, 0, 1];
+    let server = [10, 3, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                41000,
+                1,
+                b"227 Entering Passive Mode (10,3,0,2,195,80)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 41000, 21, 1, b"LIST\r\n"),
+        },
+        FrameSpec {
+            stream_id: 1,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(
+                server,
+                client,
+                50000,
+                41001,
+                1,
+                b"-r--r--r-- 1 ftp ftp 123 brochure.pdf\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 30,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                41000,
+                50,
+                b"227 Entering Passive Mode (10,3,0,2,195,81)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 40,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 41000, 21, 10, b"RETR real.bin\r\n"),
+        },
+        FrameSpec {
+            stream_id: 2,
+            is_b2a: false,
+            ts_rel_us: 50,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50001, 41002, 1, b"REAL_FILE_PAYLOAD"),
+        },
+    ];
+    let streams = vec![
+        stream_summary(0, client, server, 41000, 21, Some("FTP"), 4),
+        stream_summary(1, server, client, 50000, 41001, None, 1),
+        stream_summary(2, server, client, 50001, 41002, None, 1),
+    ];
+    let index = build_index(frames, streams);
+    let artifacts = extract_artifacts(&index, &[], 4096);
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].filename, "real.bin");
+    assert_eq!(artifacts[0].data, b"REAL_FILE_PAYLOAD");
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn default_clues_skip_empty_passwords_and_scan_raw_streams() {
+    let client = [10, 4, 0, 1];
+    let server = [10, 4, 0, 2];
+    let frames = vec![FrameSpec {
+        stream_id: 0,
+        is_b2a: false,
+        ts_rel_us: 0,
+        flags: proto::TCP,
+        bytes: tcp_frame(
+            client,
+            server,
+            42000,
+            9999,
+            1,
+            b"banner: flag{raw_non_http_clue}\n",
+        ),
+    }];
+    let index = build_index(
+        frames,
+        vec![stream_summary(0, client, server, 42000, 9999, None, 1)],
+    );
+    let mut txn = http_txn("/login", "text/plain", b"ok");
+    txn.method = "POST".to_string();
+    txn.req_body = b"user=alice&password=&token=   ".to_vec();
+    txn.stream_id = 99;
+    let clues = find_default_clues(&index, &[txn], 32);
+    assert!(clues.iter().any(|c| c.kind == ClueKind::Flag
+        && c.matched == "flag{raw_non_http_clue}"
+        && c.frame_number == Some(0)));
+    assert!(
+        !clues
+            .iter()
+            .any(|c| c.kind == ClueKind::Credential && c.matched.trim().ends_with('='))
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn filter_supports_cidr_and_operator_aliases() {
+    let frame = build_tcp_frame(
+        [10, 8, 12, 34],
+        [192, 168, 1, 5],
+        51234,
+        443,
+        1,
+        0,
+        0x18,
+        b"hi",
+    );
+    let path = temp_path("filter_cidr_alias_l11.pcap");
+    write_pcap_packets(&path, &[(1_700_000_000_000_000, frame)]);
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+
+    assert_eq!(
+        filter_packets(&index, "ip.addr == 10.0.0.0/8").unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        filter_packets(&index, "ip.src == 10.8.12.0/24").unwrap(),
+        vec![0]
+    );
+    assert!(
+        filter_packets(&index, "ip.src == 172.16.0.0/12")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(filter_packets(&index, "tcp.port eq 443").unwrap(), vec![0]);
+    assert!(
+        filter_packets(&index, "tcp.port ne 443")
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        filter_packets(&index, "frame.cap_len gt 0").unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        filter_packets(&index, "tcp.flags.push == 1").unwrap(),
+        vec![0]
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn http_rfc5987_filename_and_chunked_trailer_work() {
+    let chunked = b"5\r\nhello\r\n0\r\nX-Trailer: 1\r\n\r\n";
+    let decoded = decode_chunked(chunked, 1024);
+    assert_eq!(decoded, b"hello");
+
+    let client = [10, 5, 0, 1];
+    let server = [10, 5, 0, 2];
+    let req = b"GET /dl HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"a;b.txt\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95.txt\r\nContent-Length: 4\r\n\r\ndata";
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(client, server, 43000, 80, 1, req),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(server, client, 80, 43000, 1, resp),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(
+            0,
+            client,
+            server,
+            43000,
+            80,
+            Some("HTTP"),
+            2,
+        )],
+    );
+    let txns = extract_http_transactions(&index, 4096);
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0].resp_filename.as_deref(), Some("测试.txt"));
+    let _ = std::fs::remove_file(&index.path);
 }

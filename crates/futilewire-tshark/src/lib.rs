@@ -145,9 +145,8 @@ mod tests {
 
     #[test]
     fn parses_tshark_5_0_0() {
-        let version =
-            TsharkVersion::parse("TShark (Wireshark) 5.0.0 (v5.0.0-0-gf4f95f36ce2f).")
-                .expect("应能解析 5.0.0");
+        let version = TsharkVersion::parse("TShark (Wireshark) 5.0.0 (v5.0.0-0-gf4f95f36ce2f).")
+            .expect("应能解析 5.0.0");
         assert_eq!(version.major, 5);
         assert_eq!(version.minor, 0);
         assert_eq!(version.patch, 0);
@@ -165,8 +164,8 @@ mod tests {
 
     #[test]
     fn parses_tshark_3_2_1_as_unsupported() {
-        let version =
-            TsharkVersion::parse("TShark (Wireshark) 3.2.1 (Git commit abcdef)").expect("应能解析 3.2.1");
+        let version = TsharkVersion::parse("TShark (Wireshark) 3.2.1 (Git commit abcdef)")
+            .expect("应能解析 3.2.1");
         assert_eq!((version.major, version.minor, version.patch), (3, 2, 1));
         assert!(!version.is_supported());
         assert!(TsharkVersion::parse("not a version").is_none());
@@ -220,7 +219,10 @@ mod tests {
         assert_eq!(map.resolve("bt_obex_opcode"), Some("obex.opcode"));
         assert_eq!(map.resolve("bt_obex_header_id"), Some("obex.header.id"));
         assert_eq!(map.resolve("usb_hid_data"), Some("usbhid.data"));
-        assert_eq!(map.resolve("quic_sni"), Some("tls.handshake.extensions_server_name"));
+        assert_eq!(
+            map.resolve("quic_sni"),
+            Some("tls.handshake.extensions_server_name")
+        );
         assert_eq!(map.resolve("bt_att_handle"), Some("btatt.handle"));
         assert_eq!(map.resolve("bt_att_value"), Some("btatt.value"));
         assert_eq!(map.resolve("smb_filename"), Some("smb2.filename"));
@@ -265,6 +267,9 @@ mod tests {
         println!("本机 tshark 检测结果：{summary}");
         println!("状态：{:?}", bridge.status());
         assert!(!summary.is_empty());
-        assert_eq!(bridge.is_available(), matches!(bridge.status(), TsharkStatus::Available(_)));
+        assert_eq!(
+            bridge.is_available(),
+            matches!(bridge.status(), TsharkStatus::Available(_))
+        );
     }
 }

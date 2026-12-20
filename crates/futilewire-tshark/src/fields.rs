@@ -17,10 +17,7 @@ pub const FIELD_FALLBACKS: &[(&str, &[&str])] = &[
     ("wifi_ssid", &["wlan.ssid", "wlan_mgt.ssid"]),
     (
         "eapol_key_info",
-        &[
-            "wlan_rsna_eapol.keydes.key_info",
-            "eapol.keydes.key_info",
-        ],
+        &["wlan_rsna_eapol.keydes.key_info", "eapol.keydes.key_info"],
     ),
     ("eapol_msgnr", &["wlan_rsna_eapol.keydes.msgnr"]),
     ("bt_obex_opcode", &["obex.opcode", "btobex.opcode"]),
@@ -114,7 +111,7 @@ pub(crate) fn load_field_map(path: &Path, version: &TsharkVersion) -> FieldMap {
         }
     }
 
-    let map = match new_command(path).args(["-G", "fields"]).output() {
+    match new_command(path).args(["-G", "fields"]).output() {
         Ok(output) if output.status.success() => {
             let parsed = FieldMap::parse(&String::from_utf8_lossy(&output.stdout));
             let mut cache = FIELD_CACHE.lock().unwrap_or_else(|err| err.into_inner());
@@ -122,6 +119,5 @@ pub(crate) fn load_field_map(path: &Path, version: &TsharkVersion) -> FieldMap {
             parsed
         }
         _ => FieldMap::default(),
-    };
-    map
+    }
 }

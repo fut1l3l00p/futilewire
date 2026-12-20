@@ -1,9 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, FilterError, ReassemblyConfig, carve_polyglot_children, export_artifact,
+    CaptureStats, ClueHit, FilterError, ReassemblyConfig, carve_polyglot_children, export_artifact,
     extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
     index_capture, search_clues,
 };
@@ -78,12 +78,26 @@ enum Commands {
         /// 自定义正则表达式（留空则运行默认线索扫描）
         #[arg(short, long)]
         regex: Option<String>,
+        /// 同时在解码后的正文/流内容中检索（内核默认已覆盖 HTTP 解压正文与重组流）
+        #[arg(long)]
+        decoded: bool,
         /// 最多返回命中条数
         #[arg(long, default_value_t = 100)]
         limit: usize,
         /// 以 JSON 格式输出
         #[arg(long)]
         json: bool,
+    },
+    /// 导出攻击线报告（Markdown / JSON）
+    Storyline {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 报告格式：md 或 json
+        #[arg(long, default_value = "md", value_parser = ["md", "json"])]
+        format: String,
+        /// 将报告写入指定文件（默认输出到标准输出）
+        #[arg(short, long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -111,6 +125,140 @@ struct FilterReport {
     expr: String,
     match_count: usize,
     sample_frames: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct StorylineReport {
+    file: String,
+    format: String,
+    stats: CaptureStats,
+    stream_count: usize,
+    meta_entries: usize,
+    http_transaction_count: usize,
+    clue_count: usize,
+    clues: Vec<ClueHit>,
+}
+
+fn normalize_components(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolve an output path (which may not exist yet) to an absolute,
+/// symlink-resolved form for containment checks.
+fn resolve_target_path(path: &Path) -> Result<PathBuf, String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|err| format!("无法获取当前目录：{err}"))?
+            .join(path)
+    };
+    let mut existing = abs.clone();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.exists() {
+        std::fs::canonicalize(&existing).unwrap_or(existing)
+    } else {
+        existing
+    };
+    for part in suffix.iter().rev() {
+        base.push(part);
+    }
+    Ok(normalize_components(&base))
+}
+
+fn capture_directory(file: &Path) -> Result<PathBuf, String> {
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::canonicalize(parent)
+        .map_err(|err| format!("无法解析抓包文件所在目录 {}：{err}", parent.display()))
+}
+
+fn ensure_output_outside_capture_tree(file: &Path, out: &Path) -> Result<(), String> {
+    let cap_dir = capture_directory(file)?;
+    let out_target = resolve_target_path(out)?;
+    if out_target.starts_with(&cap_dir) {
+        return Err(
+            "导出目录不能位于原抓包文件所在目录或其子目录内（禁止向抓包目录树写入文件）"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn markdown_escape(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn render_storyline_markdown(report: &StorylineReport) -> String {
+    let mut out = String::new();
+    out.push_str("# futilewire 攻击线报告\n\n");
+    out.push_str(&format!("- 文件：{}\n", report.file));
+    out.push_str(&format!("- 格式：{}\n", report.format));
+    out.push_str(&format!(
+        "- 包数：{} | 时长：{} ms | 流数：{} | 稀疏元数据：{}\n",
+        report.stats.packet_count,
+        report.stats.duration_ms,
+        report.stream_count,
+        report.meta_entries
+    ));
+    out.push_str(&format!(
+        "- 畸形：{} | 截断：{} | 分片丢弃：{} | HTTP 事务：{} | 线索：{}\n",
+        report.stats.malformed_count,
+        report.stats.truncated_count,
+        report.stats.fragment_drops,
+        report.http_transaction_count,
+        report.clue_count
+    ));
+    out.push_str("\n## 关键线索\n\n");
+    if report.clues.is_empty() {
+        out.push_str("未发现默认线索。\n");
+    } else {
+        out.push_str("| 类型 | 来源 | 流 | 帧 | 命中 | 上下文 |\n");
+        out.push_str("|---|---|---|---|---|---|\n");
+        for clue in &report.clues {
+            let stream = clue
+                .stream_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let frame = clue
+                .frame_number
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "| {:?} | {} | {} | {} | {} | {} |\n",
+                clue.kind,
+                markdown_escape(&clue.source),
+                stream,
+                frame,
+                markdown_escape(&clue.matched),
+                markdown_escape(&clue.snippet)
+            ));
+        }
+    }
+    out
 }
 
 fn run() -> Result<(), String> {
@@ -164,7 +312,10 @@ fn run() -> Result<(), String> {
                 );
             } else {
                 println!("文件：{}", file.display());
-                println!("格式：{:?} | 大小：{} 字节", index.format, index.stats.file_size);
+                println!(
+                    "格式：{:?} | 大小：{} 字节",
+                    index.format, index.stats.file_size
+                );
                 println!(
                     "包数：{} | 流数：{} | 稀疏元数据：{} | 单包索引：{} 字节",
                     index.stats.packet_count,
@@ -252,18 +403,7 @@ fn run() -> Result<(), String> {
             preserve_name,
             json,
         } => {
-            if let Some(parent) = file.parent() {
-                let cap_dir = if parent.as_os_str().is_empty() {
-                    std::path::Path::new(".")
-                } else {
-                    parent
-                };
-                if let (Ok(a), Ok(b)) = (std::fs::canonicalize(cap_dir), std::fs::canonicalize(&out))
-                    && a == b
-                {
-                    return Err("导出目录不能与原抓包文件位于同一目录".to_string());
-                }
-            }
+            ensure_output_outside_capture_tree(&file, &out)?;
 
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
@@ -283,16 +423,13 @@ fn run() -> Result<(), String> {
 
             let mut exported_paths = Vec::new();
             for a in &artifacts {
-                if preserve_name
-                    && futilewire_core::extract::is_dangerous_extension(&a.filename)
-                {
+                if preserve_name && futilewire_core::extract::is_dangerous_extension(&a.filename) {
                     eprintln!(
                         "警告：保留的文件名带有危险后缀，请勿直接执行：{}",
                         a.filename
                     );
                 }
-                let path =
-                    export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
+                let path = export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
                 exported_paths.push(path);
             }
 
@@ -302,7 +439,11 @@ fn run() -> Result<(), String> {
                     serde_json::to_string_pretty(&artifacts).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("共提取并导出 {} 个文件至 {}：", artifacts.len(), out.display());
+                println!(
+                    "共提取并导出 {} 个文件至 {}：",
+                    artifacts.len(),
+                    out.display()
+                );
                 for (a, p) in artifacts.iter().zip(exported_paths.iter()) {
                     println!(
                         "  [#{:<2}] {:?} | 流 #{} | {} 字节{} | {} | 风险: {:?} -> {}",
@@ -327,12 +468,15 @@ fn run() -> Result<(), String> {
         Commands::Search {
             file,
             regex,
+            decoded,
             limit,
             json,
         } => {
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            // search_clues 已覆盖 HTTP 解压/chunked 正文与重组流；--decoded 显式保持该语义。
+            let _ = decoded;
             let hits = match regex {
                 Some(pat) => search_clues(&index, &txns, &pat, limit).map_err(|e| e.to_string())?,
                 None => find_default_clues(&index, &txns, limit),
@@ -350,6 +494,34 @@ fn run() -> Result<(), String> {
                         h.kind, h.source, h.stream_id, h.frame_number, h.matched
                     );
                 }
+            }
+        }
+        Commands::Storyline { file, format, out } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let clues = find_default_clues(&index, &txns, 500);
+            let report = StorylineReport {
+                file: file.display().to_string(),
+                format: format!("{:?}", index.format),
+                stats: index.stats.clone(),
+                stream_count: index.streams.len(),
+                meta_entries: index.meta.len(),
+                http_transaction_count: txns.len(),
+                clue_count: clues.len(),
+                clues,
+            };
+            let rendered = if format == "json" {
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            } else {
+                render_storyline_markdown(&report)
+            };
+            if let Some(out) = out {
+                std::fs::write(&out, format!("{rendered}\n"))
+                    .map_err(|e| format!("写入报告失败 {}：{e}", out.display()))?;
+                println!("已写入攻击线报告：{}", out.display());
+            } else {
+                println!("{rendered}");
             }
         }
     }

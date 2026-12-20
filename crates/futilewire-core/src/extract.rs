@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
 use aho_corasick::AhoCorasick;
@@ -80,8 +80,8 @@ pub fn shannon_entropy(data: &[u8]) -> f32 {
 }
 
 const IMAGE_END_PATTERNS: &[&[u8]] = &[
-    b"\xFF\xD9",              // JPEG EOI
-    b"IEND\xaeB\x60\x82",     // PNG IEND chunk end
+    b"\xFF\xD9",          // JPEG EOI
+    b"IEND\xaeB\x60\x82", // PNG IEND chunk end
 ];
 
 const EMBED_MAGIC_PATTERNS: &[&[u8]] = &[
@@ -101,7 +101,9 @@ fn image_end_ac() -> &'static AhoCorasick {
 
 fn embed_magic_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
-    AC.get_or_init(|| AhoCorasick::new(EMBED_MAGIC_PATTERNS).expect("valid embedded magic patterns"))
+    AC.get_or_init(|| {
+        AhoCorasick::new(EMBED_MAGIC_PATTERNS).expect("valid embedded magic patterns")
+    })
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -223,7 +225,7 @@ fn detect_real_type(data: &[u8]) -> (Option<&'static str>, Option<&'static str>)
 }
 
 fn has_pe_header(data: &[u8], off: usize) -> bool {
-    if off.checked_add(0x40).map_or(true, |end| end > data.len()) {
+    if off.checked_add(0x40).is_none_or(|end| end > data.len()) {
         return false;
     }
     let lfanew_pos = off + 0x3c;
@@ -244,79 +246,73 @@ fn has_pe_header(data: &[u8], off: usize) -> bool {
 
 fn zip_internal_local_header_offsets(data: &[u8]) -> HashSet<usize> {
     let mut offsets = HashSet::new();
-    if let Some(eocd) = data.windows(4).rposition(|w| w == b"PK\x05\x06") {
-        if eocd + 22 <= data.len() {
-            let total_entries =
-                u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
-            let cd_size = u32::from_le_bytes([
-                data[eocd + 12],
-                data[eocd + 13],
-                data[eocd + 14],
-                data[eocd + 15],
-            ]) as usize;
-            let cd_off = u32::from_le_bytes([
-                data[eocd + 16],
-                data[eocd + 17],
-                data[eocd + 18],
-                data[eocd + 19],
-            ]) as usize;
-            if total_entries != 0xFFFF
-                && cd_off
-                    .checked_add(cd_size)
-                    .is_some_and(|end| end <= data.len())
-            {
-                let cd_end = cd_off + cd_size;
-                let mut pos = cd_off;
-                let mut parsed = 0usize;
-                let mut ok = true;
-                while parsed < total_entries {
-                    if pos.checked_add(46).map_or(true, |end| end > cd_end)
-                        || &data[pos..pos + 4] != b"PK\x01\x02"
-                    {
-                        ok = false;
-                        break;
-                    }
-                    let name_len =
-                        u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
-                    let extra_len =
-                        u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
-                    let comment_len =
-                        u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
-                    let local_off = u32::from_le_bytes([
-                        data[pos + 42],
-                        data[pos + 43],
-                        data[pos + 44],
-                        data[pos + 45],
-                    ]) as usize;
-                    let Some(entry_len) = 46usize
-                        .checked_add(name_len)
-                        .and_then(|v| v.checked_add(extra_len))
-                        .and_then(|v| v.checked_add(comment_len))
-                    else {
-                        ok = false;
-                        break;
-                    };
-                    if pos.checked_add(entry_len).map_or(true, |end| end > cd_end) {
-                        ok = false;
-                        break;
-                    }
-                    if local_off
-                        .checked_add(4)
-                        .map_or(true, |end| end > data.len())
-                        || &data[local_off..local_off + 4] != b"PK\x03\x04"
-                    {
-                        ok = false;
-                        break;
-                    }
-                    offsets.insert(local_off);
-                    pos += entry_len;
-                    parsed += 1;
+    if let Some(eocd) = data.windows(4).rposition(|w| w == b"PK\x05\x06")
+        && eocd + 22 <= data.len()
+    {
+        let total_entries = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+        let cd_size = u32::from_le_bytes([
+            data[eocd + 12],
+            data[eocd + 13],
+            data[eocd + 14],
+            data[eocd + 15],
+        ]) as usize;
+        let cd_off = u32::from_le_bytes([
+            data[eocd + 16],
+            data[eocd + 17],
+            data[eocd + 18],
+            data[eocd + 19],
+        ]) as usize;
+        if total_entries != 0xFFFF
+            && cd_off
+                .checked_add(cd_size)
+                .is_some_and(|end| end <= data.len())
+        {
+            let cd_end = cd_off + cd_size;
+            let mut pos = cd_off;
+            let mut parsed = 0usize;
+            let mut ok = true;
+            while parsed < total_entries {
+                if pos.checked_add(46).is_none_or(|end| end > cd_end)
+                    || &data[pos..pos + 4] != b"PK\x01\x02"
+                {
+                    ok = false;
+                    break;
                 }
-                if ok && parsed == total_entries {
-                    return offsets;
+                let name_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
+                let extra_len = u16::from_le_bytes([data[pos + 30], data[pos + 31]]) as usize;
+                let comment_len = u16::from_le_bytes([data[pos + 32], data[pos + 33]]) as usize;
+                let local_off = u32::from_le_bytes([
+                    data[pos + 42],
+                    data[pos + 43],
+                    data[pos + 44],
+                    data[pos + 45],
+                ]) as usize;
+                let Some(entry_len) = 46usize
+                    .checked_add(name_len)
+                    .and_then(|v| v.checked_add(extra_len))
+                    .and_then(|v| v.checked_add(comment_len))
+                else {
+                    ok = false;
+                    break;
+                };
+                if pos.checked_add(entry_len).is_none_or(|end| end > cd_end) {
+                    ok = false;
+                    break;
                 }
-                offsets.clear();
+                if local_off.checked_add(4).is_none_or(|end| end > data.len())
+                    || &data[local_off..local_off + 4] != b"PK\x03\x04"
+                {
+                    ok = false;
+                    break;
+                }
+                offsets.insert(local_off);
+                pos += entry_len;
+                parsed += 1;
             }
+            if ok && parsed == total_entries {
+                return offsets;
+            }
+            offsets.clear();
         }
     }
     // Fallback: walk the local file header chain.
@@ -397,9 +393,8 @@ fn embedded_magic_offsets(data: &[u8]) -> Vec<usize> {
 
 fn image_tail_offset(data: &[u8], detected_ext: &str) -> Option<usize> {
     let gif_hint = data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a");
-    let is_gif = detected_ext == "gif"
-        || (gif_hint
-            && !matches!(detected_ext, "jpg" | "jpeg" | "png"));
+    let is_gif =
+        detected_ext == "gif" || (gif_hint && !matches!(detected_ext, "jpg" | "jpeg" | "png"));
     let end = if is_gif {
         crate::http::find_gif_trailer_end(data)?
     } else {
@@ -425,11 +420,7 @@ fn image_tail_offset(data: &[u8], detected_ext: &str) -> Option<usize> {
         end?
     };
     let tail = &data[end..];
-    if tail.len() >= 4
-        && tail
-            .iter()
-            .any(|b| *b != 0 && !b.is_ascii_whitespace())
-    {
+    if tail.len() >= 4 && tail.iter().any(|b| *b != 0 && !b.is_ascii_whitespace()) {
         Some(end)
     } else {
         None
@@ -475,27 +466,29 @@ fn analyze_file(filename: &str, declared_mime: &str, data: &[u8]) -> Analysis {
     let mut notes = Vec::new();
 
     if !detected_mime.is_empty() {
-        notes.push(format!("infer 识别真实类型：{detected_mime} (.{detected_ext})"));
+        notes.push(format!(
+            "infer 识别真实类型：{detected_mime} (.{detected_ext})"
+        ));
     }
 
     let declared_ext = declared_extension(filename);
     let mut mismatch = false;
-    if let (Some(dext), Some(actual)) = (declared_ext.as_deref(), det_ext) {
-        if !ext_matches(dext, actual) {
-            mismatch = true;
-            notes.push(format!(
-                "声明后缀 .{dext} 与实际识别后缀 .{actual} 不一致"
-            ));
-        }
+    if let (Some(dext), Some(actual)) = (declared_ext.as_deref(), det_ext)
+        && !ext_matches(dext, actual)
+    {
+        mismatch = true;
+        notes.push(format!("声明后缀 .{dext} 与实际识别后缀 .{actual} 不一致"));
     }
     let dm = normalize_mime(declared_mime);
-    if !dm.is_empty() && dm != "application/octet-stream" && det_mime.is_some() {
-        if !mime_equivalent(&dm, &detected_mime) {
-            mismatch = true;
-            notes.push(format!(
-                "声明 MIME {dm} 与实际识别类型 {detected_mime} 不一致"
-            ));
-        }
+    if !dm.is_empty()
+        && dm != "application/octet-stream"
+        && det_mime.is_some()
+        && !mime_equivalent(&dm, &detected_mime)
+    {
+        mismatch = true;
+        notes.push(format!(
+            "声明 MIME {dm} 与实际识别类型 {detected_mime} 不一致"
+        ));
     }
     if mismatch {
         risks.push(ArtifactRisk::ExtMismatch);
@@ -596,10 +589,10 @@ fn has_suspicious_body_shape(body: &[u8]) -> bool {
         return false;
     }
     let (_, ext) = detect_real_type(body);
-    if let Some(ext) = ext {
-        if image_tail_offset(body, ext).is_some() {
-            return true;
-        }
+    if let Some(ext) = ext
+        && image_tail_offset(body, ext).is_some()
+    {
+        return true;
     }
     !embedded_magic_offsets(body).is_empty()
 }
@@ -652,7 +645,11 @@ fn should_keep_http_response(txn: &HttpTransaction) -> bool {
     txn.spoof_exempt || has_suspicious_body_shape(body)
 }
 
-fn extract_http(index: &CaptureIndex, txns: &[HttpTransaction], max_file_bytes: usize) -> Vec<ExtractedArtifact> {
+fn extract_http(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    max_file_bytes: usize,
+) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
     for txn in txns {
         if should_keep_http_response(txn) {
@@ -692,14 +689,6 @@ fn extract_http(index: &CaptureIndex, txns: &[HttpTransaction], max_file_bytes: 
     out
 }
 
-fn split_lines(bytes: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(bytes);
-    text.split('\n')
-        .map(|l| l.trim_end_matches('\r').to_string())
-        .filter(|l| !l.is_empty())
-        .collect()
-}
-
 fn parse_passive_227(line: &str) -> Option<u16> {
     if !line.trim_start().starts_with("227") {
         return None;
@@ -732,11 +721,13 @@ fn parse_epsv_229(line: &str) -> Option<u16> {
 }
 
 fn parse_port_command(line: &str) -> Option<u16> {
-    let lower = line.trim().to_ascii_lowercase();
-    if !lower.starts_with("port ") {
+    let trimmed = line.trim();
+    let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
+    let verb = parts.next()?;
+    if !verb.eq_ignore_ascii_case("PORT") {
         return None;
     }
-    let rest = line.trim()[5..].trim();
+    let rest = parts.next()?.trim();
     let nums: Vec<u32> = rest
         .split(',')
         .filter_map(|p| p.trim().parse::<u32>().ok())
@@ -750,6 +741,23 @@ fn parse_port_command(line: &str) -> Option<u16> {
         return None;
     }
     Some((p1 * 256 + p2) as u16)
+}
+
+fn parse_eprt_command(line: &str) -> Option<u16> {
+    let trimmed = line.trim();
+    let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
+    let verb = parts.next()?;
+    if !verb.eq_ignore_ascii_case("EPRT") {
+        return None;
+    }
+    let rest = parts.next()?.trim();
+    let delim = rest.chars().next()?;
+    let mut fields = rest.split(delim);
+    fields.next()?; // empty field before the opening delimiter
+    let _proto = fields.next()?;
+    let _addr = fields.next()?;
+    let port = fields.next()?.trim().parse::<u16>().ok()?;
+    if port == 0 { None } else { Some(port) }
 }
 
 fn stream_is_ftp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
@@ -766,126 +774,256 @@ fn stream_is_ftp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     if stream.src_port == 21 || stream.dst_port == 21 {
         return true;
     }
-    index.packets_for_stream(stream.id).iter().any(|&idx| {
-        (index.packets[idx as usize].proto_flags & proto::FTP) != 0
+    index
+        .packets_for_stream(stream.id)
+        .iter()
+        .any(|&idx| (index.packets[idx as usize].proto_flags & proto::FTP) != 0)
+}
+
+fn find_subslice_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    haystack.windows(needle_lower.len()).position(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b)
     })
+}
+
+fn unstuff_smtp_dots(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut at_line_start = true;
+    let mut i = 0usize;
+    while i < raw.len() {
+        if at_line_start && raw[i] == b'.' && raw.get(i + 1) == Some(&b'.') {
+            out.push(b'.');
+            i += 2;
+            at_line_start = false;
+            continue;
+        }
+        let b = raw[i];
+        out.push(b);
+        at_line_start = b == b'\n';
+        i += 1;
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(10 + b - b'a'),
+        b'A'..=b'F' => Some(10 + b - b'A'),
+        _ => None,
+    }
+}
+
+fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'=' {
+            let mut j = i + 1;
+            while j < raw.len() && matches!(raw[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if raw.get(j) == Some(&b'\r') && raw.get(j + 1) == Some(&b'\n') {
+                i = j + 2;
+                continue;
+            }
+            if raw.get(j) == Some(&b'\n') {
+                i = j + 1;
+                continue;
+            }
+            if let (Some(hi), Some(lo)) = (
+                raw.get(i + 1).and_then(|&b| hex_val(b)),
+                raw.get(i + 2).and_then(|&b| hex_val(b)),
+            ) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
 }
 
 fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
+    let mut consumed_streams: BTreeSet<u32> = BTreeSet::new();
+
     for control in &index.streams {
         if !stream_is_ftp(index, control) {
             continue;
         }
-        let follow_limit = max_file_bytes.saturating_mul(4).max(1024 * 1024);
-        let Ok(payload) = index.follow_stream(control.id, follow_limit) else {
-            continue;
-        };
-        let mut a2b = Vec::new();
-        let mut b2a = Vec::new();
-        for seg in &payload.segments {
-            if seg.is_b2a {
-                b2a.extend_from_slice(&seg.data);
-            } else {
-                a2b.extend_from_slice(&seg.data);
-            }
-        }
-        let a_lines = split_lines(&a2b);
-        let b_lines = split_lines(&b2a);
-        let looks_command = |lines: &[String]| -> bool {
-            lines.iter().any(|l| {
-                let u = l.trim().to_ascii_uppercase();
-                [
-                    "USER ", "PASS ", "SYST", "PWD", "PASV", "EPSV", "PORT ", "RETR ",
-                    "STOR ", "LIST", "TYPE ", "CWD ", "QUIT",
-                ]
-                .iter()
-                .any(|c| u.starts_with(c))
-            })
-        };
-        let looks_response = |lines: &[String]| -> bool {
-            lines
-                .iter()
-                .any(|l| l.len() >= 3 && l.as_bytes()[..3].iter().all(u8::is_ascii_digit))
-        };
-        let server_b2a = if looks_command(&a_lines) && looks_response(&b_lines) {
-            true
-        } else if looks_command(&b_lines) && looks_response(&a_lines) {
-            false
-        } else if control.dst_port == 21 {
-            true
-        } else {
-            false
-        };
-        let (client_lines, server_lines) = if server_b2a {
-            (&a_lines, &b_lines)
-        } else {
-            (&b_lines, &a_lines)
-        };
+        // Walk control packets in chronological order to maintain PASV/PORT vs LIST/RETR/STOR state (L-09).
+        let pkt_indices = index.packets_for_stream(control.id);
 
-        let mut passive_ports = Vec::new();
-        for line in server_lines {
-            if let Some(p) = parse_passive_227(line) {
-                passive_ports.push(p);
-            } else if let Some(p) = parse_epsv_229(line) {
-                passive_ports.push(p);
-            }
-        }
-        let mut active_ports = Vec::new();
-        let mut transfers: Vec<(bool, String)> = Vec::new(); // (is_retr, filename)
-        for line in client_lines {
-            if let Some(p) = parse_port_command(line) {
-                active_ports.push(p);
-                continue;
-            }
-            let trimmed = line.trim();
-            let upper = trimmed.to_ascii_uppercase();
-            if upper.starts_with("RETR ") || upper.starts_with("STOR ") {
-                let is_retr = upper.starts_with("RETR ");
-                let name = trimmed[5..].trim().to_string();
-                if !name.is_empty() {
-                    transfers.push((is_retr, name));
-                }
-            }
-        }
-        if transfers.is_empty() {
-            continue;
-        }
-        for (idx, (is_retr, filename)) in transfers.iter().enumerate() {
-            let port = if !passive_ports.is_empty() {
-                let pidx = idx.min(passive_ports.len() - 1);
-                passive_ports[pidx]
-            } else if !active_ports.is_empty() {
-                let pidx = idx.min(active_ports.len() - 1);
-                active_ports[pidx]
-            } else {
+        let mut pending_data_port: Option<u16> = None;
+        let mut waiting_transfers: std::collections::VecDeque<(bool, String, u32)> =
+            std::collections::VecDeque::new();
+        let mut transfers: Vec<(bool, String, u16, u32)> = Vec::new(); // (is_retr, filename, port, cmd_pkt)
+        let mut a2b_tail = String::new();
+        let mut b2a_tail = String::new();
+        let mut pending_dir_cmd = false;
+        let mut seen_list_data_ports: Vec<(u16, u32)> = Vec::new();
+
+        for &pkt_idx in pkt_indices {
+            let rec = match index.packets.get(pkt_idx as usize) {
+                Some(r) => r,
+                None => continue,
+            };
+            let Ok(bytes) = index.read_packet_bytes(pkt_idx as usize) else {
                 continue;
             };
-            let data_stream = index.streams.iter().find(|s| {
-                if s.id == control.id || s.proto != TransportProto::Tcp {
-                    return false;
+            let parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
+            let payload = parsed.l4_payload(&bytes);
+            if payload.is_empty() {
+                continue;
+            }
+            let is_b2a = index.packet_is_b2a_fast(pkt_idx as usize);
+            let tail = if is_b2a { &mut b2a_tail } else { &mut a2b_tail };
+            tail.push_str(&String::from_utf8_lossy(payload));
+
+            let mut complete_lines = Vec::new();
+            while let Some(pos) = tail.find('\n') {
+                let line = tail[..pos].trim_end_matches('\r').to_string();
+                tail.drain(..=pos);
+                complete_lines.push(line);
+            }
+            for line in complete_lines {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
                 }
-                if s.src_port != port && s.dst_port != port {
-                    return false;
+                if let Some(p) = parse_passive_227(trimmed).or_else(|| parse_epsv_229(trimmed)) {
+                    if let Some((is_retr, name, cmd_pkt)) = waiting_transfers.pop_front() {
+                        transfers.push((is_retr, name, p, cmd_pkt));
+                    } else {
+                        pending_data_port = Some(p);
+                    }
+                    continue;
                 }
-                let endpoint_match = |ip: std::net::IpAddr| {
-                    ip == control.src_ip || ip == control.dst_ip
-                };
-                (endpoint_match(s.src_ip) || endpoint_match(s.dst_ip))
+                if let Some(p) = parse_port_command(trimmed).or_else(|| parse_eprt_command(trimmed))
+                {
+                    if let Some((is_retr, name, cmd_pkt)) = waiting_transfers.pop_front() {
+                        transfers.push((is_retr, name, p, cmd_pkt));
+                    } else {
+                        pending_data_port = Some(p);
+                    }
+                    continue;
+                }
+                let upper = trimmed.to_ascii_uppercase();
+                if upper == "LIST"
+                    || upper.starts_with("LIST ")
+                    || upper == "NLST"
+                    || upper.starts_with("NLST ")
+                    || upper == "MLSD"
+                    || upper.starts_with("MLSD ")
+                {
+                    if let Some(p) = pending_data_port.take() {
+                        seen_list_data_ports.push((p, pkt_idx));
+                    }
+                    pending_dir_cmd = true;
+                    continue;
+                }
+                if (upper.starts_with("RETR ") || upper.starts_with("STOR ")) && trimmed.len() > 5 {
+                    let is_retr = upper.starts_with("RETR ");
+                    let name = trimmed[5..].trim().to_string();
+                    if !name.is_empty() {
+                        pending_dir_cmd = false;
+                        if let Some(port) = pending_data_port.take() {
+                            transfers.push((is_retr, name, port, pkt_idx));
+                        } else {
+                            waiting_transfers.push_back((is_retr, name, pkt_idx));
+                        }
+                    }
+                    continue;
+                }
+                if pending_dir_cmd && upper.starts_with("226") {
+                    pending_dir_cmd = false;
+                }
+            }
+        }
+        // Flush trailing unterminated lines (in case final command lacked newline).
+        for tail in [&a2b_tail, &b2a_tail] {
+            let trimmed = tail.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let upper = trimmed.to_ascii_uppercase();
+            if (upper.starts_with("RETR ") || upper.starts_with("STOR ")) && trimmed.len() > 5 {
+                let is_retr = upper.starts_with("RETR ");
+                let name = trimmed[5..].trim().to_string();
+                if !name.is_empty()
+                    && let Some(port) = pending_data_port.take()
+                {
+                    let last_pkt = pkt_indices.last().copied().unwrap_or(control.last_pkt);
+                    transfers.push((is_retr, name, port, last_pkt));
+                }
+            }
+        }
+
+        // Mark directory listing data streams as consumed so later fallback never picks them.
+        for (list_port, list_cmd_pkt) in seen_list_data_ports {
+            let listing_stream = index
+                .streams
+                .iter()
+                .filter(|s| {
+                    !consumed_streams.contains(&s.id)
+                        && s.id != control.id
+                        && s.proto == TransportProto::Tcp
+                        && (s.src_port == list_port || s.dst_port == list_port)
+                        && ((s.src_ip == control.src_ip && s.dst_ip == control.dst_ip)
+                            || (s.src_ip == control.dst_ip && s.dst_ip == control.src_ip))
+                })
+                .min_by_key(|s| {
+                    if s.first_pkt >= list_cmd_pkt {
+                        (0u8, s.first_pkt - list_cmd_pkt)
+                    } else {
+                        (1u8, list_cmd_pkt - s.first_pkt)
+                    }
+                });
+            if let Some(ds) = listing_stream {
+                consumed_streams.insert(ds.id);
+            }
+        }
+
+        for (is_retr, filename, port, cmd_pkt) in transfers {
+            let matches_port_and_host = |s: &&StreamSummary| -> bool {
+                !consumed_streams.contains(&s.id)
+                    && s.id != control.id
+                    && s.proto == TransportProto::Tcp
                     && (s.src_port == port || s.dst_port == port)
-            });
+                    && ((s.src_ip == control.src_ip && s.dst_ip == control.dst_ip)
+                        || (s.src_ip == control.dst_ip && s.dst_ip == control.src_ip))
+            };
+            // Prefer the closest unconsumed data stream near/after cmd_pkt.
+            let data_stream = index
+                .streams
+                .iter()
+                .filter(matches_port_and_host)
+                .min_by_key(|s| {
+                    if s.first_pkt >= cmd_pkt {
+                        (0u8, s.first_pkt - cmd_pkt)
+                    } else {
+                        (1u8, cmd_pkt - s.first_pkt)
+                    }
+                });
             let Some(data_stream) = data_stream else {
                 continue;
             };
+            consumed_streams.insert(data_stream.id);
             let Ok(data_payload) = index.follow_stream(data_stream.id, max_file_bytes) else {
                 continue;
             };
             let server_is_data_src = data_stream.src_port == port;
-            let want_b2a = if *is_retr {
-                // RETR: server -> client
+            let want_b2a = if is_retr {
                 !server_is_data_src
             } else {
-                // STOR: client -> server
                 server_is_data_src
             };
             let mut bytes = Vec::new();
@@ -896,7 +1034,6 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 }
             }
             if bytes.is_empty() {
-                // Fallback for captures with only one direction present.
                 for seg in &data_payload.segments {
                     if bytes.len() >= max_file_bytes {
                         break;
@@ -914,7 +1051,7 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 None,
                 data_stream.id,
                 ArtifactSource::FtpData,
-                filename.clone(),
+                filename,
                 String::new(),
                 &bytes,
                 max_file_bytes,
@@ -924,26 +1061,105 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
     out
 }
 
+fn split_header_params_quoted(value: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        if b == b'"' {
+            quote = Some(b'"');
+            continue;
+        }
+        if b == b'\'' {
+            let prev = bytes[..i]
+                .iter()
+                .rev()
+                .find(|c| !c.is_ascii_whitespace())
+                .copied();
+            if matches!(prev, None | Some(b'=') | Some(b';')) {
+                quote = Some(b'\'');
+                continue;
+            }
+        }
+        if b == b';' {
+            parts.push(value[start..i].trim());
+            start = i + 1;
+        }
+    }
+    parts.push(value[start..].trim());
+    parts
+}
+
+fn decode_rfc5987_ext(raw: &str) -> String {
+    let payload = match raw.split_once("''") {
+        Some((_, rest)) => rest,
+        None => raw,
+    };
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).and_then(|&b| hex_val(b)),
+                bytes.get(i + 2).and_then(|&b| hex_val(b)),
+            )
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn extract_header_param(value: &str, key: &str) -> Option<String> {
-    for part in value.split(';').skip(1) {
-        let part = part.trim();
+    let ext_key = if key.ends_with('*') {
+        key.to_string()
+    } else {
+        format!("{key}*")
+    };
+    let mut normal: Option<String> = None;
+    for part in split_header_params_quoted(value).into_iter().skip(1) {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
-        if k.trim().eq_ignore_ascii_case(key) {
-            let v = v.trim();
-            let v = if v.len() >= 2
-                && ((v.starts_with('"') && v.ends_with('"'))
-                    || (v.starts_with('\'') && v.ends_with('\'')))
-            {
-                &v[1..v.len() - 1]
-            } else {
-                v
-            };
-            return Some(v.to_string());
+        let k = k.trim();
+        let v = v.trim();
+        let unquoted = if v.len() >= 2
+            && ((v.starts_with('"') && v.ends_with('"'))
+                || (v.starts_with('\'') && v.ends_with('\'')))
+        {
+            &v[1..v.len() - 1]
+        } else {
+            v
+        };
+        if k.eq_ignore_ascii_case(&ext_key) {
+            return Some(decode_rfc5987_ext(unquoted));
+        }
+        if k.eq_ignore_ascii_case(key) {
+            normal = Some(unquoted.to_string());
         }
     }
-    None
+    normal
 }
 
 fn decode_base64_text(raw: &[u8]) -> Option<Vec<u8>> {
@@ -960,7 +1176,7 @@ fn decode_base64_text(raw: &[u8]) -> Option<Vec<u8>> {
         return Some(v);
     }
     let mut padded = cleaned;
-    while padded.len() % 4 != 0 {
+    while !padded.len().is_multiple_of(4) {
         padded.push('=');
     }
     base64::engine::general_purpose::STANDARD
@@ -1004,10 +1220,7 @@ fn parse_mime_part(part: &[u8], fallback_index: usize) -> Option<(String, String
     while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
         body.pop();
     }
-    if body.last() == Some(&b'.')
-        && body.len() >= 2
-        && body[body.len() - 2] == b'\n'
-    {
+    if body.last() == Some(&b'.') && body.len() >= 2 && body[body.len() - 2] == b'\n' {
         body.pop();
         while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
             body.pop();
@@ -1015,6 +1228,8 @@ fn parse_mime_part(part: &[u8], fallback_index: usize) -> Option<(String, String
     }
     let data = if transfer_encoding.contains("base64") {
         decode_base64_text(&body).unwrap_or(body)
+    } else if transfer_encoding.contains("quoted-printable") {
+        decode_quoted_printable(&body)
     } else {
         body
     };
@@ -1035,12 +1250,11 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
         let top = String::from_utf8_lossy(&raw[..header_end]);
         for line in top.lines() {
             let line = line.trim_end_matches('\r');
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-type")
-                    && value.to_ascii_lowercase().contains("multipart")
-                {
-                    boundary = extract_header_param(value, "boundary");
-                }
+            if let Some((name, value)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("content-type")
+                && value.to_ascii_lowercase().contains("multipart")
+            {
+                boundary = extract_header_param(value, "boundary");
             }
         }
     }
@@ -1060,11 +1274,11 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
                 } else if end >= 1 && raw[end - 1] == b'\n' {
                     end -= 1;
                 }
-                if end > start {
-                    if let Some((name, mime, data)) = parse_mime_part(&raw[start..end], idx) {
-                        idx += 1;
-                        attachments.push((name, mime, data));
-                    }
+                if end > start
+                    && let Some((name, mime, data)) = parse_mime_part(&raw[start..end], idx)
+                {
+                    idx += 1;
+                    attachments.push((name, mime, data));
                 }
             }
             if is_closing {
@@ -1099,9 +1313,10 @@ fn stream_is_smtp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     if matches!(stream.src_port, 25 | 587) || matches!(stream.dst_port, 25 | 587) {
         return true;
     }
-    index.packets_for_stream(stream.id).iter().any(|&idx| {
-        (index.packets[idx as usize].proto_flags & proto::SMTP) != 0
-    })
+    index
+        .packets_for_stream(stream.id)
+        .iter()
+        .any(|&idx| (index.packets[idx as usize].proto_flags & proto::SMTP) != 0)
 }
 
 fn extract_smtp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
@@ -1124,14 +1339,15 @@ fn extract_smtp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArt
             }
         }
         for buf in [&a2b, &b2a] {
-            let lower = buf.to_ascii_lowercase();
-            let has_marker = find_subslice(&lower, b"content-disposition:").is_some()
-                || find_subslice(&lower, b"content-type:").is_some()
-                || find_subslice(&lower, b"filename=").is_some();
+            let unstuffed = unstuff_smtp_dots(buf);
+            let has_marker = find_subslice_ascii_ci(&unstuffed, b"content-disposition:").is_some()
+                || find_subslice_ascii_ci(&unstuffed, b"content-type:").is_some()
+                || find_subslice_ascii_ci(&unstuffed, b"filename=").is_some()
+                || find_subslice_ascii_ci(&unstuffed, b"filename*=").is_some();
             if !has_marker {
                 continue;
             }
-            for (name, mime, data) in parse_smtp_attachments(buf) {
+            for (name, mime, data) in parse_smtp_attachments(&unstuffed) {
                 let id = out.len();
                 out.push(build_artifact(
                     id,
@@ -1192,10 +1408,10 @@ pub fn carve_polyglot_children(parent: &ExtractedArtifact) -> Vec<ExtractedArtif
         return Vec::new();
     }
     let mut starts = BTreeSet::new();
-    if let Some(off) = parent.tail_offset {
-        if off < parent.data.len() {
-            starts.insert(off);
-        }
+    if let Some(off) = parent.tail_offset
+        && off < parent.data.len()
+    {
+        starts.insert(off);
     }
     for off in embedded_magic_offsets(&parent.data) {
         if off < parent.data.len() {
@@ -1238,9 +1454,23 @@ pub fn default_quarantine_dir() -> PathBuf {
     std::env::temp_dir().join("futilewire_quarantine")
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn normalize_dir_path(path: &Path) -> PathBuf {
     if let Ok(c) = std::fs::canonicalize(path) {
-        return c;
+        return strip_verbatim_prefix(c);
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -1249,15 +1479,47 @@ fn normalize_dir_path(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join(path)
     };
-    abs.components().collect()
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    // Walk up to the nearest existing ancestor so nonexistent child paths
+    // still match canonicalized Windows/Unix prefixes (L-15).
+    let mut suffix = Vec::new();
+    let mut cur = clean.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        match cur.parent() {
+            Some(p) if p != cur => cur = p,
+            _ => return strip_verbatim_prefix(clean),
+        }
+    }
+    let mut base = std::fs::canonicalize(cur)
+        .map(strip_verbatim_prefix)
+        .unwrap_or_else(|_| strip_verbatim_prefix(cur.to_path_buf()));
+    for part in suffix.into_iter().rev() {
+        base.push(part);
+    }
+    base
 }
 
-fn same_directory(a: &Path, b: &Path) -> bool {
-    normalize_dir_path(a) == normalize_dir_path(b)
+/// Returns true when `candidate` is the same directory as `base` or nested inside it.
+pub fn is_same_or_inside_dir(base: &Path, candidate: &Path) -> bool {
+    let base_norm = normalize_dir_path(base);
+    let cand_norm = normalize_dir_path(candidate);
+    cand_norm == base_norm || cand_norm.starts_with(&base_norm)
 }
 
 /// Write an artifact into a content-addressed quarantine file, refusing to
-/// write into the same directory as the original capture.
+/// write into the original capture's directory tree.
 pub fn write_quarantined_artifact(
     artifact: &ExtractedArtifact,
     capture_path: &Path,
@@ -1269,15 +1531,15 @@ pub fn write_quarantined_artifact(
         } else {
             capture_parent
         };
-        if same_directory(capture_dir, quarantine_dir) {
+        if is_same_or_inside_dir(capture_dir, quarantine_dir) {
             return Err(CoreError::Malformed(
-                "隔离目录不能与原抓包文件位于同一目录".to_string(),
+                "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
             ));
         }
     }
     std::fs::create_dir_all(quarantine_dir)?;
-    let sha_is_valid = artifact.sha256.len() == 64
-        && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    let sha_is_valid =
+        artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit());
     let data_sha = hex_sha256(&artifact.data);
     let truncated_empty = artifact.truncated && artifact.data.is_empty();
     if sha_is_valid {
@@ -1317,14 +1579,9 @@ pub fn write_quarantined_artifact(
             "截断制品缺少可写入数据，拒绝写入空文件".to_string(),
         ));
     }
-    static TEMP_SERIAL: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
+    static TEMP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = TEMP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = quarantine_dir.join(format!(
-        "{sha}.tmp.{}.{}",
-        std::process::id(),
-        serial
-    ));
+    let tmp = quarantine_dir.join(format!("{sha}.tmp.{}.{}", std::process::id(), serial));
     {
         let mut file = std::fs::File::create(&tmp)?;
         if let Err(err) = file.write_all(&artifact.data).and_then(|_| file.flush()) {
@@ -1402,15 +1659,16 @@ fn truncate_filename(name: &str, max_chars: usize) -> String {
     if name.chars().count() <= max_chars {
         return name.to_string();
     }
-    if let Some((stem, ext)) = name.rsplit_once('.') {
-        if !stem.is_empty() && !ext.is_empty() {
-            let ext_len = ext.chars().count() + 1;
-            if ext_len < max_chars {
-                let keep = max_chars - ext_len;
-                let truncated_stem: String = stem.chars().take(keep).collect();
-                if !truncated_stem.is_empty() {
-                    return format!("{truncated_stem}.{ext}");
-                }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        let ext_len = ext.chars().count() + 1;
+        if ext_len < max_chars {
+            let keep = max_chars - ext_len;
+            let truncated_stem: String = stem.chars().take(keep).collect();
+            if !truncated_stem.is_empty() {
+                return format!("{truncated_stem}.{ext}");
             }
         }
     }
@@ -1444,12 +1702,10 @@ fn sanitize_filename(name: &str) -> String {
         .next()
         .unwrap_or(&result)
         .to_ascii_uppercase();
-    let reserved = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL"
-    ) || (stem.len() == 4
-        && (stem.starts_with("COM") || stem.starts_with("LPT"))
-        && stem.as_bytes()[3].is_ascii_digit());
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         result.insert(0, '_');
     }

@@ -220,7 +220,7 @@ pub struct CaptureIndex {
 
 impl CaptureIndex {
     /// Read payload bytes using an already-open read-only file handle.
-    fn read_packet_bytes_from(
+    pub(crate) fn read_packet_bytes_from(
         &self,
         file: &mut std::fs::File,
         index: usize,
@@ -284,11 +284,7 @@ impl CaptureIndex {
 
         let summary = {
             let s = self.packet_summary(index);
-            if s.is_empty() {
-                parsed.summary
-            } else {
-                s
-            }
+            if s.is_empty() { parsed.summary } else { s }
         };
 
         Ok(PacketDetail {
@@ -331,9 +327,7 @@ impl CaptureIndex {
                     };
                     let bytes = self.read_packet_bytes_from(&mut file, idx)?;
                     let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
-                    if let Some((proto_num, full)) =
-                        self.reassembled_frags.get(&(idx as u32))
-                    {
+                    if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
                         protocols::reparse_reassembled(&mut parsed, *proto_num, full);
                     }
                     if parsed.transport != Some(TransportProto::Tcp) {
@@ -342,17 +336,14 @@ impl CaptureIndex {
                     if parsed.tcp_seq.is_none() {
                         continue;
                     }
-                    let payload: &[u8] = if let Some((_, full)) =
-                        self.reassembled_frags.get(&(idx as u32))
-                    {
-                        let start = parsed.l4_payload_offset.min(full.len());
-                        let end = start
-                            .saturating_add(parsed.l4_payload_len)
-                            .min(full.len());
-                        &full[start..end]
-                    } else {
-                        parsed.l4_payload(&bytes)
-                    };
+                    let payload: &[u8] =
+                        if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32)) {
+                            let start = parsed.l4_payload_offset.min(full.len());
+                            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
+                            &full[start..end]
+                        } else {
+                            parsed.l4_payload(&bytes)
+                        };
                     let is_b2a = packet_is_b2a(summary, &parsed);
                     let seq = parsed.tcp_seq.unwrap_or(0);
                     assembler.push(is_b2a, seq, payload);
@@ -375,25 +366,20 @@ impl CaptureIndex {
                     };
                     let bytes = self.read_packet_bytes_from(&mut file, idx)?;
                     let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
-                    if let Some((proto_num, full)) =
-                        self.reassembled_frags.get(&(idx as u32))
-                    {
+                    if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
                         protocols::reparse_reassembled(&mut parsed, *proto_num, full);
                     }
                     if parsed.transport != Some(TransportProto::Udp) {
                         continue;
                     }
-                    let payload: &[u8] = if let Some((_, full)) =
-                        self.reassembled_frags.get(&(idx as u32))
-                    {
-                        let start = parsed.l4_payload_offset.min(full.len());
-                        let end = start
-                            .saturating_add(parsed.l4_payload_len)
-                            .min(full.len());
-                        &full[start..end]
-                    } else {
-                        parsed.l4_payload(&bytes)
-                    };
+                    let payload: &[u8] =
+                        if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32)) {
+                            let start = parsed.l4_payload_offset.min(full.len());
+                            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
+                            &full[start..end]
+                        } else {
+                            parsed.l4_payload(&bytes)
+                        };
                     if payload.is_empty() {
                         continue;
                     }
@@ -485,20 +471,20 @@ impl CaptureIndex {
             "SMTP"
         } else if f & proto::ARP != 0 {
             "ARP"
-        } else if f & proto::TCP != 0 {
-            "TCP"
-        } else if f & proto::UDP != 0 {
-            "UDP"
         } else if f & proto::ICMP != 0 {
             "ICMP"
-        } else if f & proto::IPV6 != 0 {
-            "IPv6"
-        } else if f & proto::IPV4 != 0 {
-            "IPv4"
         } else if f & proto::BLUETOOTH != 0 {
             "Bluetooth"
         } else if f & proto::WIRELESS_80211 != 0 {
             "802.11"
+        } else if f & proto::TCP != 0 {
+            "TCP"
+        } else if f & proto::UDP != 0 {
+            "UDP"
+        } else if f & proto::IPV6 != 0 {
+            "IPv6"
+        } else if f & proto::IPV4 != 0 {
+            "IPv4"
         } else if f & proto::MALFORMED != 0 {
             "Malformed"
         } else if f & proto::TRUNCATED != 0 {
@@ -512,10 +498,10 @@ impl CaptureIndex {
 
     /// Human-readable one-line summary for a packet.
     pub fn packet_summary(&self, index: usize) -> String {
-        if let Some(meta) = self.meta.get(&(index as u32)) {
-            if !meta.summary.is_empty() {
-                return meta.summary.clone();
-            }
+        if let Some(meta) = self.meta.get(&(index as u32))
+            && !meta.summary.is_empty()
+        {
+            return meta.summary.clone();
         }
         let Some(rec) = self.packets.get(index) else {
             return String::new();

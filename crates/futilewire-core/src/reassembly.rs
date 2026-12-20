@@ -161,9 +161,7 @@ impl IpFragmentReassembler {
                     .unwrap_or(0);
                 if payload.len() >= old_len {
                     entry.bytes = entry.bytes.saturating_sub(old_len) + payload.len();
-                    entry
-                        .fragments
-                        .insert(fragment_offset, payload.to_vec());
+                    entry.fragments.insert(fragment_offset, payload.to_vec());
                 }
                 if entry.bytes > self.max_frag_bytes {
                     drop_decision = true;
@@ -175,9 +173,7 @@ impl IpFragmentReassembler {
                     drop_decision = true;
                 } else {
                     entry.bytes = new_bytes;
-                    entry
-                        .fragments
-                        .insert(fragment_offset, payload.to_vec());
+                    entry.fragments.insert(fragment_offset, payload.to_vec());
                 }
             }
             if !drop_decision {
@@ -427,10 +423,7 @@ mod tests {
         let mut r = IpFragmentReassembler::new(16, 1024 * 1024, 30_000_000);
         let first = b"hello wo";
         let second = b"rld";
-        assert_eq!(
-            r.push(key(), 0, true, first, 100),
-            FragmentOutcome::Pending
-        );
+        assert_eq!(r.push(key(), 0, true, first, 100), FragmentOutcome::Pending);
         assert_eq!(
             r.push(key(), 8, false, second, 200),
             FragmentOutcome::Complete(b"hello world".to_vec())
@@ -444,7 +437,10 @@ mod tests {
         let mut r = IpFragmentReassembler::new(2, 1024, 30_000_000);
         assert_eq!(r.push(key(), 0, true, b"aaaa", 1), FragmentOutcome::Pending);
         assert_eq!(r.push(key(), 8, true, b"bbbb", 2), FragmentOutcome::Pending);
-        assert_eq!(r.push(key(), 16, true, b"cccc", 3), FragmentOutcome::Dropped);
+        assert_eq!(
+            r.push(key(), 16, true, b"cccc", 3),
+            FragmentOutcome::Dropped
+        );
         assert_eq!(r.drops(), 1);
         assert_eq!(r.pending(), 0);
     }
@@ -452,16 +448,28 @@ mod tests {
     #[test]
     fn drops_when_fragment_bytes_exceeded() {
         let mut r = IpFragmentReassembler::new(16, 20, 30_000_000);
-        assert_eq!(r.push(key(), 0, true, &[0u8; 16], 1), FragmentOutcome::Pending);
-        assert_eq!(r.push(key(), 16, false, &[0u8; 8], 2), FragmentOutcome::Dropped);
+        assert_eq!(
+            r.push(key(), 0, true, &[0u8; 16], 1),
+            FragmentOutcome::Pending
+        );
+        assert_eq!(
+            r.push(key(), 16, false, &[0u8; 8], 2),
+            FragmentOutcome::Dropped
+        );
         assert_eq!(r.drops(), 1);
     }
 
     #[test]
     fn expires_timed_out_fragments() {
         let mut r = IpFragmentReassembler::new(16, 1024, 100);
-        assert_eq!(r.push(key(), 0, true, b"abcd", 1_000), FragmentOutcome::Pending);
-        assert_eq!(r.push(key(), 8, false, b"efgh", 1_101), FragmentOutcome::Pending);
+        assert_eq!(
+            r.push(key(), 0, true, b"abcd", 1_000),
+            FragmentOutcome::Pending
+        );
+        assert_eq!(
+            r.push(key(), 8, false, b"efgh", 1_101),
+            FragmentOutcome::Pending
+        );
         assert_eq!(r.drops(), 1);
         assert_eq!(r.pending(), 1);
     }
