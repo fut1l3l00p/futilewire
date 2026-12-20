@@ -84,16 +84,27 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
+    let status = match exit_status {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            // Do not block on reader joins on timeout: an orphaned grandchild
+            // process (e.g. from a wrapper script) may still hold stdout/stderr open.
+            drop(stdout_reader);
+            drop(stderr_reader);
+            let secs = timeout.map_or(0, |d| d.as_secs());
+            return Err(TsharkError::ExecutionFailed(format!(
+                "{label} 执行超时（{secs} 秒；可增大超时或设为 0 不限）"
+            )));
+        }
+        Err(err) => {
+            drop(stdout_reader);
+            drop(stderr_reader);
+            return Err(err.into());
+        }
+    };
+
     let stdout = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
-
-    let status_opt = exit_status?;
-    let Some(status) = status_opt else {
-        let secs = timeout.map_or(0, |d| d.as_secs());
-        return Err(TsharkError::ExecutionFailed(format!(
-            "{label} 执行超时（{secs} 秒；可增大超时或设为 0 不限）"
-        )));
-    };
 
     Ok(CommandOutput {
         status,
