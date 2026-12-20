@@ -6,8 +6,10 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    CaptureIndex, FilterError, IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig,
-    StreamPayload, filter_packets, index_capture,
+    CaptureIndex, ClueHit, ExtractedArtifact, FilterError, HttpPathNode, HttpTransaction,
+    IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig, StreamPayload, build_http_path_tree,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
+    index_capture, search_clues,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
@@ -15,13 +17,16 @@ use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
 use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
+use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
+use crate::workbench::{Bookmark, WorkbenchAction, WorkbenchState, show_workbench};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Overview,
     Packets,
     Stream,
+    Workbench,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +45,13 @@ enum StreamViewMode {
 enum WorkerEvent {
     IndexProgress(IndexProgress),
     IndexDone(Result<(CaptureIndex, OverviewStats), String>),
+    WorkbenchScanDone {
+        txns: Vec<HttpTransaction>,
+        paths: Vec<HttpPathNode>,
+        artifacts: Vec<ExtractedArtifact>,
+        clues: Vec<ClueHit>,
+    },
+    CluesDone(Result<Vec<ClueHit>, String>),
     TsharkFilterDone {
         expr: String,
         result: Result<Vec<u32>, String>,
@@ -58,6 +70,7 @@ pub struct FutilewireApp {
     theme: AppTheme,
     tokens: ThemeTokens,
     loaded_fonts: LoadedFonts,
+    prefs: UserPrefs,
 
     tshark: TsharkBridge,
     tshark_detecting: bool,
@@ -95,6 +108,17 @@ pub struct FutilewireApp {
     tshark_tree_text: Option<String>,
     tshark_tree_loading: bool,
 
+    // Filter focus trigger (Ctrl+F)
+    focus_filter_next: bool,
+
+    // M1b Workbench state
+    http_txns: Arc<Vec<HttpTransaction>>,
+    http_paths: Vec<HttpPathNode>,
+    artifacts: Vec<ExtractedArtifact>,
+    clues: Vec<ClueHit>,
+    workbench_scanning: bool,
+    workbench_ui: WorkbenchState,
+
     // Stream follower state
     stream_id_input: String,
     active_stream: Option<StreamPayload>,
@@ -103,7 +127,12 @@ pub struct FutilewireApp {
 }
 
 impl FutilewireApp {
-    pub fn new(initial_file: Option<PathBuf>, loaded_fonts: LoadedFonts, tokens: ThemeTokens) -> Self {
+    pub fn new(
+        initial_file: Option<PathBuf>,
+        loaded_fonts: LoadedFonts,
+        tokens: ThemeTokens,
+        prefs: UserPrefs,
+    ) -> Self {
         let (tx, rx) = unbounded();
         let mut app = Self {
             tx,
@@ -111,10 +140,13 @@ impl FutilewireApp {
             theme: tokens.kind,
             tokens,
             loaded_fonts,
+            sidebar_pinned: prefs.sidebar_pinned,
+            packet_split_ratio: prefs.packet_split_ratio.clamp(0.25, 0.8),
+            detail_split_ratio: prefs.detail_split_ratio.clamp(0.25, 0.72),
+            prefs,
             tshark: TsharkBridge::undetected(),
             tshark_detecting: false,
             show_tshark_window: false,
-            sidebar_pinned: false,
             sidebar_hover_open: false,
             active_tab: ActiveTab::Overview,
             capture: None,
@@ -129,14 +161,19 @@ impl FutilewireApp {
             filter_error: None,
             filter_running: false,
             visible_indices: Vec::new(),
-            packet_split_ratio: 0.57,
-            detail_split_ratio: 0.48,
             selected_frame_idx: None,
             selected_detail: None,
             detail_error: None,
             tshark_tree_frame: None,
             tshark_tree_text: None,
             tshark_tree_loading: false,
+            focus_filter_next: false,
+            http_txns: Arc::new(Vec::new()),
+            http_paths: Vec::new(),
+            artifacts: Vec::new(),
+            clues: Vec::new(),
+            workbench_scanning: false,
+            workbench_ui: WorkbenchState::default(),
             stream_id_input: String::new(),
             active_stream: None,
             stream_error: None,
@@ -154,7 +191,58 @@ impl FutilewireApp {
         if self.theme != next {
             self.theme = next;
             self.tokens = apply_theme(ctx, next);
+            self.prefs.set_theme_kind(next);
+            self.prefs.save();
         }
+    }
+
+    fn spawn_workbench_scan(&mut self) {
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        if self.workbench_scanning {
+            return;
+        }
+        self.workbench_scanning = true;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
+            let paths = build_http_path_tree(&txns);
+            let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
+            let clues = find_default_clues(&cap, &txns, 300);
+            let _ = tx.send(WorkerEvent::WorkbenchScanDone {
+                txns,
+                paths,
+                artifacts,
+                clues,
+            });
+        });
+    }
+
+    fn spawn_regex_search(&mut self, pattern: String) {
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        let txns = self.http_txns.clone();
+        let tx = self.tx.clone();
+        self.workbench_scanning = true;
+        thread::spawn(move || {
+            let res = search_clues(&cap, &txns, &pattern, 500).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::CluesDone(res));
+        });
+    }
+
+    fn spawn_default_clues(&mut self) {
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        let txns = self.http_txns.clone();
+        let tx = self.tx.clone();
+        self.workbench_scanning = true;
+        thread::spawn(move || {
+            let hits = find_default_clues(&cap, &txns, 300);
+            let _ = tx.send(WorkerEvent::CluesDone(Ok(hits)));
+        });
     }
 
     fn redetect_tshark(&mut self) {
@@ -338,17 +426,54 @@ impl FutilewireApp {
                     self.loading_path = None;
                     match result {
                         Ok((index, stats)) => {
+                            let cap_path = index.path.clone();
+                            self.prefs.push_recent(cap_path);
+                            self.prefs.save();
                             self.overview_stats = stats;
                             self.visible_indices = (0..index.packets.len() as u32).collect();
                             let has_packets = !index.packets.is_empty();
+                            self.http_txns = Arc::new(Vec::new());
+                            self.http_paths.clear();
+                            self.artifacts.clear();
+                            self.clues.clear();
+                            self.workbench_ui.selected_artifact_idx = None;
+                            self.workbench_ui.bookmarks.clear();
                             self.capture = Some(Arc::new(index));
                             if has_packets {
                                 self.select_packet(0);
                             }
                             self.active_tab = ActiveTab::Overview;
+                            // Kick off M1b extraction & clues scan asynchronously.
+                            self.spawn_workbench_scan();
                         }
                         Err(msg) => {
                             self.error_banner = Some(format!("打开抓包失败：{msg}"));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::WorkbenchScanDone {
+                    txns,
+                    paths,
+                    artifacts,
+                    clues,
+                } => {
+                    self.workbench_scanning = false;
+                    self.http_txns = Arc::new(txns);
+                    self.http_paths = paths;
+                    self.artifacts = artifacts;
+                    self.clues = clues;
+                    ctx.request_repaint();
+                }
+                WorkerEvent::CluesDone(res) => {
+                    self.workbench_scanning = false;
+                    match res {
+                        Ok(hits) => {
+                            self.clues = hits;
+                            self.workbench_ui.status_msg = None;
+                        }
+                        Err(e) => {
+                            self.workbench_ui.status_msg = Some((format!("检索失败：{e}"), true));
                         }
                     }
                     ctx.request_repaint();
@@ -548,6 +673,8 @@ impl FutilewireApp {
                     .clicked()
                 {
                     self.sidebar_pinned = !self.sidebar_pinned;
+                    self.prefs.sidebar_pinned = self.sidebar_pinned;
+                    self.prefs.save();
                 }
             });
         });
@@ -599,11 +726,30 @@ impl FutilewireApp {
             }
         }
 
+        let file_badge = if !self.artifacts.is_empty() {
+            Some(format!("{}", self.artifacts.len()))
+        } else {
+            None
+        };
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Files,
+            "文件与线索",
+            file_badge.as_deref(),
+            self.active_tab == ActiveTab::Workbench,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Workbench;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+
         ui.add_space(16.0);
         ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
         ui.add_space(4.0);
 
-        Self::nav_item(ui, &t, IconKind::Files, "文件与降噪", Some("M1b"), false, false);
         Self::nav_item(ui, &t, IconKind::Decode, "解码工作台", Some("M2"), false, false);
         Self::nav_item(ui, &t, IconKind::Endpoints, "端点与心跳", Some("M3"), false, false);
         Self::nav_item(ui, &t, IconKind::Timeline, "攻击线", Some("M3"), false, false);
@@ -808,31 +954,6 @@ impl FutilewireApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if !self.sidebar_pinned {
-                        let nav_btn = egui::Button::new(
-                            RichText::new("导航")
-                                .size(12.0)
-                                .color(t.text_secondary),
-                        )
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0, t.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(50.0, 28.0));
-                        if ui
-                            .add(nav_btn)
-                            .on_hover_text("展开侧边栏（也可将鼠标移至窗口最左侧边缘自动唤起）")
-                            .clicked()
-                        {
-                            self.sidebar_hover_open = !self.sidebar_hover_open;
-                        }
-                    }
-
-                    // Compact quick tab pills in header so switching stays 1-click even when sidebar is hidden
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Overview, "总览与统计");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Packets, "包与会话");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Stream, "流追踪");
-                    ui.separator();
-
                     let open_btn = egui::Button::new(
                         RichText::new("打开抓包")
                             .strong()
@@ -1038,7 +1159,7 @@ impl FutilewireApp {
                             _ => "默认字体",
                         };
                         ui.label(
-                            RichText::new(format!("{font_state}  |  M1a"))
+                            RichText::new(format!("{font_state}  |  M1b"))
                                 .size(11.0)
                                 .color(t.text_muted),
                         );
@@ -1221,11 +1342,15 @@ impl FutilewireApp {
 
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.filter_input)
-                                        .hint_text("Wireshark 显示过滤，如 http || dns.qry.name contains \"flag\"")
+                                        .hint_text("Wireshark 显示过滤（Ctrl+F 聚焦），如 http || frame.time_relative >= 10")
                                         .desired_width((input_w - 26.0).max(120.0))
                                         .font(egui::TextStyle::Monospace)
                                         .frame(Frame::NONE),
                                 );
+                                if self.focus_filter_next {
+                                    resp.request_focus();
+                                    self.focus_filter_next = false;
+                                }
                                 let enter =
                                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 if enter {
@@ -1315,6 +1440,10 @@ impl FutilewireApp {
 
         let mut clicked_pkt = None;
         let mut follow_stream_id = None;
+        let mut ctx_filter_expr: Option<String> = None;
+        let mut ctx_bookmark: Option<Bookmark> = None;
+        let mut ctx_copy_text: Option<String> = None;
+        let mut ctx_copy_hex_pkt: Option<u32> = None;
 
         // Top pane: Wireshark-style packet table inside a crisp LovelyMem card
         Frame::new()
@@ -1443,7 +1572,7 @@ impl FutilewireApp {
                                 paint_bg(ui, false);
                                 ui.add_space(6.0);
                                 let resp = ui.add(
-                                    egui::Label::new(RichText::new(src).monospace().size(11.8).color(t.text_primary))
+                                    egui::Label::new(RichText::new(&src).monospace().size(11.8).color(t.text_primary))
                                         .truncate()
                                         .sense(egui::Sense::click()),
                                 );
@@ -1455,7 +1584,7 @@ impl FutilewireApp {
                                 paint_bg(ui, false);
                                 ui.add_space(6.0);
                                 let resp = ui.add(
-                                    egui::Label::new(RichText::new(dst).monospace().size(11.8).color(t.text_primary))
+                                    egui::Label::new(RichText::new(&dst).monospace().size(11.8).color(t.text_primary))
                                         .truncate()
                                         .sense(egui::Sense::click()),
                                 );
@@ -1534,13 +1663,56 @@ impl FutilewireApp {
                                 ui.add_space(6.0);
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new(summary).size(12.0).color(t.text_primary),
+                                        RichText::new(summary.clone()).size(12.0).color(t.text_primary),
                                     )
                                     .truncate()
                                     .sense(egui::Sense::click()),
                                 );
                                 row_clicked |= resp.clicked();
                                 row_dbl_clicked |= resp.double_clicked();
+                                let src_ip_only = src.split(':').next().unwrap_or(&src).to_string();
+                                let dst_ip_only = dst.split(':').next().unwrap_or(&dst).to_string();
+                                let sid_val = rec.stream_id;
+                                resp.context_menu(|ui| {
+                                    if sid_val != NO_STREAM && ui.button(format!("追踪流 #{sid_val}")).clicked() {
+                                        follow_stream_id = Some(sid_val);
+                                        ui.close();
+                                    }
+                                    if sid_val != NO_STREAM && ui.button(format!("过滤此会话流 (tcp/udp.stream == {sid_val})")).clicked() {
+                                        ctx_filter_expr = Some(if rec.proto_flags & futilewire_core::proto::UDP != 0 {
+                                            format!("udp.stream == {sid_val}")
+                                        } else {
+                                            format!("tcp.stream == {sid_val}")
+                                        });
+                                        ui.close();
+                                    }
+                                    if src_ip_only.contains('.') && ui.button(format!("过滤源 IP ({src_ip_only})")).clicked() {
+                                        ctx_filter_expr = Some(format!("ip.src == {src_ip_only}"));
+                                        ui.close();
+                                    }
+                                    if dst_ip_only.contains('.') && ui.button(format!("过滤目的 IP ({dst_ip_only})")).clicked() {
+                                        ctx_filter_expr = Some(format!("ip.dst == {dst_ip_only}"));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("添加到书签").clicked() {
+                                        ctx_bookmark = Some(Bookmark {
+                                            frame_idx: Some(pkt_idx),
+                                            stream_id: if sid_val == NO_STREAM { None } else { Some(sid_val) },
+                                            label: summary.clone(),
+                                            note: String::new(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("复制摘要").clicked() {
+                                        ctx_copy_text = Some(summary.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("复制原始 Hex").clicked() {
+                                        ctx_copy_hex_pkt = Some(pkt_idx);
+                                        ui.close();
+                                    }
+                                });
                             });
 
                             if row_clicked {
@@ -1555,6 +1727,23 @@ impl FutilewireApp {
 
         if let Some(pkt_idx) = clicked_pkt {
             self.select_packet(pkt_idx);
+        }
+        if let Some(expr) = ctx_filter_expr {
+            self.filter_input = expr;
+            self.apply_filter();
+        }
+        if let Some(bm) = ctx_bookmark {
+            self.workbench_ui.bookmarks.push(bm);
+            self.workbench_ui.status_msg = Some(("已添加书签到「文件与线索 → 书签与批注」".to_string(), false));
+        }
+        if let Some(txt) = ctx_copy_text {
+            ui.ctx().copy_text(txt);
+        }
+        if let Some(pkt_idx) = ctx_copy_hex_pkt
+            && let Ok(raw) = cap.read_packet_bytes(pkt_idx as usize)
+        {
+            let hex_str: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            ui.ctx().copy_text(hex_str);
         }
         if let Some(sid) = follow_stream_id {
             self.open_stream(sid);
@@ -1572,6 +1761,10 @@ impl FutilewireApp {
         if h_resp.dragged() && avail_h > 240.0 {
             let delta = h_resp.drag_delta().y / (avail_h - splitter_h);
             self.packet_split_ratio = (self.packet_split_ratio + delta).clamp(0.25, 0.8);
+        }
+        if h_resp.drag_stopped() {
+            self.prefs.packet_split_ratio = self.packet_split_ratio;
+            self.prefs.save();
         }
         let grip_color = if h_resp.hovered() || h_resp.dragged() {
             t.primary
@@ -1708,6 +1901,10 @@ impl FutilewireApp {
             if v_resp.dragged() && total_w > 480.0 {
                 let delta = v_resp.drag_delta().x / (total_w - v_splitter_w);
                 self.detail_split_ratio = (self.detail_split_ratio + delta).clamp(0.25, 0.72);
+            }
+            if v_resp.drag_stopped() {
+                self.prefs.detail_split_ratio = self.detail_split_ratio;
+                self.prefs.save();
             }
             let v_grip = if v_resp.hovered() || v_resp.dragged() {
                 t.primary
@@ -1894,6 +2091,74 @@ impl FutilewireApp {
                 }
             });
     }
+    fn show_workbench_view(&mut self, ui: &mut Ui) {
+        let Some(cap) = self.capture.clone() else {
+            self.show_empty_state(ui);
+            return;
+        };
+        let t = self.tokens;
+        let act = show_workbench(
+            ui,
+            &t,
+            &cap.path,
+            &mut self.artifacts,
+            &self.http_paths,
+            &self.clues,
+            self.workbench_scanning,
+            &mut self.workbench_ui,
+        );
+        if let Some(a) = act {
+            match a {
+                WorkbenchAction::FollowStream(sid) => self.open_stream(sid),
+                WorkbenchAction::JumpPacket(pkt_idx) => {
+                    self.active_tab = ActiveTab::Packets;
+                    self.select_packet(pkt_idx);
+                }
+                WorkbenchAction::ApplyFilter(expr) => {
+                    self.filter_input = expr;
+                    self.apply_filter();
+                    self.active_tab = ActiveTab::Packets;
+                }
+                WorkbenchAction::RunRegexSearch(pat) => self.spawn_regex_search(pat),
+                WorkbenchAction::LoadDefaultClues => self.spawn_default_clues(),
+                WorkbenchAction::RescanArtifacts => self.spawn_workbench_scan(),
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            self.active_tab = ActiveTab::Packets;
+            self.focus_filter_next = true;
+            return;
+        }
+        if self.active_tab != ActiveTab::Packets || self.visible_indices.is_empty() {
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let step = if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+            1isize
+        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+            -1isize
+        } else if ctx.input(|i| i.key_pressed(egui::Key::PageDown)) {
+            15isize
+        } else if ctx.input(|i| i.key_pressed(egui::Key::PageUp)) {
+            -15isize
+        } else {
+            0
+        };
+        if step != 0 {
+            let cur_pos = self
+                .selected_frame_idx
+                .and_then(|idx| self.visible_indices.iter().position(|&v| v == idx))
+                .unwrap_or(0) as isize;
+            let next_pos = (cur_pos + step).clamp(0, self.visible_indices.len() as isize - 1) as usize;
+            let next_idx = self.visible_indices[next_pos];
+            self.select_packet(next_idx);
+        }
+    }
 }
 
 impl eframe::App for FutilewireApp {
@@ -1901,6 +2166,7 @@ impl eframe::App for FutilewireApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
         self.handle_dropped_files(&ctx);
+        self.handle_shortcuts(&ctx);
 
         if self.sidebar_pinned {
             self.show_pinned_sidebar(ui);
@@ -1916,6 +2182,7 @@ impl eframe::App for FutilewireApp {
                 ActiveTab::Overview => self.show_overview(ui),
                 ActiveTab::Packets => self.show_packets_view(ui),
                 ActiveTab::Stream => self.show_stream_view(ui),
+                ActiveTab::Workbench => self.show_workbench_view(ui),
             });
 
         if !self.sidebar_pinned {

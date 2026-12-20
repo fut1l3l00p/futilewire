@@ -1,0 +1,829 @@
+use std::collections::HashSet;
+
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
+use egui_extras::{Column, TableBuilder};
+use futilewire_core::{
+    ArtifactRisk, ArtifactSource, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
+    carve_polyglot_children, default_quarantine_dir, export_artifact, write_quarantined_artifact,
+};
+
+use crate::hex::show_hex_view;
+use crate::theme::ThemeTokens;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WorkbenchSubTab {
+    Artifacts,
+    HttpTree,
+    Clues,
+    Bookmarks,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactFilter {
+    All,
+    HttpResp,
+    Upload,
+    Ftp,
+    Smtp,
+    Carved,
+}
+
+#[derive(Clone)]
+pub struct Bookmark {
+    pub frame_idx: Option<u32>,
+    pub stream_id: Option<u32>,
+    pub label: String,
+    pub note: String,
+}
+
+pub enum WorkbenchAction {
+    FollowStream(u32),
+    JumpPacket(u32),
+    ApplyFilter(String),
+    RunRegexSearch(String),
+    LoadDefaultClues,
+    RescanArtifacts,
+}
+
+pub struct WorkbenchState {
+    pub sub_tab: WorkbenchSubTab,
+    pub artifact_filter: ArtifactFilter,
+    pub risk_only: bool,
+    pub artifact_search: String,
+    pub selected_artifact_idx: Option<usize>,
+    pub status_msg: Option<(String, bool)>, // (message, is_error)
+
+    pub hide_404: bool,
+    pub fold_static: bool,
+    pub http_search: String,
+
+    pub clue_regex_input: String,
+    pub clues_is_regex: bool,
+
+    pub bookmarks: Vec<Bookmark>,
+}
+
+impl Default for WorkbenchState {
+    fn default() -> Self {
+        Self {
+            sub_tab: WorkbenchSubTab::Artifacts,
+            artifact_filter: ArtifactFilter::All,
+            risk_only: false,
+            artifact_search: String::new(),
+            selected_artifact_idx: None,
+            status_msg: None,
+            hide_404: false,
+            fold_static: false,
+            http_search: String::new(),
+            clue_regex_input: String::new(),
+            clues_is_regex: false,
+            bookmarks: Vec::new(),
+        }
+    }
+}
+
+fn fmt_bytes(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn source_label(src: ArtifactSource) -> &'static str {
+    match src {
+        ArtifactSource::HttpResponse => "HTTP响应",
+        ArtifactSource::HttpUpload => "HTTP上传",
+        ArtifactSource::FtpData => "FTP文件",
+        ArtifactSource::SmtpAttachment => "SMTP附件",
+        ArtifactSource::CarvedPolyglot => "夹带剥离",
+    }
+}
+
+fn risk_label(r: ArtifactRisk) -> &'static str {
+    match r {
+        ArtifactRisk::ExtMismatch => "假后缀",
+        ArtifactRisk::PolyglotTail => "图种夹带",
+        ArtifactRisk::EmbeddedMagic => "内嵌魔数",
+        ArtifactRisk::Executable => "可执行",
+        ArtifactRisk::HighEntropy => "高熵",
+    }
+}
+
+fn card_frame(t: &ThemeTokens) -> Frame {
+    Frame::new()
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(CornerRadius::same(8))
+        .shadow(t.shadow_card)
+        .inner_margin(Margin::symmetric(12, 10))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn show_workbench(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    capture_path: &std::path::Path,
+    artifacts: &mut Vec<ExtractedArtifact>,
+    http_paths: &[HttpPathNode],
+    clues: &[ClueHit],
+    scanning: bool,
+    state: &mut WorkbenchState,
+) -> Option<WorkbenchAction> {
+    let mut action = None;
+
+    // Sub-tab switcher header
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut state.sub_tab,
+                WorkbenchSubTab::Artifacts,
+                format!("提取文件 ({})", artifacts.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                WorkbenchSubTab::HttpTree,
+                format!("HTTP 路径树 ({})", http_paths.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                WorkbenchSubTab::Clues,
+                format!("全局线索 ({})", clues.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                WorkbenchSubTab::Bookmarks,
+                format!("书签与批注 ({})", state.bookmarks.len()),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if scanning {
+                    ui.spinner();
+                    ui.label(RichText::new("分析中...").small().color(t.warn));
+                } else if ui.small_button("重新扫描").clicked() {
+                    action = Some(WorkbenchAction::RescanArtifacts);
+                }
+            });
+        });
+
+        if let Some((msg, is_err)) = state.status_msg.clone() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(if is_err { t.err } else { t.ok }),
+                );
+                if ui.small_button("清除").clicked() {
+                    state.status_msg = None;
+                }
+            });
+        }
+    });
+
+    ui.add_space(8.0);
+
+    match state.sub_tab {
+        WorkbenchSubTab::Artifacts => {
+            action = show_artifacts_tab(ui, t, capture_path, artifacts, state).or(action);
+        }
+        WorkbenchSubTab::HttpTree => {
+            action = show_http_tree_tab(ui, t, http_paths, state).or(action);
+        }
+        WorkbenchSubTab::Clues => {
+            action = show_clues_tab(ui, t, clues, state).or(action);
+        }
+        WorkbenchSubTab::Bookmarks => {
+            action = show_bookmarks_tab(ui, t, state).or(action);
+        }
+    }
+
+    action
+}
+
+fn show_artifacts_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    capture_path: &std::path::Path,
+    artifacts: &mut Vec<ExtractedArtifact>,
+    state: &mut WorkbenchState,
+) -> Option<WorkbenchAction> {
+    let mut action = None;
+
+    // Filter + export toolbar
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (val, label) in [
+                (ArtifactFilter::All, "全部"),
+                (ArtifactFilter::HttpResp, "HTTP响应"),
+                (ArtifactFilter::Upload, "上传"),
+                (ArtifactFilter::Ftp, "FTP"),
+                (ArtifactFilter::Smtp, "SMTP"),
+                (ArtifactFilter::Carved, "夹带剥离"),
+            ] {
+                ui.selectable_value(&mut state.artifact_filter, val, label);
+            }
+            ui.separator();
+            ui.checkbox(&mut state.risk_only, "仅看有风险");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.artifact_search)
+                    .hint_text("搜文件名 / MIME / SHA...")
+                    .desired_width(160.0),
+            );
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !artifacts.is_empty(),
+                        egui::Button::new(RichText::new("全部导出...").size(12.0)),
+                    )
+                    .clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    let mut ok_cnt = 0usize;
+                    let mut err_cnt = 0usize;
+                    for a in artifacts.iter() {
+                        match export_artifact(a, &dir, true) {
+                            Ok(_) => ok_cnt += 1,
+                            Err(_) => err_cnt += 1,
+                        }
+                    }
+                    state.status_msg = Some((
+                        format!("批量导出完成：成功 {ok_cnt} 个，失败 {err_cnt} 个 → {}", dir.display()),
+                        err_cnt > 0,
+                    ));
+                }
+
+                if let Some(sel) = state.selected_artifact_idx
+                    && let Some(art) = artifacts.get(sel)
+                    && ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("导出选中文件...").color(t.primary_text).size(12.0),
+                            )
+                            .fill(t.primary)
+                            .stroke(Stroke::NONE),
+                        )
+                        .clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    match export_artifact(art, &dir, true) {
+                        Ok(path) => {
+                            state.status_msg = Some((
+                                format!("已安全导出：{}", path.display()),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            state.status_msg = Some((format!("导出失败：{e}"), true));
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    let needle = state.artifact_search.trim().to_ascii_lowercase();
+    let visible: Vec<usize> = artifacts
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            let src_ok = match state.artifact_filter {
+                ArtifactFilter::All => true,
+                ArtifactFilter::HttpResp => a.source == ArtifactSource::HttpResponse,
+                ArtifactFilter::Upload => a.source == ArtifactSource::HttpUpload,
+                ArtifactFilter::Ftp => a.source == ArtifactSource::FtpData,
+                ArtifactFilter::Smtp => a.source == ArtifactSource::SmtpAttachment,
+                ArtifactFilter::Carved => a.source == ArtifactSource::CarvedPolyglot,
+            };
+            let risk_ok = !state.risk_only || !a.risks.is_empty();
+            let text_ok = needle.is_empty()
+                || a.filename.to_ascii_lowercase().contains(&needle)
+                || a.detected_mime.to_ascii_lowercase().contains(&needle)
+                || a.declared_mime.to_ascii_lowercase().contains(&needle)
+                || a.sha256.to_ascii_lowercase().contains(&needle);
+            src_ok && risk_ok && text_ok
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    if visible.is_empty() {
+        card_frame(t).show(ui, |ui| {
+            ui.label(
+                RichText::new("当前筛选下没有提取到文件（支持自动提取 HTTP 响应/图片/上传、FTP 文件与 SMTP 附件）。")
+                    .color(t.text_muted),
+            );
+        });
+        return action;
+    }
+
+    let avail_h = ui.available_height();
+    let table_h = (avail_h * 0.54).clamp(160.0, 420.0);
+
+    card_frame(t).show(ui, |ui| {
+        ui.set_height(table_h);
+        TableBuilder::new(ui)
+            .id_salt("artifacts_table")
+            .striped(true)
+            .resizable(true)
+            .column(Column::initial(42.0).at_least(36.0))
+            .column(Column::initial(74.0).at_least(58.0))
+            .column(Column::initial(50.0).at_least(40.0))
+            .column(Column::initial(190.0).at_least(110.0))
+            .column(Column::initial(125.0).at_least(80.0))
+            .column(Column::initial(125.0).at_least(80.0))
+            .column(Column::initial(74.0).at_least(56.0))
+            .column(Column::initial(52.0).at_least(40.0))
+            .column(Column::remainder().at_least(140.0))
+            .header(24.0, |mut h| {
+                for name in ["#", "来源", "流", "文件名", "声明类型", "真实魔数", "大小", "熵", "风险标记"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.3).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(23.0, visible.len(), |mut row| {
+                    let real_idx = visible[row.index()];
+                    let a = &artifacts[real_idx];
+                    let selected = state.selected_artifact_idx == Some(real_idx);
+                    row.set_selected(selected);
+
+                    let mut clicked = false;
+                    row.col(|ui| {
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(a.id.to_string()).monospace().size(11.2)).sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(source_label(a.source)).size(11.2).color(t.primary)).sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        if ui
+                            .link(RichText::new(format!("#{}", a.stream_id)).monospace().size(11.2))
+                            .clicked()
+                        {
+                            action = Some(WorkbenchAction::FollowStream(a.stream_id));
+                        }
+                    });
+                    row.col(|ui| {
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(&a.filename).size(11.5)).truncate().sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(&a.declared_mime).monospace().size(10.8).color(t.text_secondary)).truncate().sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        let mismatch = a.risks.contains(&ArtifactRisk::ExtMismatch);
+                        clicked |= ui
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(if a.detected_mime.is_empty() {
+                                        "未知"
+                                    } else {
+                                        &a.detected_mime
+                                    })
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(if mismatch { t.err } else { t.ok }),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            )
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(fmt_bytes(a.size)).monospace().size(11.2)).sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        let ec = if a.entropy > 7.4 { t.warn } else { t.text_secondary };
+                        clicked |= ui
+                            .add(egui::Label::new(RichText::new(format!("{:.2}", a.entropy)).monospace().size(11.2).color(ec)).sense(egui::Sense::click()))
+                            .clicked();
+                    });
+                    row.col(|ui| {
+                        if a.risks.is_empty() {
+                            clicked |= ui
+                                .add(egui::Label::new(RichText::new("正常").size(11.0).color(t.text_muted)).sense(egui::Sense::click()))
+                                .clicked();
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for r in &a.risks {
+                                    let c = match r {
+                                        ArtifactRisk::ExtMismatch | ArtifactRisk::Executable => t.err,
+                                        ArtifactRisk::PolyglotTail | ArtifactRisk::EmbeddedMagic => t.warn,
+                                        ArtifactRisk::HighEntropy => t.primary,
+                                    };
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 28))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(risk_label(*r)).size(10.5).strong().color(c));
+                                        });
+                                }
+                            });
+                        }
+                    });
+                    if clicked {
+                        state.selected_artifact_idx = Some(real_idx);
+                    }
+                });
+            });
+    });
+
+    ui.add_space(8.0);
+
+    // Bottom artifact inspector & actions
+    if let Some(sel) = state.selected_artifact_idx
+        && let Some(art) = artifacts.get(sel).cloned()
+    {
+        let mut carve_clicked = false;
+        card_frame(t).show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(&art.filename).strong().size(13.5).color(t.text_primary));
+                    ui.label(
+                        RichText::new(format!("({})", fmt_bytes(art.size)))
+                            .size(12.0)
+                            .color(t.text_muted),
+                    );
+                    if ui.small_button(format!("追踪流 #{}", art.stream_id)).clicked() {
+                        action = Some(WorkbenchAction::FollowStream(art.stream_id));
+                    }
+                    if ui.small_button("写入只读隔离区").clicked() {
+                        let qdir = default_quarantine_dir();
+                        match write_quarantined_artifact(&art, capture_path, &qdir) {
+                            Ok(p) => {
+                                state.status_msg = Some((
+                                    format!("已隔离落盘（只读 .bin）：{}", p.display()),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                state.status_msg = Some((format!("隔离失败：{e}"), true));
+                            }
+                        }
+                    }
+                    if (art.tail_offset.is_some()
+                        || art.risks.contains(&ArtifactRisk::EmbeddedMagic))
+                        && ui.small_button("剥离夹带子文件").clicked()
+                    {
+                        carve_clicked = true;
+                    }
+                });
+
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(format!(
+                        "SHA-256: {}   |   MD5: {}   |   香农熵: {:.3}",
+                        art.sha256, art.md5, art.entropy
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(t.text_secondary),
+                );
+                if !art.notes.is_empty() {
+                    ui.label(
+                        RichText::new(art.notes.join(" · "))
+                            .size(11.5)
+                            .color(t.warn),
+                    );
+                }
+                ui.separator();
+                let rem_h = ui.available_height().max(110.0);
+                ui.allocate_ui(vec2(ui.available_width(), rem_h), |ui| {
+                    show_hex_view(ui, &art.data, 32 * 1024, t, "artifact_hex_preview");
+                });
+            });
+        });
+
+        if carve_clicked {
+            let mut existing_hashes: HashSet<String> =
+                artifacts.iter().map(|a| a.sha256.clone()).collect();
+            let next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+            let mut added = 0usize;
+            for mut child in carve_polyglot_children(&art) {
+                if existing_hashes.insert(child.sha256.clone()) {
+                    child.id = next_base + added;
+                    artifacts.push(child);
+                    added += 1;
+                }
+            }
+            state.status_msg = Some((
+                if added > 0 {
+                    format!("已从 {} 剥离出 {added} 个子工件（见「夹带剥离」筛选）", art.filename)
+                } else {
+                    "未发现新的可剥离夹带子文件（或已存在）".to_string()
+                },
+                false,
+            ));
+        }
+    }
+
+    action
+}
+
+fn show_http_tree_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    http_paths: &[HttpPathNode],
+    state: &mut WorkbenchState,
+) -> Option<WorkbenchAction> {
+    let mut action = None;
+
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut state.hide_404, "一键隐藏全 404 路径");
+            ui.checkbox(&mut state.fold_static, "折叠正常静态资源（伪装异常自动豁免）");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.http_search)
+                    .hint_text("筛选 Host / Path...")
+                    .desired_width(200.0),
+            );
+        });
+    });
+
+    ui.add_space(8.0);
+
+    let needle = state.http_search.trim().to_ascii_lowercase();
+    let mut rows: Vec<&HttpPathNode> = http_paths
+        .iter()
+        .filter(|n| {
+            if state.hide_404 && n.all_404 && !n.spoof_exempt {
+                return false;
+            }
+            if state.fold_static && n.is_static && !n.spoof_exempt {
+                return false;
+            }
+            needle.is_empty()
+                || n.host.to_ascii_lowercase().contains(&needle)
+                || n.path.to_ascii_lowercase().contains(&needle)
+        })
+        .collect();
+    // Always float spoofed anomalies to the top.
+    rows.sort_by_key(|n| (!n.spoof_exempt, std::cmp::Reverse(n.count)));
+
+    card_frame(t).show(ui, |ui| {
+        if rows.is_empty() {
+            ui.label(RichText::new("当前筛选下没有 HTTP 路径记录。").color(t.text_muted));
+            return;
+        }
+        TableBuilder::new(ui)
+            .id_salt("http_path_tree_table")
+            .striped(true)
+            .resizable(true)
+            .column(Column::initial(84.0).at_least(66.0))
+            .column(Column::initial(160.0).at_least(100.0))
+            .column(Column::initial(260.0).at_least(140.0))
+            .column(Column::initial(64.0).at_least(48.0))
+            .column(Column::initial(140.0).at_least(90.0))
+            .column(Column::remainder().at_least(140.0))
+            .header(24.0, |mut h| {
+                for name in ["分类", "Host", "路径", "请求数", "状态码分布", "说明 / 流"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.3).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(23.0, rows.len(), |mut row| {
+                    let n = rows[row.index()];
+                    row.col(|ui| {
+                        let (lbl, color) = if n.spoof_exempt {
+                            ("伪装异常!", t.err)
+                        } else if n.all_404 {
+                            ("全 404", t.text_muted)
+                        } else if n.is_static {
+                            ("静态资源", t.text_secondary)
+                        } else {
+                            ("动态路径", t.ok)
+                        };
+                        ui.label(RichText::new(lbl).size(11.2).strong().color(color));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&n.host).monospace().size(11.2)).truncate());
+                    });
+                    row.col(|ui| {
+                        if ui
+                            .link(RichText::new(&n.path).monospace().size(11.3).color(t.primary))
+                            .on_hover_text("点击在包列表中过滤该路径")
+                            .clicked()
+                        {
+                            action = Some(WorkbenchAction::ApplyFilter(format!(
+                                "http.request.uri contains \"{}\"",
+                                n.path.replace('"', "")
+                            )));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(n.count.to_string()).monospace().size(11.2));
+                    });
+                    row.col(|ui| {
+                        let codes = n
+                            .status_counts
+                            .iter()
+                            .map(|(code, cnt)| format!("{code}×{cnt}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        ui.add(egui::Label::new(RichText::new(codes).monospace().size(10.8).color(t.text_secondary)).truncate());
+                    });
+                    row.col(|ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(first_sid) = n.stream_ids.first()
+                                && ui.small_button(format!("流 #{first_sid}")).clicked()
+                            {
+                                action = Some(WorkbenchAction::FollowStream(*first_sid));
+                            }
+                            if !n.spoof_reasons.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(n.spoof_reasons.join("；"))
+                                            .size(10.8)
+                                            .color(t.err),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
+    });
+
+    action
+}
+
+fn show_clues_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    clues: &[ClueHit],
+    state: &mut WorkbenchState,
+) -> Option<WorkbenchAction> {
+    let mut action = None;
+
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .button(RichText::new("默认线索（Flag/凭证/上传）").size(12.0))
+                .clicked()
+            {
+                state.clues_is_regex = false;
+                action = Some(WorkbenchAction::LoadDefaultClues);
+            }
+            ui.separator();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut state.clue_regex_input)
+                    .hint_text("自定义正则（跨 HTTP 解压正文 + 重组流），如 flag\\{[^}]+\\}")
+                    .desired_width((ui.available_width() - 100.0).max(200.0))
+                    .font(egui::TextStyle::Monospace),
+            );
+            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui
+                .add(
+                    egui::Button::new(RichText::new("正则检索").color(t.primary_text).size(12.0))
+                        .fill(t.primary)
+                        .stroke(Stroke::NONE),
+                )
+                .clicked()
+                || enter)
+                && !state.clue_regex_input.trim().is_empty()
+            {
+                state.clues_is_regex = true;
+                action = Some(WorkbenchAction::RunRegexSearch(
+                    state.clue_regex_input.trim().to_string(),
+                ));
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    card_frame(t).show(ui, |ui| {
+        if clues.is_empty() {
+            ui.label(
+                RichText::new("未命中线索。可点击「默认线索」扫描 Flag / 明文凭证 / 上传文件名，或输入正则检索。")
+                    .color(t.text_muted),
+            );
+            return;
+        }
+        TableBuilder::new(ui)
+            .id_salt("clues_table")
+            .striped(true)
+            .resizable(true)
+            .column(Column::initial(84.0).at_least(68.0))
+            .column(Column::initial(92.0).at_least(70.0))
+            .column(Column::initial(80.0).at_least(62.0))
+            .column(Column::initial(220.0).at_least(120.0))
+            .column(Column::remainder().at_least(180.0))
+            .header(24.0, |mut h| {
+                for name in ["类型", "来源", "位置", "命中值", "上下文"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.3).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(23.0, clues.len(), |mut row| {
+                    let c = &clues[row.index()];
+                    row.col(|ui| {
+                        let (lbl, color) = match c.kind {
+                            ClueKind::Flag => ("Flag", t.err),
+                            ClueKind::Credential => ("凭证", t.warn),
+                            ClueKind::UploadFilename => ("上传文件", t.primary),
+                            ClueKind::RegexHit => ("正则命中", t.ok),
+                        };
+                        ui.label(RichText::new(lbl).size(11.2).strong().color(color));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&c.source).size(11.2).color(t.text_secondary)).truncate());
+                    });
+                    row.col(|ui| {
+                        if let Some(sid) = c.stream_id {
+                            if ui.link(RichText::new(format!("流 #{sid}")).monospace().size(11.2)).clicked() {
+                                action = Some(WorkbenchAction::FollowStream(sid));
+                            }
+                        } else if let Some(fno) = c.frame_number {
+                            if ui.link(RichText::new(format!("包 #{fno}")).monospace().size(11.2)).clicked() {
+                                action = Some(WorkbenchAction::JumpPacket(fno.saturating_sub(1)));
+                            }
+                        } else {
+                            ui.label("—");
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&c.matched).monospace().size(11.2).color(t.text_primary)).truncate());
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&c.snippet).monospace().size(10.8).color(t.text_secondary)).truncate());
+                    });
+                });
+            });
+    });
+
+    action
+}
+
+fn show_bookmarks_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    state: &mut WorkbenchState,
+) -> Option<WorkbenchAction> {
+    let mut action = None;
+    let mut remove_idx = None;
+
+    card_frame(t).show(ui, |ui| {
+        if state.bookmarks.is_empty() {
+            ui.label(
+                RichText::new("暂无书签。在「包与会话」列表中右键任意数据包选择「添加书签」即可在此集中批注。")
+                    .color(t.text_muted),
+            );
+            return;
+        }
+        for (i, bm) in state.bookmarks.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                if let Some(fidx) = bm.frame_idx {
+                    if ui.link(RichText::new(format!("包 #{}", fidx + 1)).monospace().color(t.primary)).clicked() {
+                        action = Some(WorkbenchAction::JumpPacket(fidx));
+                    }
+                }
+                if let Some(sid) = bm.stream_id {
+                    if ui.link(RichText::new(format!("流 #{sid}")).monospace().color(t.ok)).clicked() {
+                        action = Some(WorkbenchAction::FollowStream(sid));
+                    }
+                }
+                ui.label(RichText::new(&bm.label).size(12.0).color(t.text_primary));
+                ui.add(
+                    egui::TextEdit::singleline(&mut bm.note)
+                        .hint_text("添加批注...")
+                        .desired_width(240.0),
+                );
+                if ui.small_button("删除").clicked() {
+                    remove_idx = Some(i);
+                }
+            });
+            ui.separator();
+        }
+    });
+
+    if let Some(i) = remove_idx {
+        state.bookmarks.remove(i);
+    }
+
+    action
+}

@@ -1,16 +1,20 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 mod app;
 mod fonts;
 mod hex;
 mod icons;
 mod overview;
+mod prefs;
 mod theme;
+mod workbench;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let user_prefs = prefs::UserPrefs::load();
+    let initial_theme = user_prefs.theme_kind();
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -26,12 +30,13 @@ fn main() -> eframe::Result {
         "futilewire",
         options,
         Box::new(move |cc| {
-            let tokens = theme::apply_theme(&cc.egui_ctx, theme::AppTheme::Light);
+            let tokens = theme::apply_theme(&cc.egui_ctx, initial_theme);
             let loaded_fonts = fonts::configure_fonts(&cc.egui_ctx);
             Ok(Box::new(app::FutilewireApp::new(
                 initial_file,
                 loaded_fonts,
                 tokens,
+                user_prefs,
             )))
         }),
     )

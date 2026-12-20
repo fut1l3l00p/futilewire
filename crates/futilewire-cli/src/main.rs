@@ -3,7 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, FilterError, ReassemblyConfig, filter_packets, index_capture,
+    CaptureStats, FilterError, ReassemblyConfig, carve_polyglot_children, export_artifact,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
+    index_capture, search_clues,
 };
 use futilewire_tshark::TsharkBridge;
 use serde::Serialize;
@@ -47,6 +49,34 @@ enum Commands {
         expr: String,
         /// 最多打印前 N 条匹配记录
         #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 批量提取 HTTP/FTP/SMTP 文件并可选剥离图种/尾部夹带子文件
+    Extract {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 导出目标目录（禁止与原抓包目录相同）
+        #[arg(short, long)]
+        out: PathBuf,
+        /// 自动剥离图片尾随/内嵌魔数子文件
+        #[arg(long)]
+        carve_polyglot: bool,
+        /// 以 JSON 清单格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 跨 HTTP 解压正文与重组流检索 Flag/凭证或自定义正则
+    Search {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 自定义正则表达式（留空则运行默认线索扫描）
+        #[arg(short, long)]
+        regex: Option<String>,
+        /// 最多返回命中条数
+        #[arg(long, default_value_t = 100)]
         limit: usize,
         /// 以 JSON 格式输出
         #[arg(long)]
@@ -164,10 +194,7 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
 
             let (engine, frames): (&str, Vec<u32>) = match filter_packets(&index, &expr) {
-                Ok(idxs) => (
-                    "rust-core",
-                    idxs.into_iter().map(|i| i + 1).collect(),
-                ),
+                Ok(idxs) => ("rust-core", idxs.into_iter().map(|i| i + 1).collect()),
                 Err(FilterError::NeedsTshark(field)) => {
                     let bridge = TsharkBridge::detect(custom_tshark.as_deref());
                     if !bridge.is_available() {
@@ -208,6 +235,102 @@ fn run() -> Result<(), String> {
                         src,
                         dst,
                         index.packet_summary(idx)
+                    );
+                }
+            }
+        }
+        Commands::Extract {
+            file,
+            out,
+            carve_polyglot,
+            json,
+        } => {
+            if let Some(parent) = file.parent() {
+                let cap_dir = if parent.as_os_str().is_empty() {
+                    std::path::Path::new(".")
+                } else {
+                    parent
+                };
+                if let (Ok(a), Ok(b)) = (std::fs::canonicalize(cap_dir), std::fs::canonicalize(&out))
+                    && a == b
+                {
+                    return Err("导出目录不能与原抓包文件位于同一目录".to_string());
+                }
+            }
+
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let mut artifacts = extract_artifacts(&index, &txns, 64 * 1024 * 1024);
+            if carve_polyglot {
+                let mut carved = Vec::new();
+                for a in &artifacts {
+                    carved.extend(carve_polyglot_children(a));
+                }
+                let base_id = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+                for (i, mut c) in carved.into_iter().enumerate() {
+                    c.id = base_id + i;
+                    artifacts.push(c);
+                }
+            }
+
+            let mut exported_paths = Vec::new();
+            for a in &artifacts {
+                let path = export_artifact(a, &out, true).map_err(|e| e.to_string())?;
+                exported_paths.push(path);
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&artifacts).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("共提取并导出 {} 个文件至 {}：", artifacts.len(), out.display());
+                for (a, p) in artifacts.iter().zip(exported_paths.iter()) {
+                    println!(
+                        "  [#{:<2}] {:?} | 流 #{} | {} 字节 | {} | 风险: {:?} -> {}",
+                        a.id,
+                        a.source,
+                        a.stream_id,
+                        a.size,
+                        if a.detected_mime.is_empty() {
+                            "unknown"
+                        } else {
+                            &a.detected_mime
+                        },
+                        a.risks,
+                        p.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        Commands::Search {
+            file,
+            regex,
+            limit,
+            json,
+        } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let hits = match regex {
+                Some(pat) => search_clues(&index, &txns, &pat, limit).map_err(|e| e.to_string())?,
+                None => find_default_clues(&index, &txns, limit),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&hits).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("命中 {} 条线索：", hits.len());
+                for h in hits {
+                    println!(
+                        "  [{:?}] {} | 流={:?} 包={:?} | {}",
+                        h.kind, h.source, h.stream_id, h.frame_number, h.matched
                     );
                 }
             }

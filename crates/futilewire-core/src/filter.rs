@@ -13,6 +13,7 @@ use crate::protocols::{self, ParsedPacket};
 enum FieldId {
     FrameNumber,
     FrameLen,
+    FrameTimeRelative,
     IpAddr,
     IpSrc,
     IpDst,
@@ -53,6 +54,7 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
     let id = match name {
         "frame.number" => FieldId::FrameNumber,
         "frame.len" => FieldId::FrameLen,
+        "frame.time_relative" => FieldId::FrameTimeRelative,
         "ip.addr" => FieldId::IpAddr,
         "ip.src" => FieldId::IpSrc,
         "ip.dst" => FieldId::IpDst,
@@ -474,9 +476,10 @@ fn parse_filter(expr: &str) -> Result<Expr, FilterError> {
     Ok(ast)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Scalar {
     Num(i128),
+    Float(f64),
     Str(String),
 }
 
@@ -484,6 +487,7 @@ impl Scalar {
     fn as_string(&self) -> String {
         match self {
             Self::Num(n) => n.to_string(),
+            Self::Float(v) => format!("{v:.6}"),
             Self::Str(s) => s.clone(),
         }
     }
@@ -556,6 +560,9 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
     match field {
         FieldId::FrameNumber => vec![Scalar::Num(ctx.index as i128 + 1)],
         FieldId::FrameLen => vec![Scalar::Num(ctx.record.origlen as i128)],
+        FieldId::FrameTimeRelative => {
+            vec![Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0)]
+        }
         FieldId::IpAddr => {
             let mut out = Vec::new();
             if let (Some(IpAddr::V4(s)), Some(IpAddr::V4(d))) =
@@ -811,12 +818,10 @@ fn parse_num_literal(literal: &str) -> Option<i128> {
 fn coerced_rhs(lhs: &Scalar, literal: &str, quoted: bool) -> Option<Scalar> {
     match lhs {
         Scalar::Num(_) => parse_num_literal(literal).map(Scalar::Num),
+        Scalar::Float(_) => literal.trim().parse::<f64>().ok().map(Scalar::Float),
         Scalar::Str(_) => {
-            if quoted {
-                Some(Scalar::Str(literal.to_string()))
-            } else {
-                Some(Scalar::Str(literal.to_string()))
-            }
+            let _ = quoted;
+            Some(Scalar::Str(literal.to_string()))
         }
     }
 }
@@ -831,6 +836,16 @@ fn compare_scalar(lhs: &Scalar, rhs: &Scalar, op: CmpOp) -> bool {
             CmpOp::Lt => a < b,
             CmpOp::Le => a <= b,
         },
+        (Scalar::Float(a), Scalar::Float(b)) => match op {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+        },
+        (Scalar::Float(a), Scalar::Num(b)) => compare_f64(*a as f64, *b as f64, op),
+        (Scalar::Num(a), Scalar::Float(b)) => compare_f64(*a as f64, *b, op),
         (Scalar::Str(a), Scalar::Str(b)) => match op {
             CmpOp::Eq => a == b,
             CmpOp::Ne => a != b,
@@ -840,6 +855,17 @@ fn compare_scalar(lhs: &Scalar, rhs: &Scalar, op: CmpOp) -> bool {
             CmpOp::Le => a <= b,
         },
         _ => false,
+    }
+}
+
+fn compare_f64(a: f64, b: f64, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
     }
 }
 
