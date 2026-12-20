@@ -207,10 +207,7 @@ fn mime_equivalent(declared: &str, detected: &str) -> bool {
     // `application/javascript`.
     let dbase = df.split('/').next().unwrap_or("");
     let tbase = tf.split('/').next().unwrap_or("");
-    if dbase == "text" && tbase == "text" {
-        return true;
-    }
-    false
+    dbase == "text" && tbase == "text"
 }
 
 fn detect_real_type(data: &[u8]) -> (Option<&'static str>, Option<&'static str>) {

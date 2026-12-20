@@ -17,6 +17,7 @@ pub(crate) struct CommandOutput {
 
 /// Build a `Command` for tshark, suppressing the console window on Windows.
 pub(crate) fn new_command(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     #[cfg(windows)]
     {
