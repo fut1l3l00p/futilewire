@@ -1,0 +1,31 @@
+# Rust build artifacts
+/target/
+**/target/
+
+# Local private/exam pcap samples (never commit)
+/tests/local_samples/
+*.pcap
+*.pcapng
+*.cap
+*.btsnoop
+!tests/synthetic/**/*.pcap
+!tests/synthetic/**/*.pcapng
+
+# Extracted quarantined artifacts & temp dumps
+/artifacts_quarantine/
+/out/
+/tmp/
+*.hc22000
+
+# IDE & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+.DS_Store
+
+# Env & secrets
+.env
+.env.*
+!.env.example

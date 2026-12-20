@@ -1,0 +1,529 @@
+//! Core data model: compact packet index records, stream summaries, and details.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::protocols;
+use crate::reassembly::TcpStreamAssembler;
+
+/// Protocol bit flags stored in [`PacketRecord::proto_flags`].
+pub mod proto {
+    pub const IPV4: u16 = 1 << 0;
+    pub const IPV6: u16 = 1 << 1;
+    pub const TCP: u16 = 1 << 2;
+    pub const UDP: u16 = 1 << 3;
+    pub const ICMP: u16 = 1 << 4;
+    pub const HTTP: u16 = 1 << 5;
+    pub const DNS: u16 = 1 << 6;
+    pub const TLS: u16 = 1 << 7;
+    pub const FTP: u16 = 1 << 8;
+    pub const SMTP: u16 = 1 << 9;
+    pub const ARP: u16 = 1 << 10;
+    pub const TRUNCATED: u16 = 1 << 11;
+    pub const FRAGMENTED: u16 = 1 << 12;
+    pub const MALFORMED: u16 = 1 << 13;
+    pub const WIRELESS_80211: u16 = 1 << 14;
+    pub const BLUETOOTH: u16 = 1 << 15;
+}
+
+/// Sentinel used in [`PacketRecord::stream_id`] when a packet belongs to no stream.
+pub const NO_STREAM: u32 = u32::MAX;
+
+/// Compact, fixed-size per-packet index entry. Must stay exactly 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PacketRecord {
+    /// Absolute byte offset of the captured packet payload in the capture file.
+    pub file_offset: u64,
+    /// Packet timestamp relative to [`CaptureIndex::base_ts_us`], in microseconds.
+    pub ts_rel_us: i64,
+    /// Captured length in bytes.
+    pub caplen: u32,
+    /// Original length on the wire in bytes.
+    pub origlen: u32,
+    /// Bidirectional stream id, or [`NO_STREAM`] (`u32::MAX`).
+    pub stream_id: u32,
+    /// Bitmask of protocol flags from [`proto`].
+    pub proto_flags: u16,
+    /// Capture link-layer type (DLT / LINKTYPE).
+    pub link_type: u16,
+}
+
+/// Supported capture file container formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CaptureFormat {
+    Pcap,
+    PcapNg,
+    Btsnoop,
+}
+
+/// Transport-layer protocol classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TransportProto {
+    Tcp,
+    Udp,
+    Icmp,
+    Other(u8),
+}
+
+/// Global capture statistics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CaptureStats {
+    pub file_size: u64,
+    pub packet_count: u64,
+    pub malformed_count: u64,
+    pub truncated_count: u64,
+    pub fragment_drops: u64,
+    pub dsb_count: u64,
+    pub has_wireless: bool,
+    pub has_bluetooth: bool,
+    pub duration_ms: u64,
+}
+
+/// Sparse metadata attached to application-relevant packets.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PacketMeta {
+    pub summary: String,
+    pub http_method: Option<String>,
+    pub http_uri: Option<String>,
+    pub http_host: Option<String>,
+    pub http_status: Option<u16>,
+    pub dns_qname: Option<String>,
+    pub tls_sni: Option<String>,
+    pub tls_alpn: Option<String>,
+    pub tcp_flags: u8,
+    pub is_b2a: bool,
+}
+
+/// Summary of a bidirectional transport stream.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamSummary {
+    pub id: u32,
+    pub proto: TransportProto,
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub packet_count: u32,
+    pub bytes_a2b: u64,
+    pub bytes_b2a: u64,
+    pub first_pkt: u32,
+    pub last_pkt: u32,
+    pub truncated: bool,
+    pub app_proto: Option<String>,
+}
+
+/// Bounded reassembly configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReassemblyConfig {
+    pub max_stream_bytes: usize,
+    pub max_global_bytes: usize,
+    pub max_frag_count: usize,
+    pub max_frag_bytes: usize,
+    pub frag_timeout_us: i64,
+}
+
+impl Default for ReassemblyConfig {
+    fn default() -> Self {
+        Self {
+            max_stream_bytes: 32 * 1024 * 1024,
+            max_global_bytes: 512 * 1024 * 1024,
+            max_frag_count: 16,
+            max_frag_bytes: 1024 * 1024,
+            frag_timeout_us: 30_000_000,
+        }
+    }
+}
+
+/// Decryption secret collected from a PCAPNG Decryption Secrets Block (DSB).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecryptionSecret {
+    pub secret_type: u32,
+    pub data: Vec<u8>,
+}
+
+/// Progress callback payload emitted while indexing a capture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexProgress {
+    pub bytes_read: u64,
+    pub total_bytes: u64,
+    pub packets_indexed: u64,
+}
+
+/// A decoded protocol layer with ordered display fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketLayer {
+    pub name: String,
+    pub fields: Vec<(String, String)>,
+}
+
+/// Full on-demand packet details.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PacketDetail {
+    pub frame_number: u32,
+    pub timestamp_us: i64,
+    pub caplen: u32,
+    pub origlen: u32,
+    pub stream_id: Option<u32>,
+    pub proto_label: String,
+    pub summary: String,
+    pub layers: Vec<PacketLayer>,
+    pub raw: Vec<u8>,
+}
+
+/// One direction-tagged contiguous segment of a followed stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSegment {
+    pub is_b2a: bool,
+    pub data: Vec<u8>,
+}
+
+/// Reassembled payload for a followed stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamPayload {
+    pub stream_id: u32,
+    pub segments: Vec<StreamSegment>,
+    pub truncated: bool,
+}
+
+/// Complete in-memory index for one capture file.
+#[derive(Clone, Debug)]
+pub struct CaptureIndex {
+    pub path: PathBuf,
+    pub format: CaptureFormat,
+    pub base_ts_us: i64,
+    pub packets: Vec<PacketRecord>,
+    /// Packed 1-bit-per-packet direction bitset (1 = B→A relative to [`StreamSummary`]).
+    pub dir_b2a: Vec<u8>,
+    pub streams: Vec<StreamSummary>,
+    pub meta: HashMap<u32, PacketMeta>,
+    pub secrets: Vec<DecryptionSecret>,
+    pub stats: CaptureStats,
+}
+
+impl CaptureIndex {
+    /// Read payload bytes using an already-open read-only file handle.
+    fn read_packet_bytes_from(
+        &self,
+        file: &mut std::fs::File,
+        index: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let rec = self
+            .packets
+            .get(index)
+            .ok_or(CoreError::OutOfBounds(index))?;
+        file.seek(SeekFrom::Start(rec.file_offset))?;
+        let mut buf = vec![0u8; rec.caplen as usize];
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Read the original captured payload bytes for a packet, strictly read-only.
+    pub fn read_packet_bytes(&self, index: usize) -> Result<Vec<u8>, CoreError> {
+        let mut file = std::fs::File::open(&self.path)?;
+        self.read_packet_bytes_from(&mut file, index)
+    }
+
+    /// Decode a packet on demand using the shared protocol parser.
+    pub fn read_packet_detail(&self, index: usize) -> Result<PacketDetail, CoreError> {
+        let rec = *self
+            .packets
+            .get(index)
+            .ok_or(CoreError::OutOfBounds(index))?;
+        let raw = self.read_packet_bytes(index)?;
+        let parsed = protocols::parse_packet(&raw, rec.link_type);
+
+        let mut layers = Vec::with_capacity(parsed.layers.len() + 1);
+
+        let mut frame_fields = vec![
+            ("frame.number".to_string(), (index as u64 + 1).to_string()),
+            ("frame.len".to_string(), rec.origlen.to_string()),
+            ("frame.cap_len".to_string(), rec.caplen.to_string()),
+            (
+                "frame.time_relative".to_string(),
+                format!("{:.6}", rec.ts_rel_us as f64 / 1_000_000.0),
+            ),
+        ];
+        if rec.stream_id != NO_STREAM {
+            frame_fields.push(("tcp/udp.stream".to_string(), rec.stream_id.to_string()));
+        }
+        layers.push(PacketLayer {
+            name: "Frame".to_string(),
+            fields: frame_fields,
+        });
+        layers.extend(parsed.layers.iter().cloned());
+
+        let summary = {
+            let s = self.packet_summary(index);
+            if s.is_empty() {
+                parsed.summary
+            } else {
+                s
+            }
+        };
+
+        Ok(PacketDetail {
+            frame_number: index as u32 + 1,
+            timestamp_us: self.base_ts_us.saturating_add(rec.ts_rel_us),
+            caplen: rec.caplen,
+            origlen: rec.origlen,
+            stream_id: if rec.stream_id == NO_STREAM {
+                None
+            } else {
+                Some(rec.stream_id)
+            },
+            proto_label: self.packet_protocol_label(index).to_string(),
+            summary,
+            layers,
+            raw,
+        })
+    }
+
+    /// Re-read only packets belonging to a stream and reassemble their payload.
+    pub fn follow_stream(
+        &self,
+        stream_id: u32,
+        max_bytes: usize,
+    ) -> Result<StreamPayload, CoreError> {
+        let summary = self
+            .streams
+            .get(stream_id as usize)
+            .filter(|s| s.id == stream_id)
+            .or_else(|| self.streams.iter().find(|s| s.id == stream_id))
+            .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
+
+        let mut file = std::fs::File::open(&self.path)?;
+
+        match summary.proto {
+            TransportProto::Tcp => {
+                let mut assembler = TcpStreamAssembler::new(max_bytes);
+                for (idx, rec) in self.packets.iter().enumerate() {
+                    if rec.stream_id != stream_id {
+                        continue;
+                    }
+                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
+                    let parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    let Some(TransportProto::Tcp) = parsed.transport else {
+                        continue;
+                    };
+                    if parsed.tcp_seq.is_none() {
+                        continue;
+                    }
+                    let is_b2a = packet_is_b2a(summary, &parsed);
+                    let payload = parsed.l4_payload(&bytes);
+                    let seq = parsed.tcp_seq.unwrap_or(0);
+                    assembler.push(is_b2a, seq, payload);
+                }
+                let truncated = assembler.is_truncated() || summary.truncated;
+                Ok(StreamPayload {
+                    stream_id,
+                    segments: assembler.assemble(),
+                    truncated,
+                })
+            }
+            TransportProto::Udp => {
+                let mut segments = Vec::new();
+                let mut used = 0usize;
+                let mut truncated = summary.truncated;
+                for (idx, rec) in self.packets.iter().enumerate() {
+                    if rec.stream_id != stream_id {
+                        continue;
+                    }
+                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
+                    let parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    if parsed.transport != Some(TransportProto::Udp) {
+                        continue;
+                    }
+                    let payload = parsed.l4_payload(&bytes);
+                    if payload.is_empty() {
+                        continue;
+                    }
+                    let remaining = max_bytes.saturating_sub(used);
+                    if remaining == 0 {
+                        truncated = true;
+                        continue;
+                    }
+                    let take = payload.len().min(remaining);
+                    if take < payload.len() {
+                        truncated = true;
+                    }
+                    let is_b2a = packet_is_b2a(summary, &parsed);
+                    segments.push(StreamSegment {
+                        is_b2a,
+                        data: payload[..take].to_vec(),
+                    });
+                    used += take;
+                }
+                Ok(StreamPayload {
+                    stream_id,
+                    segments,
+                    truncated,
+                })
+            }
+            _ => {
+                // Non-TCP/UDP streams carry no followable payload in this build.
+                Ok(StreamPayload {
+                    stream_id,
+                    segments: Vec::new(),
+                    truncated: summary.truncated,
+                })
+            }
+        }
+    }
+
+    /// Short static protocol label for a packet index.
+    pub fn packet_protocol_label(&self, index: usize) -> &'static str {
+        let Some(rec) = self.packets.get(index) else {
+            return "Unknown";
+        };
+        let f = rec.proto_flags;
+        if f & proto::HTTP != 0 {
+            "HTTP"
+        } else if f & proto::TLS != 0 {
+            "TLS"
+        } else if f & proto::DNS != 0 {
+            "DNS"
+        } else if f & proto::FTP != 0 {
+            "FTP"
+        } else if f & proto::SMTP != 0 {
+            "SMTP"
+        } else if f & proto::ARP != 0 {
+            "ARP"
+        } else if f & proto::TCP != 0 {
+            "TCP"
+        } else if f & proto::UDP != 0 {
+            "UDP"
+        } else if f & proto::ICMP != 0 {
+            "ICMP"
+        } else if f & proto::IPV6 != 0 {
+            "IPv6"
+        } else if f & proto::IPV4 != 0 {
+            "IPv4"
+        } else if f & proto::BLUETOOTH != 0 {
+            "Bluetooth"
+        } else if f & proto::WIRELESS_80211 != 0 {
+            "802.11"
+        } else if f & proto::MALFORMED != 0 {
+            "Malformed"
+        } else if f & proto::TRUNCATED != 0 {
+            "Truncated"
+        } else if matches!(rec.link_type, 189 | 220 | 249) {
+            "USB"
+        } else {
+            "Unknown"
+        }
+    }
+
+    /// Human-readable one-line summary for a packet.
+    pub fn packet_summary(&self, index: usize) -> String {
+        if let Some(meta) = self.meta.get(&(index as u32)) {
+            if !meta.summary.is_empty() {
+                return meta.summary.clone();
+            }
+        }
+        let Some(rec) = self.packets.get(index) else {
+            return String::new();
+        };
+        let label = self.packet_protocol_label(index);
+        if rec.stream_id != NO_STREAM {
+            format!("{label} · stream {} · {} bytes", rec.stream_id, rec.origlen)
+        } else {
+            format!("{label} · {} bytes", rec.origlen)
+        }
+    }
+
+    /// Return whether a packet traveled from stream endpoint B to A (O(1) bitset lookup).
+    pub fn packet_is_b2a_fast(&self, index: usize) -> bool {
+        let byte_idx = index >> 3;
+        let bit = index & 7;
+        self.dir_b2a
+            .get(byte_idx)
+            .is_some_and(|b| (b & (1 << bit)) != 0)
+    }
+
+    /// Fast, zero-I/O `(source, destination)` lookup from the stream table and packed direction bitset.
+    pub fn packet_endpoints_fast(&self, index: usize) -> (String, String) {
+        let Some(rec) = self.packets.get(index) else {
+            return (String::new(), String::new());
+        };
+        if rec.stream_id == NO_STREAM {
+            if rec.proto_flags & proto::ARP != 0 {
+                return ("ARP".to_string(), "Broadcast".to_string());
+            }
+            if matches!(rec.link_type, 189 | 220 | 249) {
+                return ("USB".to_string(), "Host/Dev".to_string());
+            }
+            return ("—".to_string(), "—".to_string());
+        }
+        let Some(s) = self
+            .streams
+            .get(rec.stream_id as usize)
+            .filter(|s| s.id == rec.stream_id)
+            .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))
+        else {
+            return ("—".to_string(), "—".to_string());
+        };
+        let is_b2a = self.packet_is_b2a_fast(index);
+        let a = if s.src_port != 0 {
+            format!("{}:{}", s.src_ip, s.src_port)
+        } else {
+            s.src_ip.to_string()
+        };
+        let b = if s.dst_port != 0 {
+            format!("{}:{}", s.dst_ip, s.dst_port)
+        } else {
+            s.dst_ip.to_string()
+        };
+        if is_b2a { (b, a) } else { (a, b) }
+    }
+
+    /// Extract `(source, destination)` endpoint addresses for a packet.
+    pub fn packet_endpoints(&self, index: usize) -> (String, String) {
+        let Some(rec) = self.packets.get(index) else {
+            return (String::new(), String::new());
+        };
+        let Ok(raw) = self.read_packet_bytes(index) else {
+            return (String::new(), String::new());
+        };
+        let parsed = protocols::parse_packet(&raw, rec.link_type);
+        match (parsed.src_ip, parsed.dst_ip) {
+            (Some(src), Some(dst)) => (src.to_string(), dst.to_string()),
+            _ => (String::new(), String::new()),
+        }
+    }
+}
+
+fn packet_is_b2a(summary: &StreamSummary, parsed: &protocols::ParsedPacket) -> bool {
+    match (parsed.src_ip, parsed.src_port) {
+        (Some(src_ip), Some(src_port)) => {
+            !(src_ip == summary.src_ip && src_port == summary.src_port)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_record_is_exactly_32_bytes() {
+        assert_eq!(std::mem::size_of::<PacketRecord>(), 32);
+    }
+
+    #[test]
+    fn default_reassembly_config_matches_spec() {
+        let cfg = ReassemblyConfig::default();
+        assert_eq!(cfg.max_stream_bytes, 32 * 1024 * 1024);
+        assert_eq!(cfg.max_global_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.max_frag_count, 16);
+        assert_eq!(cfg.max_frag_bytes, 1024 * 1024);
+        assert_eq!(cfg.frag_timeout_us, 30_000_000);
+    }
+}

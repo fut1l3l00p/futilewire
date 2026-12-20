@@ -1,0 +1,20 @@
+[package]
+name = "futilewire-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Desktop egui workbench for futilewire"
+
+[[bin]]
+name = "futilewire"
+path = "src/main.rs"
+
+[dependencies]
+futilewire-core.workspace = true
+futilewire-tshark.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+crossbeam-channel.workspace = true
+rfd.workspace = true
