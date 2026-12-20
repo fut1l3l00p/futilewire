@@ -499,11 +499,34 @@ fn run() -> Result<(), String> {
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
-            // search_clues 已覆盖 HTTP 解压/chunked 正文与重组流；--decoded 显式保持该语义。
-            let _ = decoded;
-            let hits = match regex {
-                Some(pat) => search_clues(&index, &txns, &pat, limit).map_err(|e| e.to_string())?,
-                None => find_default_clues(&index, &txns, limit),
+            let hits = match (regex, decoded) {
+                (Some(pat), true) => {
+                    futilewire_core::search::search_clues_decoded(&index, &txns, &pat, limit)
+                        .map_err(|e| e.to_string())?
+                }
+                (Some(pat), false) => {
+                    search_clues(&index, &txns, &pat, limit).map_err(|e| e.to_string())?
+                }
+                (None, true) => {
+                    let mut base = find_default_clues(&index, &txns, limit);
+                    if base.len() < limit {
+                        let rem = limit - base.len();
+                        if let Ok(extra) = futilewire_core::search::search_clues_decoded(
+                            &index,
+                            &txns,
+                            r"(?i)(flag|ctf)\{[^}\r\n]{1,200}\}",
+                            rem,
+                        ) {
+                            for h in extra {
+                                if !base.iter().any(|b| b.matched == h.matched) {
+                                    base.push(h);
+                                }
+                            }
+                        }
+                    }
+                    base
+                }
+                (None, false) => find_default_clues(&index, &txns, limit),
             };
             if json {
                 println!(

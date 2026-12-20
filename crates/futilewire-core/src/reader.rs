@@ -172,6 +172,7 @@ struct IndexBuilder<F> {
     reassembled_frags: HashMap<u32, (u8, Vec<u8>)>,
     frag_cache_bytes: usize,
     non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
+    tcp_flags_per_pkt: Vec<u8>,
 }
 
 impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
@@ -201,6 +202,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             reassembled_frags: HashMap::new(),
             frag_cache_bytes: 0,
             non_stream_endpoints: HashMap::new(),
+            tcp_flags_per_pkt: Vec::new(),
         }
     }
 
@@ -398,10 +400,14 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
 
         if stream_id == NO_STREAM
             && let (Some(src), Some(dst)) = (parsed.src_ip, parsed.dst_ip)
-            && self.non_stream_endpoints.len() < 200_000
         {
-            self.non_stream_endpoints
-                .insert(packet_index as u32, (src, dst));
+            if self.non_stream_endpoints.len() < 200_000 {
+                self.non_stream_endpoints
+                    .insert(packet_index as u32, (src, dst));
+            } else {
+                self.stats.non_stream_endpoints_dropped =
+                    self.stats.non_stream_endpoints_dropped.saturating_add(1);
+            }
         }
 
         if flags & proto::MALFORMED != 0 {
@@ -468,6 +474,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         if missing_ts {
             self.ts_missing[byte_idx] |= 1 << (packet_index & 7);
         }
+        self.tcp_flags_per_pkt.push(parsed.tcp_flags);
         self.packets.push(record);
         self.emit_progress(bytes_read);
     }
@@ -502,6 +509,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             ts_missing: self.ts_missing,
             reassembled_frags: self.reassembled_frags,
             non_stream_endpoints: self.non_stream_endpoints,
+            tcp_flags_per_pkt: self.tcp_flags_per_pkt,
             max_global_bytes,
         }
     }

@@ -56,7 +56,14 @@ pub struct ExtractedArtifact {
     #[serde(default)]
     pub truncated: bool,
     #[serde(skip)]
+    /// True when the full (or capped) bytes are retained in `data`; false when dropped by global budget (N-20).
+    #[serde(default = "default_true")]
+    pub content_retained: bool,
     pub data: Vec<u8>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Shannon entropy (bits per byte) of `data`.
@@ -592,6 +599,7 @@ fn build_artifact(
         notes: analysis.notes,
         tail_offset: analysis.tail_offset,
         truncated,
+        content_retained: true,
         data: bytes,
     }
 }
@@ -1221,9 +1229,18 @@ fn split_header_params_quoted(value: &str) -> Vec<&str> {
 }
 
 fn decode_rfc5987_ext(raw: &str) -> String {
-    let payload = match raw.split_once("''") {
-        Some((_, rest)) => rest,
-        None => raw,
+    let v = raw.trim();
+    let v = if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    };
+    let mut pieces = v.splitn(3, '\'');
+    let charset = pieces.next().unwrap_or("");
+    let lang = pieces.next();
+    let payload = match (pieces.next(), lang) {
+        (Some(rest), Some(_)) => rest,
+        _ => v,
     };
     let bytes = payload.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1242,7 +1259,12 @@ fn decode_rfc5987_ext(raw: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    let cs = charset.trim().to_ascii_lowercase();
+    if matches!(cs.as_str(), "iso-8859-1" | "latin1" | "windows-1252") {
+        out.into_iter().map(|b| b as char).collect()
+    } else {
+        String::from_utf8_lossy(&out).into_owned()
+    }
 }
 
 fn extract_header_param(value: &str, key: &str) -> Option<String> {
@@ -1501,14 +1523,19 @@ pub fn extract_artifacts(
     for (i, artifact) in out.iter_mut().enumerate() {
         artifact.id = i;
     }
-    // Enforce a global retained-data budget while keeping artifact metadata.
+    // Share the single global memory budget with HTTP transactions already retained (N-16).
+    let http_retained_bytes: usize = txns
+        .iter()
+        .map(|t| t.req_body.len().saturating_add(t.resp_body.len()))
+        .sum();
     let mut global_used = 0usize;
-    let budget = index.max_global_bytes;
+    let budget = index.max_global_bytes.saturating_sub(http_retained_bytes);
     let mut exhausted = false;
     for artifact in &mut out {
         if exhausted || global_used.saturating_add(artifact.data.len()) > budget {
             artifact.data.clear();
             artifact.truncated = true;
+            artifact.content_retained = false;
             global_used = budget;
             exhausted = true;
         } else {
@@ -1528,6 +1555,14 @@ fn strip_extension(name: &str) -> &str {
 /// Carve child artifacts from trailing data and embedded second-layer magics,
 /// re-running all validation on each carved slice.
 pub fn carve_polyglot_children(parent: &ExtractedArtifact) -> Vec<ExtractedArtifact> {
+    carve_polyglot_children_with_base_id(parent, parent.id.saturating_add(1))
+}
+
+/// Same as [`carve_polyglot_children`], assigning sequential non-colliding IDs starting at `base_id` (N-20).
+pub fn carve_polyglot_children_with_base_id(
+    parent: &ExtractedArtifact,
+    base_id: usize,
+) -> Vec<ExtractedArtifact> {
     if parent.data.is_empty() {
         return Vec::new();
     }
@@ -1560,7 +1595,7 @@ pub fn carve_polyglot_children(parent: &ExtractedArtifact) -> Vec<ExtractedArtif
         let stem = strip_extension(&parent.filename);
         let child_idx = children.len() + 1;
         let filename = format!("{stem}_carved{child_idx}.{detected_pre}");
-        let id = parent.id.wrapping_add(child_idx);
+        let id = base_id.saturating_add(child_idx - 1);
         let child = build_artifact(
             id,
             Some(parent.id),
@@ -1853,7 +1888,7 @@ pub fn export_artifact(
     dest_dir: &Path,
     preserve_name: bool,
 ) -> Result<PathBuf, CoreError> {
-    if artifact.truncated && artifact.data.is_empty() {
+    if !artifact.content_retained || (artifact.truncated && artifact.data.is_empty()) {
         return Err(CoreError::Malformed(format!(
             "工件 `{}` 因内存预算未保留正文内容（原大小 {} 字节），拒绝导出 0 字节文件",
             artifact.filename, artifact.size

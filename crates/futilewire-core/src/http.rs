@@ -357,7 +357,7 @@ fn parse_http_requests(buf: &[u8], max_body: usize) -> Vec<HttpMessage> {
 }
 
 fn looks_like_http_response_start(bytes: &[u8]) -> bool {
-    if !bytes.starts_with(b"HTTP/1.") {
+    if !(bytes.starts_with(b"HTTP/1.0 ") || bytes.starts_with(b"HTTP/1.1 ")) {
         return false;
     }
     let mut line = match bytes.iter().position(|&b| b == b'\n') {
@@ -367,7 +367,33 @@ fn looks_like_http_response_start(bytes: &[u8]) -> bool {
     if line.last() == Some(&b'\r') {
         line = &line[..line.len() - 1];
     }
-    line.len() >= 12 && line.get(8) == Some(&b' ') && line[9..12].iter().all(u8::is_ascii_digit)
+    if line.len() < 12 {
+        return false;
+    }
+    let status_ok = matches!(line[9], b'1'..=b'5')
+        && line[10].is_ascii_digit()
+        && line[11].is_ascii_digit()
+        && matches!(line.get(12), None | Some(b' '));
+    // Require reason phrase (if present) to be printable ASCII so binary/text bodies
+    // containing "HTTP/1.1 200 ..." prose don't falsely split (N-21).
+    let reason_ok = line
+        .get(13..)
+        .is_none_or(|r| r.iter().all(|b| b.is_ascii_graphic() || *b == b' '));
+    // Also require at least one CRLF/LF header line following status line when multiline.
+    let next_line_ok = match bytes.iter().position(|&b| b == b'\n') {
+        Some(nl) => {
+            let rest = &bytes[nl + 1..];
+            rest.is_empty()
+                || rest.starts_with(b"\r\n")
+                || rest.starts_with(b"\n")
+                || rest
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .is_some_and(|e| rest[..e].contains(&b':'))
+        }
+        None => true,
+    };
+    status_ok && reason_ok && next_line_ok
 }
 
 /// Return the byte offset at which a conservative pipelined next-response

@@ -13,8 +13,14 @@ pub struct UserPrefs {
     pub recent_files: Vec<PathBuf>,
     #[serde(default)]
     pub tshark_path: Option<PathBuf>,
+    #[serde(default = "default_tshark_timeout")]
+    pub tshark_timeout_secs: u64,
     #[serde(default)]
     pub export_preserve_name: bool,
+}
+
+fn default_tshark_timeout() -> u64 {
+    30
 }
 
 impl Default for UserPrefs {
@@ -26,6 +32,7 @@ impl Default for UserPrefs {
             detail_split_ratio: 0.48,
             recent_files: Vec::new(),
             tshark_path: None,
+            tshark_timeout_secs: default_tshark_timeout(),
             export_preserve_name: false,
         }
     }

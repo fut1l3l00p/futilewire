@@ -80,6 +80,8 @@ pub struct CaptureStats {
     pub fragment_drops: u64,
     #[serde(default)]
     pub frag_cache_dropped: u64,
+    #[serde(default)]
+    pub non_stream_endpoints_dropped: u64,
     pub dsb_count: u64,
     pub has_wireless: bool,
     pub has_bluetooth: bool,
@@ -219,6 +221,8 @@ pub struct CaptureIndex {
     pub reassembled_frags: HashMap<u32, (u8, Vec<u8>)>,
     /// Endpoints for packets without a stream, bounded to 200_000 entries.
     pub non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
+    /// Compact 1-byte-per-packet TCP flags cache for zero-I/O filtering (N-15b).
+    pub tcp_flags_per_pkt: Vec<u8>,
     pub max_global_bytes: usize,
 }
 
@@ -539,6 +543,15 @@ impl CaptureIndex {
         } else {
             format!("{label} · {} bytes", rec.origlen)
         }
+    }
+
+    /// Fast zero-I/O TCP flags lookup (returns `Some(flags)` for TCP packets when indexed).
+    pub fn packet_tcp_flags_fast(&self, index: usize) -> Option<u8> {
+        let rec = self.packets.get(index)?;
+        if rec.proto_flags & proto::TCP == 0 {
+            return None;
+        }
+        self.tcp_flags_per_pkt.get(index).copied()
     }
 
     /// Return whether a packet traveled from stream endpoint B to A (O(1) bitset lookup).

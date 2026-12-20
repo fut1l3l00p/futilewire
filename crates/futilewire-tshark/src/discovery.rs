@@ -41,6 +41,11 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
 
     #[cfg(windows)]
     {
+        for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(env_key) {
+                push(PathBuf::from(base).join("Wireshark").join("tshark.exe"));
+            }
+        }
         push(PathBuf::from(r"C:\Program Files\Wireshark\tshark.exe"));
         push(PathBuf::from(
             r"C:\Program Files (x86)\Wireshark\tshark.exe",
@@ -85,12 +90,38 @@ fn probe_version(path: &Path) -> Result<TsharkVersion, TsharkError> {
     )))
 }
 
-/// Probe tshark in priority order: explicit custom path, `PATH`, then default install dirs.
+/// Probe tshark in priority order: explicit custom path (no silent fallback),
+/// otherwise `PATH` and OS default install directories.
 pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
+    // Explicit custom path must fail loudly instead of silently falling back to PATH (N-17).
+    if let Some(path) = custom_path {
+        if !path.is_file() {
+            return TsharkStatus::Error(format!("指定的 tshark 路径不存在：{}", path.display()));
+        }
+        return match probe_version(path) {
+            Ok(version) => {
+                if !version.is_supported() {
+                    TsharkStatus::TooOld {
+                        path: path.to_path_buf(),
+                        version,
+                    }
+                } else {
+                    let field_map = fields::load_field_map(path, &version);
+                    TsharkStatus::Available(TsharkInfo {
+                        path: path.to_path_buf(),
+                        version,
+                        field_count: field_map.len(),
+                    })
+                }
+            }
+            Err(err) => TsharkStatus::Error(format!("指定路径探测失败 {}：{err}", path.display())),
+        };
+    }
+
     let mut last_error: Option<String> = None;
     let mut first_too_old: Option<TsharkStatus> = None;
 
-    for path in candidate_paths(custom_path) {
+    for path in candidate_paths(None) {
         if !path.is_file() {
             continue;
         }

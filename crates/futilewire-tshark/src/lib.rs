@@ -272,4 +272,12 @@ mod tests {
             matches!(bridge.status(), TsharkStatus::Available(_))
         );
     }
+
+    #[test]
+    fn invalid_custom_path_returns_error_not_fallback() {
+        let missing = std::path::Path::new("definitely_nonexistent_tshark_bin_xyz.exe");
+        let bridge = TsharkBridge::detect(Some(missing));
+        assert!(!bridge.is_available());
+        assert!(matches!(bridge.status(), TsharkStatus::Error(_)));
+    }
 }

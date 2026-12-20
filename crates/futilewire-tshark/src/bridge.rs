@@ -7,14 +7,21 @@ use crate::discovery;
 use crate::fields::{self, FieldMap};
 use crate::{TsharkError, TsharkInfo, TsharkStatus};
 
-const FILTER_TIMEOUT: Duration = Duration::from_secs(30);
-const DETAIL_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_FILTER_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_DETAIL_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn env_timeout_secs() -> Option<u64> {
+    std::env::var("FUTILEWIRE_TSHARK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
 
 /// High-level tshark discovery and capture interrogation bridge.
 #[derive(Clone, Debug)]
 pub struct TsharkBridge {
     status: TsharkStatus,
     fields: FieldMap,
+    timeout_secs: Option<u64>,
 }
 
 impl TsharkBridge {
@@ -23,6 +30,7 @@ impl TsharkBridge {
         Self {
             status: TsharkStatus::NotFound,
             fields: FieldMap::default(),
+            timeout_secs: env_timeout_secs(),
         }
     }
 
@@ -33,7 +41,25 @@ impl TsharkBridge {
             TsharkStatus::Available(info) => fields::load_field_map(&info.path, &info.version),
             _ => FieldMap::default(),
         };
-        Self { status, fields }
+        Self {
+            status,
+            fields,
+            timeout_secs: env_timeout_secs(),
+        }
+    }
+
+    /// Override per-command timeout in seconds (`Some(0)` disables timeout; `None` uses defaults).
+    pub fn with_timeout_secs(mut self, secs: Option<u64>) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
+    fn effective_timeout(&self, default: Duration) -> Option<Duration> {
+        match self.timeout_secs {
+            Some(0) => None,
+            Some(secs) => Some(Duration::from_secs(secs)),
+            None => Some(default),
+        }
     }
 
     pub fn status(&self) -> &TsharkStatus {
@@ -90,7 +116,7 @@ impl TsharkBridge {
         &self,
         capture: &Path,
         extra_args: &[&str],
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<String, TsharkError> {
         let info = self.available_info()?;
         let mut child = discovery::new_command(&info.path)
@@ -126,7 +152,9 @@ impl TsharkBridge {
             match child.try_wait()? {
                 Some(status) => break Some(status),
                 None => {
-                    if start.elapsed() >= timeout {
+                    if let Some(limit) = timeout
+                        && start.elapsed() >= limit
+                    {
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -140,9 +168,9 @@ impl TsharkBridge {
         let stderr_bytes = stderr_reader.join().unwrap_or_default();
 
         let Some(status) = exit_status else {
+            let secs = timeout.map_or(0, |d| d.as_secs());
             return Err(TsharkError::ExecutionFailed(format!(
-                "tshark 执行超时（{} 秒）",
-                timeout.as_secs()
+                "tshark 执行超时（{secs} 秒；可增大超时或设为 0 不限）"
             )));
         };
 
@@ -168,7 +196,7 @@ impl TsharkBridge {
         let stdout = self.run_on_capture(
             capture,
             &["-Y", expr, "-T", "fields", "-e", "frame.number"],
-            FILTER_TIMEOUT,
+            self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
         )?;
 
         let mut frames = Vec::new();
@@ -191,6 +219,10 @@ impl TsharkBridge {
         frame_number: u32,
     ) -> Result<String, TsharkError> {
         let filter = format!("frame.number == {frame_number}");
-        self.run_on_capture(capture, &["-Y", &filter, "-V"], DETAIL_TIMEOUT)
+        self.run_on_capture(
+            capture,
+            &["-Y", &filter, "-V"],
+            self.effective_timeout(DEFAULT_DETAIL_TIMEOUT),
+        )
     }
 }

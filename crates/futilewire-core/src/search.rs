@@ -400,11 +400,13 @@ pub fn find_default_clues(
             target.extend_from_slice(&seg.data[..take]);
             budget -= take;
         }
-        for (label, bytes) in [("原始流 A→B", &a2b), ("原始流 B→A", &b2a)] {
+        for (label, is_b2a, bytes) in [("原始流 A→B", false, &a2b), ("原始流 B→A", true, &b2a)]
+        {
             if bytes.is_empty() {
                 continue;
             }
             let text = String::from_utf8_lossy(bytes).into_owned();
+            let before = out.len();
             push_flag_matches(
                 &flag_re,
                 &text,
@@ -414,6 +416,14 @@ pub fn find_default_clues(
                 &mut out,
                 max_hits,
             );
+            // Resolve actual packet index for matched flags (N-19).
+            for hit in &mut out[before..] {
+                if let Some(actual_pkt) =
+                    find_packet_containing(index, stream.id, is_b2a, hit.matched.as_bytes())
+                {
+                    hit.frame_number = Some(actual_pkt);
+                }
+            }
             if out.len() >= max_hits {
                 return out;
             }
@@ -446,6 +456,158 @@ fn push_regex_hits(
         });
     }
     false
+}
+
+fn find_packet_containing(
+    index: &CaptureIndex,
+    stream_id: u32,
+    is_b2a: bool,
+    needle: &[u8],
+) -> Option<u32> {
+    if needle.is_empty() {
+        return None;
+    }
+    let pkts = index.packets_for_stream(stream_id);
+    let Ok(mut file) = std::fs::File::open(&index.path) else {
+        return None;
+    };
+    for &pkt_idx in pkts {
+        if index.packet_is_b2a_fast(pkt_idx as usize) != is_b2a {
+            continue;
+        }
+        let Some(rec) = index.packets.get(pkt_idx as usize) else {
+            continue;
+        };
+        let Ok(bytes) = index.read_packet_bytes_from(&mut file, pkt_idx as usize) else {
+            continue;
+        };
+        let parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
+        let payload = parsed.l4_payload(&bytes);
+        if payload.windows(needle.len()).any(|w| w == needle) {
+            return Some(pkt_idx);
+        }
+    }
+    None
+}
+
+fn push_decoded_candidates(text: &str) -> Vec<(&'static str, String)> {
+    use base64::Engine as _;
+    let mut out = Vec::new();
+    // 1. URL percent-decode if '%' appears.
+    if text.contains('%') {
+        let bytes = text.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && let (Some(h), Some(l)) = (
+                    bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16)),
+                    bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16)),
+                )
+            {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                changed = true;
+                continue;
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        if changed {
+            out.push(("URL解码", String::from_utf8_lossy(&decoded).into_owned()));
+        }
+    }
+    // 2. Embedded Base64 tokens (>= 16 chars, bounded to first 64 tokens).
+    static B64_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let b64_re =
+        B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").expect("valid b64 regex"));
+    let engine = base64::engine::general_purpose::STANDARD;
+    for m in b64_re.find_iter(text).take(64) {
+        let tok = m.as_str();
+        if tok.len() % 4 == 0
+            && let Ok(bytes) = engine.decode(tok.as_bytes())
+            && !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+        {
+            out.push(("Base64解码", String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    // 3. Embedded Hex tokens (>= 16 even hex chars, bounded to first 64 tokens).
+    static HEX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let hex_re =
+        HEX_RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{16,}\b").expect("valid hex regex"));
+    for m in hex_re.find_iter(text).take(64) {
+        let tok = m.as_str();
+        if tok.len().is_multiple_of(2)
+            && let Ok(bytes) = hex::decode(tok)
+            && !bytes.is_empty()
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+        {
+            out.push(("Hex解码", String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    out
+}
+
+/// Regex search over both raw and bounded decoded (URL / Base64 / Hex) text (`search --decoded`, N-13b).
+pub fn search_clues_decoded(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    pattern: &str,
+    max_hits: usize,
+) -> Result<Vec<ClueHit>, CoreError> {
+    let mut hits = search_clues(index, txns, pattern, max_hits)?;
+    if hits.len() >= max_hits {
+        return Ok(hits);
+    }
+    let regex =
+        Regex::new(pattern).map_err(|e| CoreError::Malformed(format!("无效正则表达式：{e}")))?;
+    let mut seen: HashSet<(Option<u32>, String)> = hits
+        .iter()
+        .map(|h| (h.stream_id, h.matched.clone()))
+        .collect();
+    for txn in txns {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let sources = [
+            (txn.request_frame, format!("{} {}", txn.path, txn.query)),
+            (
+                txn.request_frame,
+                String::from_utf8_lossy(&txn.req_body).into_owned(),
+            ),
+            (
+                txn.response_frame,
+                String::from_utf8_lossy(&txn.resp_body).into_owned(),
+            ),
+        ];
+        for (frame, text) in sources {
+            for (label, decoded) in push_decoded_candidates(&text) {
+                for m in regex.find_iter(&decoded) {
+                    if hits.len() >= max_hits {
+                        return Ok(hits);
+                    }
+                    let val = m.as_str().to_string();
+                    if seen.insert((Some(txn.stream_id), val.clone())) {
+                        hits.push(ClueHit {
+                            kind: ClueKind::RegexHit,
+                            stream_id: Some(txn.stream_id),
+                            frame_number: frame,
+                            source: format!("HTTP {label}"),
+                            matched: val,
+                            snippet: snippet_around(&decoded, m.start(), m.end()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// Search HTTP requests/responses (including decoded bodies), packet metadata

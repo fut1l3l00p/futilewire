@@ -17,20 +17,7 @@ const MAX_RAW_CAPLEN: usize = 16 * 1024 * 1024;
 fn field_needs_raw(field: FieldId) -> bool {
     matches!(
         field,
-        FieldId::IpLen
-            | FieldId::IpProto
-            | FieldId::IpTtl
-            | FieldId::TcpLen
-            | FieldId::TcpFlags
-            | FieldId::TcpFlagsSyn
-            | FieldId::TcpFlagsAck
-            | FieldId::TcpFlagsFin
-            | FieldId::TcpFlagsRst
-            | FieldId::TcpFlagsPush
-            | FieldId::TcpFlagsUrg
-            | FieldId::TcpFlagsEce
-            | FieldId::TcpFlagsCwr
-            | FieldId::UdpLength
+        FieldId::IpLen | FieldId::IpProto | FieldId::IpTtl | FieldId::TcpLen | FieldId::UdpLength
     )
 }
 
@@ -134,6 +121,84 @@ enum FieldId {
     Smtp,
 }
 
+fn is_known_bare_tshark_proto(name: &str) -> bool {
+    matches!(
+        name,
+        "ssh"
+            | "smb"
+            | "smb2"
+            | "http2"
+            | "http3"
+            | "quic"
+            | "ntp"
+            | "dhcp"
+            | "bootp"
+            | "ldap"
+            | "kerberos"
+            | "krb5"
+            | "mysql"
+            | "pgsql"
+            | "rdp"
+            | "icmpv6"
+            | "igmp"
+            | "rip"
+            | "bgp"
+            | "ospf"
+            | "sctp"
+            | "sip"
+            | "rtp"
+            | "rtsp"
+            | "imap"
+            | "pop"
+            | "telnet"
+            | "snmp"
+            | "syslog"
+            | "nbns"
+            | "llmnr"
+            | "mdns"
+            | "ssdp"
+            | "coap"
+            | "mqtt"
+            | "amqp"
+            | "websocket"
+            | "grpc"
+            | "protobuf"
+            | "redis"
+            | "mongo"
+            | "mongodb"
+            | "git"
+            | "tftp"
+            | "nfs"
+            | "irc"
+            | "xmpp"
+            | "stun"
+            | "turn"
+            | "dtls"
+            | "esp"
+            | "ah"
+            | "gre"
+            | "vxlan"
+            | "mpls"
+            | "vlan"
+            | "stp"
+            | "lldp"
+            | "cdp"
+            | "eapol"
+            | "wlan"
+            | "btatt"
+            | "btl2cap"
+            | "bthci"
+            | "obex"
+            | "rfcomm"
+            | "usb"
+            | "usbhid"
+            | "modbus"
+            | "dnp3"
+            | "bacnet"
+            | "s7comm"
+    )
+}
+
 fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
     let id = match name {
         "frame.number" => FieldId::FrameNumber,
@@ -187,6 +252,7 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
         "smtp" => FieldId::Smtp,
         _ => {
             if !name.is_empty()
+                && (name.contains('.') || is_known_bare_tshark_proto(&name.to_ascii_lowercase()))
                 && name
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
@@ -627,6 +693,7 @@ struct PacketCtx<'a> {
     stream: Option<&'a StreamSummary>,
     is_b2a: bool,
     has_ts: bool,
+    tcp_flags_fast: Option<u8>,
     stream_http_hosts: Option<&'a HashMap<u32, String>>,
     tcp_stream_ord: &'a HashMap<u32, u32>,
     udp_stream_ord: &'a HashMap<u32, u32>,
@@ -748,11 +815,9 @@ impl<'a> PacketCtx<'a> {
 
     fn tcp_flags(&self) -> Option<u8> {
         if self.flags() & proto::TCP != 0 {
-            if let Some(p) = self.parsed {
-                Some(p.tcp_flags)
-            } else {
-                self.meta.map(|m| m.tcp_flags)
-            }
+            self.tcp_flags_fast
+                .or_else(|| self.parsed.map(|p| p.tcp_flags))
+                .or_else(|| self.meta.map(|m| m.tcp_flags))
         } else {
             None
         }
@@ -1407,6 +1472,7 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
             stream,
             is_b2a: index.packet_is_b2a_fast(i),
             has_ts: index.packet_has_timestamp(i),
+            tcp_flags_fast: index.packet_tcp_flags_fast(i),
             stream_http_hosts: stream_http_hosts.as_ref(),
             tcp_stream_ord: &tcp_stream_ord,
             udp_stream_ord: &udp_stream_ord,
@@ -1446,7 +1512,7 @@ mod tests {
         let idx = empty_index();
         assert_eq!(
             filter_packets(&idx, "foobar == 1").unwrap_err(),
-            FilterError::NeedsTshark("foobar".to_string())
+            FilterError::UnknownField("foobar".to_string())
         );
         for name in ["ssh", "smb2", "quic"] {
             assert_eq!(
@@ -1494,6 +1560,7 @@ mod tests {
             ts_missing: Vec::new(),
             reassembled_frags: std::collections::HashMap::new(),
             non_stream_endpoints: std::collections::HashMap::new(),
+            tcp_flags_per_pkt: Vec::new(),
             max_global_bytes: 512 * 1024 * 1024,
         }
     }

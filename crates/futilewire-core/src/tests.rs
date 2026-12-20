@@ -128,6 +128,7 @@ fn build_index(frames: Vec<FrameSpec>, streams: Vec<StreamSummary>) -> CaptureIn
         ts_missing,
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
+        tcp_flags_per_pkt: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     }
 }
@@ -488,6 +489,7 @@ fn export_sanitizes_names_and_quarantine_refuses_capture_dir() {
         notes: Vec::new(),
         tail_offset: None,
         truncated: false,
+        content_retained: true,
         data: b"hello".to_vec(),
     };
     let artifact = ExtractedArtifact {
@@ -579,6 +581,7 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         ts_missing: Vec::new(),
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
+        tcp_flags_per_pkt: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     let hits = find_default_clues(&index, std::slice::from_ref(&txn), 64);
@@ -654,6 +657,7 @@ fn frame_time_relative_filter_works() {
         ts_missing: vec![0u8; 1],
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
+        tcp_flags_per_pkt: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     assert_eq!(
@@ -697,6 +701,7 @@ fn sample_artifact(data: &[u8]) -> ExtractedArtifact {
         notes: Vec::new(),
         tail_offset: None,
         truncated: false,
+        content_retained: true,
         data: data.to_vec(),
     }
 }
@@ -1693,5 +1698,172 @@ fn wifi_80211_carrying_tcp_keeps_tcp_label() {
         link_type: 127,
     });
     assert_eq!(index.packet_protocol_label(0), "TCP");
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn misspelled_bare_field_returns_unknown_field_not_needs_tshark() {
+    let index = build_index(Vec::new(), Vec::new());
+    assert_eq!(
+        filter_packets(&index, "htpo").unwrap_err(),
+        FilterError::UnknownField("htpo".to_string())
+    );
+    assert_eq!(
+        filter_packets(&index, "ssh").unwrap_err(),
+        FilterError::NeedsTshark("ssh".to_string())
+    );
+    assert_eq!(
+        filter_packets(&index, "custom.proto.field").unwrap_err(),
+        FilterError::NeedsTshark("custom.proto.field".to_string())
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn tcp_flags_filter_runs_zero_io_without_capture_file() {
+    let frame = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 50000, 80, 1, 0, 0x18, b"hi");
+    let path = temp_path("n15b_tcp_flags_zero_io.pcap");
+    write_pcap_packets(&path, &[(1_700_000_000_000_000, frame)]);
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(
+        filter_packets(&index, "tcp.flags.push == 1").unwrap(),
+        vec![0]
+    );
+    assert_eq!(
+        filter_packets(&index, "tcp.flags.ack == 1").unwrap(),
+        vec![0]
+    );
+    assert!(
+        filter_packets(&index, "tcp.flags.syn == 1")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn http_and_artifacts_share_single_global_budget() {
+    let mut index = build_index(Vec::new(), Vec::new());
+    index.max_global_bytes = 50;
+    let txn = http_txn("/a.bin", "application/octet-stream", &[b'X'; 40]);
+    let artifacts = extract_artifacts(&index, &[txn], 4096);
+    assert_eq!(artifacts.len(), 1);
+    // 40 (HTTP) + 40 (artifact) > 50 shared budget -> artifact body dropped cleanly.
+    assert!(!artifacts[0].content_retained);
+    assert!(artifacts[0].truncated);
+    assert!(artifacts[0].data.is_empty());
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn search_clues_decoded_finds_url_base64_and_hex_flags() {
+    let b64 = base64::engine::general_purpose::STANDARD.encode("flag{b64_decoded_ok}");
+    let hex_flag = hex::encode("flag{hex_decoded_ok}");
+    let mut txn = http_txn("/q", "text/plain", b"plain");
+    txn.query = format!("u=flag%7Burl_decoded_ok%7D&b={b64}&h={hex_flag}");
+    let index = build_index(Vec::new(), Vec::new());
+    let hits = search_clues_decoded(&index, &[txn], r"flag\{[^}]+\}", 20).unwrap();
+    let matched: Vec<&str> = hits.iter().map(|h| h.matched.as_str()).collect();
+    assert!(
+        matched.contains(&"flag{url_decoded_ok}"),
+        "matched={matched:?}"
+    );
+    assert!(
+        matched.contains(&"flag{b64_decoded_ok}"),
+        "matched={matched:?}"
+    );
+    assert!(
+        matched.contains(&"flag{hex_decoded_ok}"),
+        "matched={matched:?}"
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn raw_stream_flag_clue_reports_actual_packet_index() {
+    let client = [10, 4, 0, 1];
+    let server = [10, 4, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 1, b"hello "),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 7, b"flag{exact_pkt_1}\n"),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(0, client, server, 42000, 9999, None, 2)],
+    );
+    let clues = find_default_clues(&index, &[], 16);
+    assert!(
+        clues
+            .iter()
+            .any(|c| c.matched == "flag{exact_pkt_1}" && c.frame_number == Some(1)),
+        "clues={clues:?}"
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn carve_polyglot_children_with_base_id_avoids_collisions() {
+    let gif = minimal_gif();
+    let mut combined = gif.clone();
+    combined.extend_from_slice(b"PK\x03\x04\x14\x00\x00\x00\x00\x00dummyzipdata");
+    let mut parent = sample_artifact(&combined);
+    parent.filename = "img.gif".to_string();
+    parent.tail_offset = Some(gif.len());
+    let children = carve_polyglot_children_with_base_id(&parent, 100);
+    assert!(!children.is_empty());
+    assert_eq!(children[0].id, 100);
+}
+
+#[test]
+fn http_body_prose_mentioning_http_1_1_is_not_falsely_split() {
+    let client = [10, 5, 0, 1];
+    let server = [10, 5, 0, 2];
+    let req = b"GET /doc HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nline1\r\nHTTP/1.1 200 is mentioned in prose without headers\r\nline3";
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(client, server, 43000, 80, 1, req),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(server, client, 80, 43000, 1, resp),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(
+            0,
+            client,
+            server,
+            43000,
+            80,
+            Some("HTTP"),
+            2,
+        )],
+    );
+    let txns = extract_http_transactions(&index, 4096);
+    assert_eq!(txns.len(), 1);
+    let body = String::from_utf8_lossy(&txns[0].resp_body);
+    assert!(body.contains("line3"), "body was falsely truncated: {body}");
     let _ = std::fs::remove_file(&index.path);
 }

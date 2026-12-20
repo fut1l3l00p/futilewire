@@ -330,9 +330,11 @@ impl FutilewireApp {
         }
         self.tshark_detecting = true;
         let custom = self.prefs.tshark_path.clone();
+        let timeout_secs = self.prefs.tshark_timeout_secs;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let bridge = TsharkBridge::detect(custom.as_deref());
+            let bridge =
+                TsharkBridge::detect(custom.as_deref()).with_timeout_secs(Some(timeout_secs));
             let _ = tx.send(WorkerEvent::TsharkDetected(bridge));
         });
     }
@@ -1491,8 +1493,31 @@ impl FutilewireApp {
                     {
                         self.tshark_path_input.clear();
                         self.prefs.tshark_path = None;
+                        self.prefs.tshark_timeout_secs = 30;
                         self.prefs.save();
                         self.redetect_tshark();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("超时（秒，0=不限）")
+                            .size(12.0)
+                            .color(t.text_secondary),
+                    );
+                    let changed = ui
+                        .add(
+                            egui::DragValue::new(&mut self.prefs.tshark_timeout_secs)
+                                .range(0..=3600)
+                                .speed(1.0),
+                        )
+                        .changed();
+                    if changed {
+                        self.tshark = self
+                            .tshark
+                            .clone()
+                            .with_timeout_secs(Some(self.prefs.tshark_timeout_secs));
+                        self.prefs.save();
                     }
                 });
                 ui.separator();

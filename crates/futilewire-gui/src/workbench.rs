@@ -53,7 +53,8 @@ pub struct WorkbenchState {
     pub artifact_search: String,
     pub selected_artifact_idx: Option<usize>,
     pub export_preserve_name: bool,
-    pub status_msg: Option<(String, bool)>, // (message, is_error)
+    pub confirm_clean_quarantine: Option<(usize, u64)>, // (managed_file_count, total_bytes)
+    pub status_msg: Option<(String, bool)>,             // (message, is_error)
 
     pub hide_404: bool,
     pub fold_static: bool,
@@ -74,6 +75,7 @@ impl Default for WorkbenchState {
             artifact_search: String::new(),
             selected_artifact_idx: None,
             export_preserve_name: false,
+            confirm_clean_quarantine: None,
             status_msg: None,
             hide_404: false,
             fold_static: false,
@@ -83,6 +85,16 @@ impl Default for WorkbenchState {
             bookmarks: Vec::new(),
         }
     }
+}
+
+fn is_quarantine_managed_file(name: &str) -> bool {
+    if let Some(stem) = name.strip_suffix(".bin") {
+        return stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    if let Some((prefix, _pid)) = name.split_once(".tmp.") {
+        return prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }
 
 fn fmt_bytes(bytes: usize) -> String {
@@ -610,6 +622,71 @@ fn show_artifacts_tab(
                         if ui.small_button("清理隔离区").clicked() {
                             clean_quarantine_clicked = true;
                         }
+                        if let Some((cnt, total_bytes)) = state.confirm_clean_quarantine {
+                            ui.label(
+                                RichText::new(format!(
+                                    "确认清理 {cnt} 个隔离文件（{}）？",
+                                    fmt_bytes(total_bytes as usize)
+                                ))
+                                .size(11.5)
+                                .color(t.warn),
+                            );
+                            if ui.small_button("确认删除").clicked() {
+                                let qdir = default_quarantine_dir();
+                                let mut removed = 0usize;
+                                let mut skipped = 0usize;
+                                if let Ok(entries) = std::fs::read_dir(&qdir) {
+                                    for entry in entries.flatten() {
+                                        let path = entry.path();
+                                        if path.is_file() {
+                                            let managed = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .is_some_and(is_quarantine_managed_file);
+                                            if !managed {
+                                                skipped += 1;
+                                                continue;
+                                            }
+                                            if let Ok(meta) = std::fs::metadata(&path) {
+                                                let mut perms = meta.permissions();
+                                                if perms.readonly() {
+                                                    #[cfg(unix)]
+                                                    {
+                                                        use std::os::unix::fs::PermissionsExt as _;
+                                                        perms.set_mode(0o600);
+                                                    }
+                                                    #[cfg(not(unix))]
+                                                    #[allow(
+                                                        clippy::permissions_set_readonly_false
+                                                    )]
+                                                    perms.set_readonly(false);
+                                                    let _ = std::fs::set_permissions(&path, perms);
+                                                }
+                                            }
+                                            if std::fs::remove_file(&path).is_ok() {
+                                                removed += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                state.confirm_clean_quarantine = None;
+                                let skip_note = if skipped > 0 {
+                                    format!("，跳过 {skipped} 个非隔离区管理文件")
+                                } else {
+                                    String::new()
+                                };
+                                state.status_msg = Some((
+                                    format!(
+                                        "已清理隔离区 {removed} 个文件{skip_note}（{}）",
+                                        qdir.display()
+                                    ),
+                                    false,
+                                ));
+                            }
+                            if ui.small_button("取消").clicked() {
+                                state.confirm_clean_quarantine = None;
+                            }
+                        }
                         if (art.tail_offset.is_some()
                             || art.risks.contains(&ArtifactRisk::EmbeddedMagic))
                             && ui.small_button("剥离夹带子文件").clicked()
@@ -668,61 +745,28 @@ fn show_artifacts_tab(
         }
         if clean_quarantine_clicked {
             let qdir = default_quarantine_dir();
-            let mut removed = 0usize;
-            let mut skipped = 0usize;
-            let is_quarantine_managed = |name: &str| -> bool {
-                if let Some(stem) = name.strip_suffix(".bin") {
-                    return stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
-                }
-                if let Some((prefix, _pid)) = name.split_once(".tmp.") {
-                    return prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
-                }
-                false
-            };
+            let mut count = 0usize;
+            let mut bytes = 0u64;
             if let Ok(entries) = std::fs::read_dir(&qdir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_file() {
-                        let managed = path
+                    if path.is_file()
+                        && path
                             .file_name()
                             .and_then(|n| n.to_str())
-                            .is_some_and(is_quarantine_managed);
-                        if !managed {
-                            skipped += 1;
-                            continue;
-                        }
-                        if let Ok(meta) = std::fs::metadata(&path) {
-                            let mut perms = meta.permissions();
-                            if perms.readonly() {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt as _;
-                                    perms.set_mode(0o600);
-                                }
-                                #[cfg(not(unix))]
-                                #[allow(clippy::permissions_set_readonly_false)]
-                                perms.set_readonly(false);
-                                let _ = std::fs::set_permissions(&path, perms);
-                            }
-                        }
-                        if std::fs::remove_file(&path).is_ok() {
-                            removed += 1;
-                        }
+                            .is_some_and(is_quarantine_managed_file)
+                    {
+                        count += 1;
+                        bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     }
                 }
             }
-            let skip_note = if skipped > 0 {
-                format!("，跳过 {skipped} 个非隔离区管理文件")
+            if count == 0 {
+                state.confirm_clean_quarantine = None;
+                state.status_msg = Some(("隔离区当前没有可清理的受管文件".to_string(), false));
             } else {
-                String::new()
-            };
-            state.status_msg = Some((
-                format!(
-                    "已清理隔离区 {removed} 个文件{skip_note}（{}）",
-                    qdir.display()
-                ),
-                false,
-            ));
+                state.confirm_clean_quarantine = Some((count, bytes));
+            }
         }
 
         if carve_clicked {
