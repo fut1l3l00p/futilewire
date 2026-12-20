@@ -1,90 +1,332 @@
-use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, FontId, Shadow, Stroke, Style, TextStyle, Visuals};
 
-pub struct Palette;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppTheme {
+    Light,
+    Dark,
+    Sakura,
+}
 
-impl Palette {
-    pub const BG_BASE: Color32 = Color32::from_rgb(15, 19, 25);
-    pub const BG_PANEL: Color32 = Color32::from_rgb(21, 26, 34);
-    pub const BG_ELEVATED: Color32 = Color32::from_rgb(28, 35, 46);
-    pub const BG_HOVER: Color32 = Color32::from_rgb(36, 45, 58);
-    pub const BG_SELECTED: Color32 = Color32::from_rgb(30, 62, 92);
-    pub const BORDER: Color32 = Color32::from_rgb(43, 52, 66);
+impl AppTheme {
+    pub const ALL: [AppTheme; 3] = [AppTheme::Light, AppTheme::Dark, AppTheme::Sakura];
 
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(228, 234, 242);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(142, 156, 176);
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(98, 111, 130);
-
-    pub const ACCENT: Color32 = Color32::from_rgb(76, 166, 255);
-    pub const OK: Color32 = Color32::from_rgb(68, 199, 133);
-    pub const WARN: Color32 = Color32::from_rgb(240, 179, 66);
-    pub const ERR: Color32 = Color32::from_rgb(238, 92, 92);
-
-    // Subtle row tinting inspired by Wireshark protocol coloring (low-saturation for dark UI)
-    pub fn proto_row_tint(proto: &str) -> Option<Color32> {
-        match proto {
-            "HTTP" => Some(Color32::from_rgb(22, 42, 34)),
-            "TLS" => Some(Color32::from_rgb(30, 34, 52)),
-            "DNS" => Some(Color32::from_rgb(20, 39, 48)),
-            "ICMP" => Some(Color32::from_rgb(46, 32, 44)),
-            "FTP" | "SMTP" => Some(Color32::from_rgb(44, 38, 22)),
-            "ARP" => Some(Color32::from_rgb(40, 36, 26)),
-            "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(24, 41, 46)),
-            _ => None,
-        }
-    }
-
-    pub fn proto_badge_color(proto: &str) -> Color32 {
-        match proto {
-            "HTTP" => Color32::from_rgb(76, 209, 140),
-            "TLS" => Color32::from_rgb(154, 140, 255),
-            "DNS" => Color32::from_rgb(82, 196, 232),
-            "TCP" => Color32::from_rgb(112, 166, 235),
-            "UDP" => Color32::from_rgb(104, 194, 194),
-            "ICMP" => Color32::from_rgb(232, 134, 180),
-            "FTP" | "SMTP" => Color32::from_rgb(238, 182, 82),
-            "ARP" => Color32::from_rgb(204, 184, 118),
-            "802.11" | "BT" | "Bluetooth" => Color32::from_rgb(98, 214, 214),
-            _ => Self::TEXT_MUTED,
+    pub fn label(self) -> &'static str {
+        match self {
+            AppTheme::Light => "浅色",
+            AppTheme::Dark => "深色",
+            AppTheme::Sakura => "樱花",
         }
     }
 }
 
-pub fn apply_theme(ctx: &egui::Context) {
-    let mut visuals = Visuals::dark();
-    visuals.panel_fill = Palette::BG_PANEL;
-    visuals.window_fill = Palette::BG_PANEL;
-    visuals.extreme_bg_color = Palette::BG_BASE;
-    visuals.faint_bg_color = Palette::BG_ELEVATED;
-    visuals.selection.bg_fill = Palette::BG_SELECTED;
-    visuals.selection.stroke = Stroke::new(1.0, Palette::ACCENT);
+/// Complete LovelyMem-inspired semantic token table with Wireshark protocol colors.
+#[derive(Clone, Copy)]
+pub struct ThemeTokens {
+    pub kind: AppTheme,
+    pub is_dark: bool,
 
-    visuals.widgets.noninteractive.bg_fill = Palette::BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
+    pub bg_app: Color32,
+    pub bg_sidebar: Color32,
+    pub bg_panel: Color32,
+    pub bg_elevated: Color32,
+    pub bg_hover: Color32,
+    pub bg_selected: Color32,
+    pub bg_active_nav: Color32,
+    pub bg_input: Color32,
 
-    visuals.widgets.inactive.bg_fill = Palette::BG_ELEVATED;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Palette::BORDER);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
+    pub border: Color32,
+    pub border_strong: Color32,
 
-    visuals.widgets.hovered.bg_fill = Palette::BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Palette::ACCENT);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Palette::TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
 
-    visuals.widgets.active.bg_fill = Palette::BG_SELECTED;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, Palette::ACCENT);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
+    pub primary: Color32,
+    pub primary_text: Color32,
+    pub ok: Color32,
+    pub ok_bg: Color32,
+    pub warn: Color32,
+    pub warn_bg: Color32,
+    pub err: Color32,
+    pub err_bg: Color32,
+
+    pub shadow_card: Shadow,
+    pub stream_a_fg: Color32,
+    pub stream_a_bg: Color32,
+    pub stream_b_fg: Color32,
+    pub stream_b_bg: Color32,
+}
+
+impl ThemeTokens {
+    pub fn for_theme(kind: AppTheme) -> Self {
+        match kind {
+            AppTheme::Light => Self {
+                kind,
+                is_dark: false,
+                bg_app: Color32::from_rgb(245, 247, 250),
+                bg_sidebar: Color32::from_rgb(255, 255, 255),
+                bg_panel: Color32::from_rgb(255, 255, 255),
+                bg_elevated: Color32::from_rgb(244, 246, 250),
+                bg_hover: Color32::from_rgb(237, 242, 248),
+                bg_selected: Color32::from_rgb(219, 234, 254),
+                bg_active_nav: Color32::from_rgb(235, 244, 255),
+                bg_input: Color32::from_rgb(255, 255, 255),
+                border: Color32::from_rgb(226, 232, 240),
+                border_strong: Color32::from_rgb(203, 213, 225),
+                text_primary: Color32::from_rgb(30, 41, 59),
+                text_secondary: Color32::from_rgb(71, 85, 105),
+                text_muted: Color32::from_rgb(148, 163, 184),
+                primary: Color32::from_rgb(59, 130, 246),
+                primary_text: Color32::WHITE,
+                ok: Color32::from_rgb(22, 163, 74),
+                ok_bg: Color32::from_rgb(230, 248, 236),
+                warn: Color32::from_rgb(217, 119, 6),
+                warn_bg: Color32::from_rgb(254, 245, 226),
+                err: Color32::from_rgb(220, 38, 38),
+                err_bg: Color32::from_rgb(254, 234, 234),
+                shadow_card: Shadow {
+                    offset: [0, 1],
+                    blur: 6,
+                    spread: 0,
+                    color: Color32::from_black_alpha(12),
+                },
+                stream_a_fg: Color32::from_rgb(29, 78, 216),
+                stream_a_bg: Color32::from_rgb(239, 246, 255),
+                stream_b_fg: Color32::from_rgb(21, 128, 61),
+                stream_b_bg: Color32::from_rgb(236, 253, 245),
+            },
+            AppTheme::Dark => Self {
+                kind,
+                is_dark: true,
+                bg_app: Color32::from_rgb(15, 23, 42),
+                bg_sidebar: Color32::from_rgb(20, 29, 49),
+                bg_panel: Color32::from_rgb(26, 36, 56),
+                bg_elevated: Color32::from_rgb(35, 48, 72),
+                bg_hover: Color32::from_rgb(45, 60, 88),
+                bg_selected: Color32::from_rgb(49, 62, 115),
+                bg_active_nav: Color32::from_rgb(41, 47, 88),
+                bg_input: Color32::from_rgb(18, 26, 44),
+                border: Color32::from_rgb(48, 61, 86),
+                border_strong: Color32::from_rgb(71, 85, 105),
+                text_primary: Color32::from_rgb(241, 245, 249),
+                text_secondary: Color32::from_rgb(203, 213, 225),
+                text_muted: Color32::from_rgb(130, 146, 170),
+                primary: Color32::from_rgb(99, 102, 241),
+                primary_text: Color32::WHITE,
+                ok: Color32::from_rgb(16, 185, 129),
+                ok_bg: Color32::from_rgb(18, 48, 42),
+                warn: Color32::from_rgb(245, 158, 11),
+                warn_bg: Color32::from_rgb(56, 40, 18),
+                err: Color32::from_rgb(248, 113, 113),
+                err_bg: Color32::from_rgb(64, 24, 30),
+                shadow_card: Shadow {
+                    offset: [0, 2],
+                    blur: 8,
+                    spread: 0,
+                    color: Color32::from_black_alpha(45),
+                },
+                stream_a_fg: Color32::from_rgb(129, 175, 255),
+                stream_a_bg: Color32::from_rgb(24, 38, 66),
+                stream_b_fg: Color32::from_rgb(74, 222, 128),
+                stream_b_bg: Color32::from_rgb(20, 46, 40),
+            },
+            AppTheme::Sakura => Self {
+                kind,
+                is_dark: false,
+                bg_app: Color32::from_rgb(253, 242, 244),
+                bg_sidebar: Color32::from_rgb(255, 247, 248),
+                bg_panel: Color32::from_rgb(255, 252, 253),
+                bg_elevated: Color32::from_rgb(252, 232, 238),
+                bg_hover: Color32::from_rgb(250, 218, 228),
+                bg_selected: Color32::from_rgb(252, 206, 223),
+                bg_active_nav: Color32::from_rgb(252, 224, 234),
+                bg_input: Color32::from_rgb(255, 255, 255),
+                border: Color32::from_rgb(243, 198, 212),
+                border_strong: Color32::from_rgb(232, 162, 185),
+                text_primary: Color32::from_rgb(74, 32, 48),
+                text_secondary: Color32::from_rgb(122, 64, 84),
+                text_muted: Color32::from_rgb(172, 118, 134),
+                primary: Color32::from_rgb(232, 69, 124),
+                primary_text: Color32::WHITE,
+                ok: Color32::from_rgb(46, 155, 95),
+                ok_bg: Color32::from_rgb(232, 248, 238),
+                warn: Color32::from_rgb(217, 119, 6),
+                warn_bg: Color32::from_rgb(255, 244, 224),
+                err: Color32::from_rgb(225, 29, 72),
+                err_bg: Color32::from_rgb(255, 228, 234),
+                shadow_card: Shadow {
+                    offset: [0, 1],
+                    blur: 6,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(180, 72, 112, 20),
+                },
+                stream_a_fg: Color32::from_rgb(190, 24, 93),
+                stream_a_bg: Color32::from_rgb(254, 235, 242),
+                stream_b_fg: Color32::from_rgb(21, 128, 61),
+                stream_b_bg: Color32::from_rgb(236, 250, 242),
+            },
+        }
+    }
+
+    /// Classic Wireshark-style protocol row tinting adapted for each theme.
+    pub fn proto_row_tint(&self, proto: &str) -> Option<Color32> {
+        match self.kind {
+            AppTheme::Light => match proto {
+                "HTTP" => Some(Color32::from_rgb(231, 248, 238)),
+                "TLS" => Some(Color32::from_rgb(241, 238, 255)),
+                "DNS" => Some(Color32::from_rgb(230, 244, 254)),
+                "TCP" => Some(Color32::from_rgb(244, 248, 253)),
+                "UDP" => Some(Color32::from_rgb(234, 250, 248)),
+                "ICMP" => Some(Color32::from_rgb(253, 238, 246)),
+                "FTP" | "SMTP" => Some(Color32::from_rgb(254, 246, 226)),
+                "ARP" => Some(Color32::from_rgb(250, 244, 226)),
+                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(232, 250, 252)),
+                "Malformed" => Some(Color32::from_rgb(254, 230, 230)),
+                _ => None,
+            },
+            AppTheme::Dark => match proto {
+                "HTTP" => Some(Color32::from_rgb(22, 46, 42)),
+                "TLS" => Some(Color32::from_rgb(38, 34, 62)),
+                "DNS" => Some(Color32::from_rgb(22, 42, 58)),
+                "ICMP" => Some(Color32::from_rgb(52, 32, 48)),
+                "FTP" | "SMTP" => Some(Color32::from_rgb(48, 40, 24)),
+                "ARP" => Some(Color32::from_rgb(44, 40, 28)),
+                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(22, 46, 52)),
+                "Malformed" => Some(Color32::from_rgb(64, 26, 30)),
+                _ => None,
+            },
+            AppTheme::Sakura => match proto {
+                "HTTP" => Some(Color32::from_rgb(234, 248, 240)),
+                "TLS" => Some(Color32::from_rgb(245, 236, 252)),
+                "DNS" => Some(Color32::from_rgb(234, 244, 252)),
+                "UDP" => Some(Color32::from_rgb(238, 250, 248)),
+                "ICMP" => Some(Color32::from_rgb(252, 228, 238)),
+                "FTP" | "SMTP" => Some(Color32::from_rgb(254, 244, 226)),
+                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(236, 248, 252)),
+                "Malformed" => Some(Color32::from_rgb(255, 224, 230)),
+                _ => None,
+            },
+        }
+    }
+
+    /// High-contrast badge text color for a protocol label.
+    pub fn proto_badge_fg(&self, proto: &str) -> Color32 {
+        if self.is_dark {
+            match proto {
+                "HTTP" => Color32::from_rgb(74, 222, 128),
+                "TLS" => Color32::from_rgb(167, 139, 250),
+                "DNS" => Color32::from_rgb(56, 189, 248),
+                "TCP" => Color32::from_rgb(125, 177, 255),
+                "UDP" => Color32::from_rgb(45, 212, 191),
+                "ICMP" => Color32::from_rgb(244, 114, 182),
+                "FTP" | "SMTP" => Color32::from_rgb(251, 191, 36),
+                "ARP" => Color32::from_rgb(218, 194, 120),
+                "USB" | "802.11" | "BT" | "Bluetooth" => Color32::from_rgb(34, 211, 238),
+                "Malformed" => self.err,
+                _ => self.text_secondary,
+            }
+        } else {
+            match proto {
+                "HTTP" => Color32::from_rgb(21, 128, 61),
+                "TLS" => Color32::from_rgb(109, 40, 217),
+                "DNS" => Color32::from_rgb(3, 105, 161),
+                "TCP" => Color32::from_rgb(29, 78, 216),
+                "UDP" => Color32::from_rgb(15, 118, 110),
+                "ICMP" => Color32::from_rgb(190, 24, 93),
+                "FTP" | "SMTP" => Color32::from_rgb(180, 83, 9),
+                "ARP" => Color32::from_rgb(146, 64, 14),
+                "USB" | "802.11" | "BT" | "Bluetooth" => Color32::from_rgb(14, 116, 144),
+                "Malformed" => self.err,
+                _ => self.text_secondary,
+            }
+        }
+    }
+
+    pub fn proto_badge_bg(&self, proto: &str) -> Color32 {
+        let fg = self.proto_badge_fg(proto);
+        if self.is_dark {
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 36)
+        } else {
+            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 26)
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, kind: AppTheme) -> ThemeTokens {
+    let t = ThemeTokens::for_theme(kind);
+    let mut visuals = if t.is_dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+
+    visuals.panel_fill = t.bg_app;
+    visuals.window_fill = t.bg_panel;
+    visuals.extreme_bg_color = t.bg_input;
+    visuals.faint_bg_color = t.bg_elevated;
+    visuals.window_stroke = Stroke::new(1.0, t.border);
+    visuals.window_corner_radius = CornerRadius::same(10);
+    visuals.window_shadow = t.shadow_card;
+    visuals.popup_shadow = t.shadow_card;
+
+    visuals.selection.bg_fill = t.bg_selected;
+    visuals.selection.stroke = Stroke::new(1.0, t.primary);
+
+    visuals.widgets.noninteractive.bg_fill = t.bg_panel;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text_primary);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = t.bg_panel;
+    visuals.widgets.inactive.weak_bg_fill = t.bg_elevated;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, t.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text_primary);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = t.bg_hover;
+    visuals.widgets.hovered.weak_bg_fill = t.bg_hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, t.primary);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, t.text_primary);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = t.bg_active_nav;
+    visuals.widgets.active.weak_bg_fill = t.bg_active_nav;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, t.primary);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, t.primary);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     let mut style = Style {
         visuals,
         ..Default::default()
     };
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
     style.spacing.indent = 16.0;
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style);
+    style.spacing.scroll.bar_width = 7.0;
+    style.spacing.scroll.handle_min_length = 28.0;
+
+    style
+        .text_styles
+        .insert(TextStyle::Heading, FontId::proportional(17.0));
+    style
+        .text_styles
+        .insert(TextStyle::Body, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Button, FontId::proportional(13.0));
+    style
+        .text_styles
+        .insert(TextStyle::Small, FontId::proportional(11.5));
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(12.2));
+
+    let egui_theme = if t.is_dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
+    t
 }

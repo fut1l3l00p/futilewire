@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, FilterError, IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig,
@@ -11,8 +11,10 @@ use futilewire_core::{
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
+use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
-use crate::theme::Palette;
+use crate::icons::{IconKind, paint_brand_mark, paint_icon};
+use crate::theme::{AppTheme, ThemeTokens, apply_theme};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -52,7 +54,10 @@ pub struct FutilewireApp {
     tx: Sender<WorkerEvent>,
     rx: Receiver<WorkerEvent>,
 
-    loaded_font: Option<String>,
+    theme: AppTheme,
+    tokens: ThemeTokens,
+    loaded_fonts: LoadedFonts,
+
     tshark: TsharkBridge,
     tshark_detecting: bool,
     show_tshark_window: bool,
@@ -71,6 +76,10 @@ pub struct FutilewireApp {
     filter_running: bool,
     visible_indices: Vec<u32>,
 
+    // Resizable Wireshark split ratios
+    packet_split_ratio: f32,
+    detail_split_ratio: f32,
+
     // Selected packet & detail pane
     selected_frame_idx: Option<u32>,
     selected_detail: Option<PacketDetail>,
@@ -85,17 +94,19 @@ pub struct FutilewireApp {
     stream_error: Option<String>,
     stream_mode: StreamViewMode,
 
-    // Quick path stats cached when capture loads
+    // Protocol distribution cached on capture load
     proto_counts: Vec<(&'static str, u64)>,
 }
 
 impl FutilewireApp {
-    pub fn new(initial_file: Option<PathBuf>, loaded_font: Option<String>) -> Self {
+    pub fn new(initial_file: Option<PathBuf>, loaded_fonts: LoadedFonts, tokens: ThemeTokens) -> Self {
         let (tx, rx) = unbounded();
         let mut app = Self {
-            tx: tx.clone(),
+            tx,
             rx,
-            loaded_font,
+            theme: tokens.kind,
+            tokens,
+            loaded_fonts,
             tshark: TsharkBridge::undetected(),
             tshark_detecting: false,
             show_tshark_window: false,
@@ -110,6 +121,8 @@ impl FutilewireApp {
             filter_error: None,
             filter_running: false,
             visible_indices: Vec::new(),
+            packet_split_ratio: 0.57,
+            detail_split_ratio: 0.48,
             selected_frame_idx: None,
             selected_detail: None,
             detail_error: None,
@@ -130,6 +143,13 @@ impl FutilewireApp {
         app
     }
 
+    fn set_theme(&mut self, ctx: &egui::Context, next: AppTheme) {
+        if self.theme != next {
+            self.theme = next;
+            self.tokens = apply_theme(ctx, next);
+        }
+    }
+
     fn redetect_tshark(&mut self) {
         if self.tshark_detecting {
             return;
@@ -140,6 +160,16 @@ impl FutilewireApp {
             let bridge = TsharkBridge::detect(None);
             let _ = tx.send(WorkerEvent::TsharkDetected(bridge));
         });
+    }
+
+    fn pick_and_open(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("抓包文件", &["pcap", "pcapng", "cap", "log", "btsnoop"])
+            .add_filter("所有文件", &["*"])
+            .pick_file()
+        {
+            self.open_capture(path);
+        }
     }
 
     fn open_capture(&mut self, path: PathBuf) {
@@ -162,7 +192,6 @@ impl FutilewireApp {
             let config = ReassemblyConfig::default();
             let mut last_emit = 0u64;
             let result = index_capture(&path, &config, |progress| {
-                // Throttle UI progress events to keep worker hot loop fast
                 if progress.packets_indexed.saturating_sub(last_emit) >= 2_000
                     || progress.bytes_read == progress.total_bytes
                 {
@@ -186,6 +215,7 @@ impl FutilewireApp {
             ("UDP", 0u64),
             ("ICMP", 0u64),
             ("ARP", 0u64),
+            ("USB", 0u64),
             ("802.11", 0u64),
             ("Bluetooth", 0u64),
         ];
@@ -218,11 +248,14 @@ impl FutilewireApp {
             if f & proto::ARP != 0 {
                 counts[8].1 += 1;
             }
-            if f & proto::WIRELESS_80211 != 0 {
+            if matches!(rec.link_type, 189 | 220 | 249) {
                 counts[9].1 += 1;
             }
-            if f & proto::BLUETOOTH != 0 {
+            if f & proto::WIRELESS_80211 != 0 {
                 counts[10].1 += 1;
+            }
+            if f & proto::BLUETOOTH != 0 {
+                counts[11].1 += 1;
             }
         }
         counts.into_iter().filter(|(_, c)| *c > 0).collect()
@@ -439,87 +472,357 @@ impl FutilewireApp {
         }
     }
 
-    fn show_top_bar(&mut self, ui: &mut Ui) {
-        egui::Panel::top("top_toolbar")
+    fn card_frame(t: &ThemeTokens) -> Frame {
+        Frame::new()
+            .fill(t.bg_panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(t.shadow_card)
+            .inner_margin(Margin::symmetric(14, 12))
+    }
+
+    fn nav_item(
+        ui: &mut Ui,
+        t: &ThemeTokens,
+        icon: IconKind,
+        label: &str,
+        badge: Option<&str>,
+        active: bool,
+        enabled: bool,
+    ) -> bool {
+        let desired = vec2(ui.available_width(), 34.0);
+        let (rect, resp) = ui.allocate_exact_size(
+            desired,
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+
+        let painter = ui.painter();
+        let bg = if active {
+            t.bg_active_nav
+        } else if enabled && resp.hovered() {
+            t.bg_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        if bg != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(6), bg);
+        }
+        if active {
+            let strip = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + 7.0),
+                vec2(3.0, rect.height() - 14.0),
+            );
+            painter.rect_filled(strip, CornerRadius::same(2), t.primary);
+        }
+
+        let fg = if !enabled {
+            t.text_muted
+        } else if active {
+            t.primary
+        } else {
+            t.text_secondary
+        };
+
+        let icon_rect =
+            egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), vec2(18.0, 18.0));
+        paint_icon(painter, icon_rect, icon, fg);
+
+        let text_pos = egui::pos2(rect.left() + 36.0, rect.center().y);
+        let font_id = egui::FontId::proportional(13.0);
+        painter.text(text_pos, egui::Align2::LEFT_CENTER, label, font_id, fg);
+
+        if let Some(b) = badge {
+            let b_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - 40.0, rect.center().y - 9.0),
+                vec2(32.0, 18.0),
+            );
+            painter.rect_filled(b_rect, CornerRadius::same(4), t.bg_elevated);
+            painter.text(
+                b_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                b,
+                egui::FontId::proportional(10.0),
+                t.text_muted,
+            );
+        }
+
+        if enabled && resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        enabled && resp.clicked()
+    }
+
+    fn show_sidebar(&mut self, ui: &mut Ui) {
+        let t = self.tokens;
+        egui::Panel::left("lovely_sidebar")
+            .resizable(false)
+            .exact_size(204.0)
             .frame(
-                egui::Frame::new()
-                    .fill(Palette::BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .stroke(egui::Stroke::new(1.0, Palette::BORDER)),
+                Frame::new()
+                    .fill(t.bg_sidebar)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show(ui, |ui| {
+                // Brand header (LovelyMem style)
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+                    paint_brand_mark(ui.painter(), rect, t.primary, t.primary_text);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("futilewire")
+                                .size(15.5)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.label(
+                            RichText::new("离线流量取证工作台")
+                                .size(10.5)
+                                .color(t.text_muted),
+                        );
+                    });
+                });
+
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("分析工作台")
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                ui.add_space(4.0);
+
+                if Self::nav_item(
+                    ui,
+                    &t,
+                    IconKind::Overview,
+                    "总览与线索",
+                    None,
+                    self.active_tab == ActiveTab::Overview,
+                    true,
+                ) {
+                    self.active_tab = ActiveTab::Overview;
+                }
+                if Self::nav_item(
+                    ui,
+                    &t,
+                    IconKind::Packets,
+                    "包与会话",
+                    None,
+                    self.active_tab == ActiveTab::Packets,
+                    true,
+                ) {
+                    self.active_tab = ActiveTab::Packets;
+                }
+                if Self::nav_item(
+                    ui,
+                    &t,
+                    IconKind::Stream,
+                    "流追踪",
+                    None,
+                    self.active_tab == ActiveTab::Stream,
+                    true,
+                ) {
+                    self.active_tab = ActiveTab::Stream;
+                }
+
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("后续模块")
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                ui.add_space(4.0);
+
+                Self::nav_item(ui, &t, IconKind::Files, "文件与降噪", Some("M1b"), false, false);
+                Self::nav_item(ui, &t, IconKind::Decode, "解码工作台", Some("M2"), false, false);
+                Self::nav_item(ui, &t, IconKind::Endpoints, "端点与心跳", Some("M3"), false, false);
+                Self::nav_item(ui, &t, IconKind::Timeline, "攻击线", Some("M3"), false, false);
+                Self::nav_item(ui, &t, IconKind::Wireless, "无线专项", Some("M4"), false, false);
+
+                // Bottom area: theme switcher + engine pill
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.add_space(2.0);
+                    let (dot_color, engine_label) = match self.tshark.status() {
+                        TsharkStatus::Available(info) => (
+                            t.ok,
+                            format!(
+                                "tshark v{}.{}.{}",
+                                info.version.major, info.version.minor, info.version.patch
+                            ),
+                        ),
+                        TsharkStatus::NotFound => (t.text_muted, "纯 Rust 引擎".to_string()),
+                        TsharkStatus::TooOld { .. } => (t.warn, "tshark 版本过旧".to_string()),
+                        TsharkStatus::Error(_) => (t.err, "tshark 异常".to_string()),
+                    };
+
+                    let engine_btn = Frame::new()
+                        .fill(t.bg_elevated)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                let (dot_r, _) =
+                                    ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
+                                ui.label(
+                                    RichText::new(engine_label)
+                                        .size(11.5)
+                                        .color(t.text_secondary),
+                                );
+                            });
+                        });
+                    if engine_btn
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_text("点击查看 tshark 动态字段映射")
+                        .clicked()
+                    {
+                        self.show_tshark_window = !self.show_tshark_window;
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let mut next_theme = None;
+                        for candidate in AppTheme::ALL {
+                            let active = self.theme == candidate;
+                            let btn = egui::Button::new(
+                                RichText::new(candidate.label())
+                                    .size(11.5)
+                                    .color(if active { t.primary_text } else { t.text_secondary }),
+                            )
+                            .fill(if active { t.primary } else { t.bg_elevated })
+                            .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(54.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                next_theme = Some(candidate);
+                            }
+                        }
+                        if let Some(kind) = next_theme {
+                            self.set_theme(ui.ctx(), kind);
+                        }
+                    });
+                    ui.label(RichText::new("界面主题").size(11.0).color(t.text_muted));
+                });
+            });
+    }
+
+    fn show_header_bar(&mut self, ui: &mut Ui) {
+        let t = self.tokens;
+        egui::Panel::top("header_bar")
+            .frame(
+                Frame::new()
+                    .fill(t.bg_panel)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(Margin::symmetric(14, 9)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("futilewire")
+                    let open_btn = egui::Button::new(
+                        RichText::new("打开抓包")
                             .strong()
-                            .size(16.0)
-                            .color(Palette::ACCENT),
-                    );
-                    ui.separator();
-
-                    if ui.button("打开抓包...").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("抓包文件", &["pcap", "pcapng", "cap", "log", "btsnoop"])
-                            .add_filter("所有文件", &["*"])
-                            .pick_file()
-                    {
-                        self.open_capture(path);
+                            .size(12.5)
+                            .color(t.primary_text),
+                    )
+                    .fill(t.primary)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(84.0, 28.0));
+                    if ui.add(open_btn).clicked() {
+                        self.pick_and_open();
                     }
 
-                    if let Some(cap) = self.capture.clone()
-                        && ui.button("重新索引").clicked()
-                    {
-                        self.open_capture(cap.path.clone());
-                    }
-
-                    ui.separator();
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Overview, "总览与线索");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Packets, "包与会话");
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Stream, "流追踪");
-
-                    // Upcoming milestone placeholders (dimmed so layout reflects the 6-pillar design)
-                    ui.add_enabled(false, egui::Button::new("端点/心跳 (M3)").frame(false));
-                    ui.add_enabled(false, egui::Button::new("攻击线 (M3)").frame(false));
-                    ui.add_enabled(false, egui::Button::new("解码 (M2)").frame(false));
-                    ui.add_enabled(false, egui::Button::new("文件/无线").frame(false));
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (dot_color, label) = match self.tshark.status() {
-                            TsharkStatus::Available(info) => (
-                                Palette::OK,
-                                format!(
-                                    "tshark v{}.{}.{}",
-                                    info.version.major, info.version.minor, info.version.patch
-                                ),
-                            ),
-                            TsharkStatus::NotFound => (Palette::TEXT_DIM, "纯 Rust 模式".to_string()),
-                            TsharkStatus::TooOld { .. } => {
-                                (Palette::WARN, "tshark 版本过旧".to_string())
-                            }
-                            TsharkStatus::Error(_) => (Palette::ERR, "tshark 异常".to_string()),
-                        };
+                    if let Some(cap) = self.capture.clone() {
                         if ui
-                            .button(RichText::new(format!("● {label}")).color(dot_color).small())
-                            .on_hover_text(self.tshark.summary_line())
+                            .add(egui::Button::new(RichText::new("重新索引").size(12.5)).min_size(vec2(72.0, 28.0)))
                             .clicked()
                         {
-                            self.show_tshark_window = !self.show_tshark_window;
+                            self.open_capture(cap.path.clone());
                         }
+                        ui.separator();
+                        let fname = cap
+                            .path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| cap.path.display().to_string());
+                        ui.label(
+                            RichText::new(fname)
+                                .strong()
+                                .size(13.5)
+                                .color(t.text_primary),
+                        )
+                        .on_hover_text(cap.path.display().to_string());
+
+                        Frame::new()
+                            .fill(t.bg_elevated)
+                            .stroke(Stroke::new(1.0, t.border))
+                            .corner_radius(CornerRadius::same(4))
+                            .inner_margin(Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:?}", cap.format))
+                                        .size(11.0)
+                                        .color(t.text_secondary),
+                                );
+                            });
+
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  |  {} 包  |  {} 条流",
+                                Self::format_bytes(cap.stats.file_size),
+                                cap.stats.packet_count,
+                                cap.streams.len()
+                            ))
+                            .size(12.0)
+                            .color(t.text_muted),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("将 .pcap / .pcapng / btsnoop 拖入窗口即可开始只读分析")
+                                .size(12.5)
+                                .color(t.text_muted),
+                        );
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let page_title = match self.active_tab {
+                            ActiveTab::Overview => "总览与线索",
+                            ActiveTab::Packets => "包与会话",
+                            ActiveTab::Stream => "流追踪",
+                        };
+                        ui.label(RichText::new(page_title).size(12.5).color(t.text_secondary));
                     });
                 });
 
                 if let Some(err) = self.error_banner.clone() {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(err).color(Palette::ERR));
-                        if ui.small_button("关闭").clicked() {
-                            self.error_banner = None;
-                        }
-                    });
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(t.err_bg)
+                        .stroke(Stroke::new(1.0, t.err))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(err).color(t.err).size(12.5));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("关闭").clicked() {
+                                        self.error_banner = None;
+                                    }
+                                });
+                            });
+                        });
                 }
 
                 if let Some(path) = &self.loading_path {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     let frac = if self.load_progress.total_bytes > 0 {
                         (self.load_progress.bytes_read as f32
                             / self.load_progress.total_bytes as f32)
@@ -527,61 +830,64 @@ impl FutilewireApp {
                     } else {
                         0.0
                     };
-                    let bar = egui::ProgressBar::new(frac).text(format!(
-                        "正在建立流式索引：{} · 已扫描 {} 包 ({} / {})",
-                        path.file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                        self.load_progress.packets_indexed,
-                        Self::format_bytes(self.load_progress.bytes_read),
-                        Self::format_bytes(self.load_progress.total_bytes),
-                    ));
+                    let bar = egui::ProgressBar::new(frac)
+                        .fill(t.primary)
+                        .text(format!(
+                            "正在索引 {}：已扫描 {} 包（{} / {}）",
+                            path.file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            self.load_progress.packets_indexed,
+                            Self::format_bytes(self.load_progress.bytes_read),
+                            Self::format_bytes(self.load_progress.total_bytes),
+                        ));
                     ui.add(bar);
                 }
             });
     }
 
     fn show_status_bar(&self, ui: &mut Ui) {
+        let t = self.tokens;
         egui::Panel::bottom("status_bar")
             .frame(
-                egui::Frame::new()
-                    .fill(Palette::BG_BASE)
-                    .inner_margin(egui::Margin::symmetric(12, 4))
-                    .stroke(egui::Stroke::new(1.0, Palette::BORDER)),
+                Frame::new()
+                    .fill(t.bg_panel)
+                    .stroke(Stroke::new(1.0, t.border))
+                    .inner_margin(Margin::symmetric(14, 4)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(cap) = &self.capture {
                         ui.label(
                             RichText::new(format!(
-                                "{} · {:?} · {} · {} 包 · 索引 {} B/包 · 稀疏元数据 {}",
-                                cap.path.display(),
-                                cap.format,
-                                Self::format_bytes(cap.stats.file_size),
-                                cap.stats.packet_count,
+                                "索引结构 {} B/包  |  稀疏元数据 {} 条  |  畸形 {}  截断 {}  分片丢弃 {}  DSB {}",
                                 std::mem::size_of::<futilewire_core::PacketRecord>(),
-                                cap.meta.len()
+                                cap.meta.len(),
+                                cap.stats.malformed_count,
+                                cap.stats.truncated_count,
+                                cap.stats.fragment_drops,
+                                cap.stats.dsb_count
                             ))
-                            .small()
-                            .color(Palette::TEXT_MUTED),
+                            .size(11.0)
+                            .color(t.text_muted),
                         );
                     } else {
                         ui.label(
-                            RichText::new("未打开抓包文件 · 支持拖拽 .pcap / .pcapng / btsnoop 到窗口")
-                                .small()
-                                .color(Palette::TEXT_DIM),
+                            RichText::new("只读证据保护已启用 · 未打开抓包文件")
+                                .size(11.0)
+                                .color(t.text_muted),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let font_info = if self.loaded_font.is_some() {
-                            "中文字体已加载"
-                        } else {
-                            "默认字体"
+                        let font_state = match (&self.loaded_fonts.ui, &self.loaded_fonts.mono) {
+                            (Some(_), Some(_)) => "系统中文与等宽字体已就绪",
+                            (Some(_), None) => "中文字体已就绪",
+                            _ => "默认字体",
                         };
                         ui.label(
-                            RichText::new(format!("{font_info} · M1a"))
-                                .small()
-                                .color(Palette::TEXT_DIM),
+                            RichText::new(format!("{font_state}  |  M1a"))
+                                .size(11.0)
+                                .color(t.text_muted),
                         );
                     });
                 });
@@ -592,14 +898,15 @@ impl FutilewireApp {
         if !self.show_tshark_window {
             return;
         }
+        let t = self.tokens;
         let mut open = self.show_tshark_window;
-        egui::Window::new("tshark 增强引擎状态")
+        egui::Window::new("tshark 增强引擎诊断")
             .open(&mut open)
             .resizable(true)
-            .default_width(540.0)
+            .default_width(560.0)
             .show(ctx, |ui| {
-                ui.label(RichText::new(self.tshark.summary_line()).strong());
-                ui.add_space(4.0);
+                ui.label(RichText::new(self.tshark.summary_line()).strong().color(t.text_primary));
+                ui.add_space(6.0);
                 if ui
                     .add_enabled(!self.tshark_detecting, egui::Button::new("重新探测"))
                     .clicked()
@@ -607,23 +914,29 @@ impl FutilewireApp {
                     self.redetect_tshark();
                 }
                 ui.separator();
-                ui.label(RichText::new("动态 -G fields 跨版本字段映射：").color(Palette::TEXT_MUTED));
+                ui.label(
+                    RichText::new("通过 `-G fields` 动态验证的跨版本字段映射：")
+                        .size(12.0)
+                        .color(t.text_secondary),
+                );
+                ui.add_space(4.0);
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     egui::Grid::new("tshark_fields_grid")
                         .striped(true)
                         .num_columns(2)
+                        .spacing([18.0, 5.0])
                         .show(ui, |ui| {
                             for (key, val) in self.tshark.resolved_mappings() {
-                                ui.label(RichText::new(key).monospace().color(Palette::ACCENT));
+                                ui.label(RichText::new(key).monospace().color(t.primary));
                                 match val {
                                     Some(field) => {
-                                        ui.label(RichText::new(field).monospace().color(Palette::OK));
+                                        ui.label(RichText::new(field).monospace().color(t.ok));
                                     }
                                     None => {
                                         ui.label(
-                                            RichText::new("未提供（将自动回退）")
+                                            RichText::new("当前版本未提供")
                                                 .small()
-                                                .color(Palette::TEXT_DIM),
+                                                .color(t.text_muted),
                                         );
                                     }
                                 }
@@ -636,51 +949,72 @@ impl FutilewireApp {
     }
 
     fn show_empty_state(&mut self, ui: &mut Ui) {
+        let t = self.tokens;
         ui.vertical_centered(|ui| {
-            ui.add_space(120.0);
-            ui.label(
-                RichText::new("futilewire")
-                    .size(34.0)
-                    .strong()
-                    .color(Palette::ACCENT),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("面向 CTF 流量取证与蓝队应急响应的离线流量分析工作台")
-                    .size(15.0)
-                    .color(Palette::TEXT_MUTED),
-            );
-            ui.add_space(22.0);
-            if ui
-                .button(RichText::new("  选择 PCAP / PCAPNG / btsnoop 文件  ").size(14.0))
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("抓包文件", &["pcap", "pcapng", "cap", "log", "btsnoop"])
-                    .add_filter("所有文件", &["*"])
-                    .pick_file()
-            {
-                self.open_capture(path);
-            }
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("也可以直接把抓包文件拖入本窗口 · 原始文件全程只读打开")
-                    .small()
-                    .color(Palette::TEXT_DIM),
-            );
+            let top_pad = (ui.available_height() * 0.16).max(36.0);
+            ui.add_space(top_pad);
+
+            Frame::new()
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(14))
+                .shadow(t.shadow_card)
+                .inner_margin(Margin::symmetric(44, 38))
+                .show(ui, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.vertical_centered(|ui| {
+                        let (mark_rect, _) =
+                            ui.allocate_exact_size(vec2(56.0, 56.0), egui::Sense::hover());
+                        paint_brand_mark(ui.painter(), mark_rect, t.primary, t.primary_text);
+                        ui.add_space(16.0);
+                        ui.label(
+                            RichText::new("打开离线抓包文件")
+                                .size(22.0)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(
+                                "支持 PCAP、PCAPNG（含 DSB 密钥块）与 Android btsnoop 日志。\n原始文件全程只读打开，大文件采用流式偏移索引保持低内存。",
+                            )
+                            .size(13.0)
+                            .color(t.text_secondary),
+                        );
+                        ui.add_space(22.0);
+                        let cta = egui::Button::new(
+                            RichText::new("选择抓包文件")
+                                .size(14.0)
+                                .strong()
+                                .color(t.primary_text),
+                        )
+                        .fill(t.primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(vec2(168.0, 38.0));
+                        if ui.add(cta).clicked() {
+                            self.pick_and_open();
+                        }
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("也可直接拖拽文件到本窗口任意区域")
+                                .size(12.0)
+                                .color(t.text_muted),
+                        );
+                    });
+                });
         });
     }
 
-    fn stat_card(ui: &mut Ui, title: &str, value: String, color: Color32) {
-        egui::Frame::new()
-            .fill(Palette::BG_ELEVATED)
-            .stroke(egui::Stroke::new(1.0, Palette::BORDER))
-            .corner_radius(egui::CornerRadius::same(6))
-            .inner_margin(egui::Margin::symmetric(14, 10))
-            .show(ui, |ui| {
-                ui.set_min_width(145.0);
-                ui.label(RichText::new(title).small().color(Palette::TEXT_MUTED));
-                ui.label(RichText::new(value).size(20.0).strong().color(color));
-            });
+    fn stat_card(ui: &mut Ui, t: &ThemeTokens, title: &str, value: String, subtitle: &str, accent: Color32) {
+        Self::card_frame(t).show(ui, |ui| {
+            ui.set_min_width(178.0);
+            ui.label(RichText::new(title).size(12.0).color(t.text_secondary));
+            ui.add_space(4.0);
+            ui.label(RichText::new(value).size(24.0).strong().color(accent));
+            ui.add_space(2.0);
+            ui.label(RichText::new(subtitle).size(11.0).color(t.text_muted));
+        });
     }
 
     fn show_overview(&mut self, ui: &mut Ui) {
@@ -688,202 +1022,295 @@ impl FutilewireApp {
             self.show_empty_state(ui);
             return;
         };
+        let t = self.tokens;
 
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                Self::stat_card(
-                    ui,
-                    "文件大小",
-                    Self::format_bytes(cap.stats.file_size),
-                    Palette::TEXT_PRIMARY,
-                );
-                Self::stat_card(
-                    ui,
-                    "总包数",
-                    cap.stats.packet_count.to_string(),
-                    Palette::ACCENT,
-                );
-                Self::stat_card(
-                    ui,
-                    "会话流数",
-                    cap.streams.len().to_string(),
-                    Palette::OK,
-                );
-                Self::stat_card(
-                    ui,
-                    "持续时长",
-                    format!("{:.2} s", cap.stats.duration_ms as f64 / 1000.0),
-                    Palette::TEXT_PRIMARY,
-                );
-                let anom = cap.stats.malformed_count
-                    + cap.stats.truncated_count
-                    + cap.stats.fragment_drops;
-                Self::stat_card(
-                    ui,
-                    "畸形 / 截断 / 分片丢弃",
-                    format!(
-                        "{} / {} / {}",
-                        cap.stats.malformed_count,
-                        cap.stats.truncated_count,
-                        cap.stats.fragment_drops
-                    ),
-                    if anom > 0 {
-                        Palette::WARN
-                    } else {
-                        Palette::TEXT_MUTED
-                    },
-                );
-                Self::stat_card(
-                    ui,
-                    "PCAPNG DSB 密钥块",
-                    cap.stats.dsb_count.to_string(),
-                    if cap.stats.dsb_count > 0 {
-                        Palette::OK
-                    } else {
-                        Palette::TEXT_MUTED
-                    },
-                );
-            });
+        ScrollArea::vertical()
+            .id_salt("overview_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                // Top KPI row
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
+                    Self::stat_card(
+                        ui,
+                        &t,
+                        "抓包体积",
+                        Self::format_bytes(cap.stats.file_size),
+                        &format!("格式 {:?}", cap.format),
+                        t.text_primary,
+                    );
+                    Self::stat_card(
+                        ui,
+                        &t,
+                        "总数据包",
+                        cap.stats.packet_count.to_string(),
+                        &format!("索引 {} B/包", std::mem::size_of::<futilewire_core::PacketRecord>()),
+                        t.primary,
+                    );
+                    Self::stat_card(
+                        ui,
+                        &t,
+                        "会话流数",
+                        cap.streams.len().to_string(),
+                        &format!("持续 {:.2} 秒", cap.stats.duration_ms as f64 / 1000.0),
+                        t.ok,
+                    );
+                    let anom = cap.stats.malformed_count
+                        + cap.stats.truncated_count
+                        + cap.stats.fragment_drops;
+                    Self::stat_card(
+                        ui,
+                        &t,
+                        "异常与密钥",
+                        format!("{anom}"),
+                        &format!(
+                            "畸形 {} / 截断 {} / DSB {}",
+                            cap.stats.malformed_count, cap.stats.truncated_count, cap.stats.dsb_count
+                        ),
+                        if anom > 0 { t.warn } else { t.text_secondary },
+                    );
+                });
 
-            if cap.stats.has_wireless || cap.stats.has_bluetooth {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(24, 46, 52))
-                    .stroke(egui::Stroke::new(1.0, Palette::ACCENT))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "检测到无线链路层特征：802.11={} · Bluetooth={}（完整无线分析面板将在 M4 点亮）",
-                                cap.stats.has_wireless, cap.stats.has_bluetooth
-                            ))
-                            .color(Palette::TEXT_PRIMARY),
-                        );
+                if cap.stats.has_wireless || cap.stats.has_bluetooth {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(t.ok_bg)
+                        .stroke(Stroke::new(1.0, t.ok))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 9))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "检测到无线链路层特征：802.11 = {}，Bluetooth = {}（无线专项面板将在 M4 开放）",
+                                    cap.stats.has_wireless, cap.stats.has_bluetooth
+                                ))
+                                .color(t.text_primary)
+                                .size(12.5),
+                            );
+                        });
+                }
+
+                ui.add_space(14.0);
+
+                // Two-column dashboard cards (LovelyMem clean split)
+                let avail_w = ui.available_width();
+                let left_w = (avail_w * 0.36).clamp(280.0, 420.0);
+                let mut jump_stream = None;
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+
+                    // Left card: Protocol Distribution
+                    ui.allocate_ui(vec2(left_w, 0.0), |ui| {
+                        Self::card_frame(&t).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new("协议分布").size(14.5).strong().color(t.text_primary));
+                            ui.add_space(8.0);
+                            let total = cap.stats.packet_count.max(1) as f32;
+                            for &(label, count) in &self.proto_counts {
+                                let fg = t.proto_badge_fg(label);
+                                let frac = (count as f32 / total).clamp(0.0, 1.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        vec2(68.0, 20.0),
+                                        egui::Label::new(
+                                            RichText::new(label)
+                                                .size(12.0)
+                                                .strong()
+                                                .color(fg),
+                                        ),
+                                    );
+                                    let bar_w = (ui.available_width() - 96.0).max(80.0);
+                                    let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 10.0), egui::Sense::hover());
+                                    ui.painter().rect_filled(bar_rect, CornerRadius::same(5), t.bg_elevated);
+                                    let fill_rect = egui::Rect::from_min_size(
+                                        bar_rect.min,
+                                        vec2((bar_rect.width() * frac).max(3.0), bar_rect.height()),
+                                    );
+                                    ui.painter().rect_filled(fill_rect, CornerRadius::same(5), fg);
+                                    ui.label(
+                                        RichText::new(format!("{count} ({:.0}%)", frac * 100.0))
+                                            .size(11.5)
+                                            .color(t.text_secondary),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                            }
+                        });
                     });
-            }
 
-            ui.add_space(12.0);
-            ui.heading("协议分布");
-            ui.add_space(4.0);
-            let total = cap.stats.packet_count.max(1) as f32;
-            for &(label, count) in &self.proto_counts {
-                ui.horizontal(|ui| {
-                    ui.set_width(520.0);
-                    ui.label(
-                        RichText::new(format!("{label:<10}"))
-                            .monospace()
-                            .color(Palette::proto_badge_color(label)),
-                    );
-                    let frac = (count as f32 / total).clamp(0.0, 1.0);
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(300.0)
-                            .fill(Palette::proto_badge_color(label))
-                            .text(format!("{count} ({:.1}%)", frac * 100.0)),
-                    );
+                    // Right card: Top Streams
+                    Self::card_frame(&t).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("高流量会话").size(14.5).strong().color(t.text_primary));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("进入包列表").clicked() {
+                                    self.active_tab = ActiveTab::Packets;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+
+                        let mut top_streams: Vec<_> = cap.streams.iter().collect();
+                        top_streams.sort_by_key(|s| std::cmp::Reverse(s.bytes_a2b + s.bytes_b2a));
+                        top_streams.truncate(14);
+
+                        ScrollArea::horizontal().id_salt("overview_streams_h").show(ui, |ui| {
+                            egui::Grid::new("overview_top_streams")
+                                .striped(true)
+                                .num_columns(6)
+                                .spacing([16.0, 6.0])
+                                .show(ui, |ui| {
+                                    for h in ["流 ID", "协议", "端点 A", "端点 B", "包数", "总字节"] {
+                                        ui.label(RichText::new(h).size(11.5).strong().color(t.text_muted));
+                                    }
+                                    ui.end_row();
+                                    for s in top_streams {
+                                        if ui
+                                            .link(RichText::new(format!("#{}", s.id)).monospace().color(t.primary))
+                                            .clicked()
+                                        {
+                                            jump_stream = Some(s.id);
+                                        }
+                                        let plabel = s.app_proto.clone().unwrap_or_else(|| format!("{:?}", s.proto));
+                                        ui.label(
+                                            RichText::new(&plabel)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(t.proto_badge_fg(s.app_proto.as_deref().unwrap_or(""))),
+                                        );
+                                        ui.label(RichText::new(format!("{}:{}", s.src_ip, s.src_port)).monospace().size(11.5));
+                                        ui.label(RichText::new(format!("{}:{}", s.dst_ip, s.dst_port)).monospace().size(11.5));
+                                        ui.label(RichText::new(s.packet_count.to_string()).size(11.5).color(t.text_secondary));
+                                        ui.label(RichText::new(Self::format_bytes(s.bytes_a2b + s.bytes_b2a)).size(11.5).color(t.text_primary));
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    });
                 });
-            }
 
-            ui.add_space(14.0);
-            ui.heading("流量最大的会话（点击打开流追踪）");
-            ui.add_space(4.0);
-            let mut top_streams: Vec<_> = cap.streams.iter().collect();
-            top_streams.sort_by_key(|s| std::cmp::Reverse(s.bytes_a2b + s.bytes_b2a));
-            top_streams.truncate(20);
-
-            let mut jump_stream = None;
-            egui::Grid::new("overview_top_streams")
-                .striped(true)
-                .num_columns(6)
-                .spacing([14.0, 5.0])
-                .show(ui, |ui| {
-                    for h in ["流 ID", "协议", "端点 A", "端点 B", "包数", "总字节"] {
-                        ui.label(RichText::new(h).strong().color(Palette::TEXT_MUTED));
-                    }
-                    ui.end_row();
-                    for s in top_streams {
-                        if ui
-                            .link(RichText::new(format!("#{}", s.id)).monospace())
-                            .clicked()
-                        {
-                            jump_stream = Some(s.id);
-                        }
-                        let proto_label = s.app_proto.clone().unwrap_or_else(|| format!("{:?}", s.proto));
-                        ui.label(
-                            RichText::new(proto_label)
-                                .monospace()
-                                .color(Palette::proto_badge_color(s.app_proto.as_deref().unwrap_or(""))),
-                        );
-                        ui.label(RichText::new(format!("{}:{}", s.src_ip, s.src_port)).monospace());
-                        ui.label(RichText::new(format!("{}:{}", s.dst_ip, s.dst_port)).monospace());
-                        ui.label(s.packet_count.to_string());
-                        ui.label(Self::format_bytes(s.bytes_a2b + s.bytes_b2a));
-                        ui.end_row();
-                    }
-                });
-            if let Some(id) = jump_stream {
-                self.open_stream(id);
-            }
-        });
+                if let Some(id) = jump_stream {
+                    self.open_stream(id);
+                }
+            });
     }
 
     fn show_filter_bar(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("显示过滤").color(Palette::TEXT_MUTED));
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.filter_input)
-                    .hint_text("例如：http || dns.qry.name contains \"flag\" || tcp.port == 80")
-                    .desired_width((ui.available_width() - 260.0).max(240.0))
-                    .font(egui::TextStyle::Monospace),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("应用").clicked() || enter {
-                self.apply_filter();
-            }
-            if ui.button("清空").clicked() {
-                self.filter_input.clear();
-                self.apply_filter();
-            }
+        let t = self.tokens;
 
-            if self.filter_running {
-                ui.spinner();
-                ui.label(RichText::new("tshark -Y 过滤中...").small().color(Palette::WARN));
-            } else {
-                let engine_text = match self.filter_engine {
-                    FilterEngine::None => "全部",
-                    FilterEngine::RustCore => "Rust 内核",
-                    FilterEngine::TsharkFallback => "tshark 兜底",
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "{} 包 · {}",
-                        self.visible_indices.len(),
-                        engine_text
-                    ))
-                    .small()
-                    .color(match self.filter_engine {
-                        FilterEngine::TsharkFallback => Palette::WARN,
-                        FilterEngine::RustCore => Palette::OK,
-                        FilterEngine::None => Palette::TEXT_MUTED,
-                    }),
-                );
-            }
-        });
+        // Wireshark-style semantic filter tint
+        let (bar_bg, bar_border) = if self.filter_error.is_some() {
+            (t.err_bg, t.err)
+        } else if self.filter_running || self.filter_engine == FilterEngine::TsharkFallback {
+            (t.warn_bg, t.warn)
+        } else if self.filter_engine == FilterEngine::RustCore {
+            (t.ok_bg, t.ok)
+        } else {
+            (t.bg_input, t.border_strong)
+        };
 
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("快捷：").small().color(Palette::TEXT_DIM));
-            for preset in ["http", "dns", "tls", "tcp", "udp", "icmp", "ftp", "smtp"] {
-                if ui.small_button(preset).clicked() {
-                    self.filter_input = preset.to_string();
-                    self.apply_filter();
-                }
-            }
-            if let Some(err) = &self.filter_error {
-                ui.label(RichText::new(err).small().color(Palette::ERR));
-            }
-        });
+        Frame::new()
+            .fill(t.bg_panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(t.shadow_card)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let right_controls_w = 240.0;
+                    let input_w = (ui.available_width() - right_controls_w).max(180.0);
+                    Frame::new()
+                        .fill(bar_bg)
+                        .stroke(Stroke::new(1.2, bar_border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.set_width(input_w);
+                            ui.horizontal(|ui| {
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(vec2(15.0, 15.0), egui::Sense::hover());
+                                paint_icon(ui.painter(), icon_r, IconKind::Search, t.text_muted);
+
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.filter_input)
+                                        .hint_text("Wireshark 显示过滤，如 http || dns.qry.name contains \"flag\"")
+                                        .desired_width((input_w - 26.0).max(120.0))
+                                        .font(egui::TextStyle::Monospace)
+                                        .frame(Frame::NONE),
+                                );
+                                let enter =
+                                    resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                if enter {
+                                    self.apply_filter();
+                                }
+                            });
+                        });
+
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("应用").color(t.primary_text).size(12.5))
+                                .fill(t.primary)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(52.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.apply_filter();
+                    }
+                    if ui
+                        .add(egui::Button::new(RichText::new("清空").size(12.5)).min_size(vec2(48.0, 26.0)))
+                        .clicked()
+                    {
+                        self.filter_input.clear();
+                        self.apply_filter();
+                    }
+
+                    if self.filter_running {
+                        ui.spinner();
+                        ui.label(RichText::new("tshark").small().color(t.warn));
+                    } else {
+                        let (tag, fg) = match self.filter_engine {
+                            FilterEngine::None => ("全部", t.text_secondary),
+                            FilterEngine::RustCore => ("Rust", t.ok),
+                            FilterEngine::TsharkFallback => ("tshark", t.warn),
+                        };
+                        ui.label(
+                            RichText::new(format!("{} 包 ({tag})", self.visible_indices.len()))
+                                .size(11.5)
+                                .strong()
+                                .color(fg),
+                        );
+                    }
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(RichText::new("快捷过滤：").size(11.5).color(t.text_muted));
+                    for preset in ["http", "dns", "tls", "tcp", "udp", "icmp", "ftp", "smtp"] {
+                        let active = self.applied_filter == preset;
+                        let chip = egui::Button::new(
+                            RichText::new(preset)
+                                .size(11.5)
+                                .color(if active { t.primary } else { t.text_secondary }),
+                        )
+                        .fill(if active { t.bg_active_nav } else { t.bg_elevated })
+                        .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
+                        .corner_radius(CornerRadius::same(4))
+                        .min_size(vec2(0.0, 20.0));
+                        if ui.add(chip).clicked() {
+                            self.filter_input = preset.to_string();
+                            self.apply_filter();
+                        }
+                    }
+                    if let Some(err) = &self.filter_error {
+                        ui.label(RichText::new(err).size(11.5).color(t.err));
+                    }
+                });
+            });
     }
 
     fn show_packets_view(&mut self, ui: &mut Ui) {
@@ -891,158 +1318,255 @@ impl FutilewireApp {
             self.show_empty_state(ui);
             return;
         };
+        let t = self.tokens;
 
         self.show_filter_bar(ui);
-        ui.separator();
+        ui.add_space(8.0);
 
-        let total_height = ui.available_height();
-        let list_height = (total_height * 0.56).max(180.0);
+        let avail_h = ui.available_height();
+        let splitter_h = 8.0;
+        let list_h = ((avail_h - splitter_h) * self.packet_split_ratio)
+            .clamp(140.0, (avail_h - 160.0).max(140.0));
 
         let mut clicked_pkt = None;
         let mut follow_stream_id = None;
 
-        ui.allocate_ui(egui::vec2(ui.available_width(), list_height), |ui| {
-            let row_count = self.visible_indices.len();
-            TableBuilder::new(ui)
-                .striped(false)
-                .resizable(true)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(Column::initial(64.0).at_least(48.0))
-                .column(Column::initial(92.0).at_least(68.0))
-                .column(Column::initial(175.0).at_least(100.0))
-                .column(Column::initial(175.0).at_least(100.0))
-                .column(Column::initial(78.0).at_least(56.0))
-                .column(Column::initial(68.0).at_least(48.0))
-                .column(Column::initial(58.0).at_least(44.0))
-                .column(Column::remainder().at_least(160.0))
-                .header(22.0, |mut header| {
-                    for h in [
-                        "编号",
-                        "相对时间(s)",
-                        "源地址",
-                        "目的地址",
-                        "协议",
-                        "长度",
-                        "流ID",
-                        "摘要",
-                    ] {
-                        header.col(|ui| {
-                            ui.strong(RichText::new(h).small().color(Palette::TEXT_MUTED));
-                        });
-                    }
-                })
-                .body(|body| {
-                    body.rows(20.0, row_count, |mut row| {
-                        let vis_row = row.index();
-                        let pkt_idx = self.visible_indices[vis_row];
-                        let rec = &cap.packets[pkt_idx as usize];
-                        let proto_label = cap.packet_protocol_label(pkt_idx as usize);
-                        let is_selected = self.selected_frame_idx == Some(pkt_idx);
-                        row.set_selected(is_selected);
+        // Top pane: Wireshark-style packet table inside a crisp LovelyMem card
+        Frame::new()
+            .fill(t.bg_panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(t.shadow_card)
+            .inner_margin(Margin::symmetric(0, 2))
+            .show(ui, |ui| {
+                ui.set_height(list_h);
+                // Eliminate inter-column gaps so Wireshark protocol row tinting is seamless.
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let row_count = self.visible_indices.len();
 
-                        let (src, dst) = cap.packet_endpoints_fast(pkt_idx as usize);
-                        let summary = cap.packet_summary(pkt_idx as usize);
-                        let row_bg = if is_selected {
-                            Some(Palette::BG_SELECTED)
-                        } else {
-                            Palette::proto_row_tint(proto_label)
-                        };
-
-                        let mut row_clicked = false;
-                        let draw_cell = |ui: &mut Ui, text: RichText| -> egui::Response {
-                            if let Some(bg) = row_bg {
-                                ui.painter().rect_filled(ui.max_rect(), 0.0, bg);
-                            }
-                            ui.add(egui::Label::new(text).truncate().sense(egui::Sense::click()))
-                        };
-
-                        row.col(|ui| {
-                            if draw_cell(
-                                ui,
-                                RichText::new((pkt_idx + 1).to_string())
-                                    .monospace()
-                                    .small()
-                                    .color(Palette::TEXT_MUTED),
-                            )
-                            .clicked()
-                            {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            if draw_cell(
-                                ui,
-                                RichText::new(format!("{:.6}", rec.ts_rel_us as f64 / 1_000_000.0))
-                                    .monospace()
-                                    .small(),
-                            )
-                            .clicked()
-                            {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            if draw_cell(ui, RichText::new(src).monospace().small()).clicked() {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            if draw_cell(ui, RichText::new(dst).monospace().small()).clicked() {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            if draw_cell(
-                                ui,
-                                RichText::new(proto_label)
-                                    .monospace()
-                                    .strong()
-                                    .small()
-                                    .color(Palette::proto_badge_color(proto_label)),
-                            )
-                            .clicked()
-                            {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            if draw_cell(
-                                ui,
-                                RichText::new(rec.origlen.to_string()).monospace().small(),
-                            )
-                            .clicked()
-                            {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            let st = if rec.stream_id == NO_STREAM {
-                                "—".to_string()
-                            } else {
-                                rec.stream_id.to_string()
-                            };
-                            let resp = draw_cell(ui, RichText::new(st).monospace().small());
-                            if resp.double_clicked() && rec.stream_id != NO_STREAM {
-                                follow_stream_id = Some(rec.stream_id);
-                            } else if resp.clicked() {
-                                row_clicked = true;
-                            }
-                        });
-                        row.col(|ui| {
-                            let resp = draw_cell(ui, RichText::new(summary).small());
-                            if resp.double_clicked() && rec.stream_id != NO_STREAM {
-                                follow_stream_id = Some(rec.stream_id);
-                            } else if resp.clicked() {
-                                row_clicked = true;
-                            }
-                        });
-
-                        if row_clicked {
-                            clicked_pkt = Some(pkt_idx);
+                TableBuilder::new(ui)
+                    .striped(false)
+                    .resizable(true)
+                    .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                    .column(Column::initial(58.0).at_least(44.0))
+                    .column(Column::initial(88.0).at_least(68.0))
+                    .column(Column::initial(156.0).at_least(96.0))
+                    .column(Column::initial(156.0).at_least(96.0))
+                    .column(Column::initial(74.0).at_least(58.0))
+                    .column(Column::initial(58.0).at_least(44.0))
+                    .column(Column::initial(46.0).at_least(36.0))
+                    .column(Column::remainder().at_least(160.0))
+                    .header(26.0, |mut header| {
+                        for h in [
+                            "编号",
+                            "相对时间(s)",
+                            "源地址",
+                            "目的地址",
+                            "协议",
+                            "长度",
+                            "流",
+                            "摘要",
+                        ] {
+                            header.col(|ui| {
+                                let r = ui.max_rect();
+                                ui.painter().rect_filled(r, 0.0, t.bg_elevated);
+                                ui.painter().line_segment(
+                                    [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+                                    Stroke::new(1.0, t.border),
+                                );
+                                ui.add_space(7.0);
+                                ui.label(
+                                    RichText::new(h)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(t.text_secondary),
+                                );
+                            });
                         }
+                    })
+                    .body(|body| {
+                        body.rows(24.0, row_count, |mut row| {
+                            let pkt_idx = self.visible_indices[row.index()];
+                            let rec = &cap.packets[pkt_idx as usize];
+                            let proto_label = cap.packet_protocol_label(pkt_idx as usize);
+                            let is_selected = self.selected_frame_idx == Some(pkt_idx);
+                            let (src, dst) = cap.packet_endpoints_fast(pkt_idx as usize);
+                            let summary = cap.packet_summary(pkt_idx as usize);
+
+                            let row_bg = if is_selected {
+                                Some(t.bg_selected)
+                            } else {
+                                t.proto_row_tint(proto_label)
+                            };
+
+                            let mut row_clicked = false;
+                            let mut row_dbl_clicked = false;
+
+                            let paint_bg = |ui: &mut Ui, first_col: bool| {
+                                let r = ui.max_rect();
+                                if let Some(bg) = row_bg {
+                                    ui.painter().rect_filled(r, 0.0, bg);
+                                }
+                                ui.painter().line_segment(
+                                    [egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())],
+                                    Stroke::new(0.5, t.border),
+                                );
+                                if first_col && is_selected {
+                                    let strip = egui::Rect::from_min_size(
+                                        r.min,
+                                        vec2(3.0, r.height()),
+                                    );
+                                    ui.painter().rect_filled(strip, 0.0, t.primary);
+                                }
+                            };
+
+                            row.col(|ui| {
+                                paint_bg(ui, true);
+                                ui.add_space(8.0);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new((pkt_idx + 1).to_string())
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(t.text_secondary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{:.6}", rec.ts_rel_us as f64 / 1_000_000.0))
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(t.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(RichText::new(src).monospace().size(11.8).color(t.text_primary))
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(RichText::new(dst).monospace().size(11.8).color(t.text_primary))
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let fg = t.proto_badge_fg(proto_label);
+                                let bg = t.proto_badge_bg(proto_label);
+                                let badge_resp = Frame::new()
+                                    .fill(bg)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(proto_label)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(fg),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                row_clicked |= badge_resp.clicked();
+                                row_dbl_clicked |= badge_resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(rec.origlen.to_string())
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(t.text_secondary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let st = if rec.stream_id == NO_STREAM {
+                                    "—".to_string()
+                                } else {
+                                    rec.stream_id.to_string()
+                                };
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(st)
+                                            .monospace()
+                                            .size(11.8)
+                                            .color(if rec.stream_id == NO_STREAM {
+                                                t.text_muted
+                                            } else {
+                                                t.primary
+                                            }),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            row.col(|ui| {
+                                paint_bg(ui, false);
+                                ui.add_space(6.0);
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(summary).size(12.0).color(t.text_primary),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                );
+                                row_clicked |= resp.clicked();
+                                row_dbl_clicked |= resp.double_clicked();
+                            });
+
+                            if row_clicked {
+                                clicked_pkt = Some(pkt_idx);
+                            }
+                            if row_dbl_clicked && rec.stream_id != NO_STREAM {
+                                follow_stream_id = Some(rec.stream_id);
+                            }
+                        });
                     });
-                });
-        });
+            });
 
         if let Some(pkt_idx) = clicked_pkt {
             self.select_packet(pkt_idx);
@@ -1052,115 +1576,203 @@ impl FutilewireApp {
             return;
         }
 
-        ui.separator();
+        // Draggable horizontal splitter (Wireshark classic feel)
+        let (h_rect, h_resp) = ui.allocate_exact_size(
+            vec2(ui.available_width(), splitter_h),
+            egui::Sense::drag(),
+        );
+        if h_resp.hovered() || h_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+        }
+        if h_resp.dragged() && avail_h > 240.0 {
+            let delta = h_resp.drag_delta().y / (avail_h - splitter_h);
+            self.packet_split_ratio = (self.packet_split_ratio + delta).clamp(0.25, 0.8);
+        }
+        let grip_color = if h_resp.hovered() || h_resp.dragged() {
+            t.primary
+        } else {
+            t.border_strong
+        };
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(h_rect.center(), vec2(44.0, 3.0)),
+            CornerRadius::same(2),
+            grip_color,
+        );
 
-        // Bottom split: Left = Protocol tree, Right = Hex/ASCII inspector
+        // Bottom resizable split: Left = Protocol Layer Tree, Right = Hex / ASCII Bytes
         let detail = self.selected_detail.clone();
-        let bottom_height = ui.available_height().max(120.0);
-        ui.columns(2, |cols| {
-            cols[0].set_min_height(bottom_height);
-            cols[1].set_min_height(bottom_height);
+        let bottom_h = ui.available_height().max(120.0);
+        let total_w = ui.available_width();
+        let v_splitter_w = 10.0;
+        let left_w = ((total_w - v_splitter_w) * self.detail_split_ratio)
+            .clamp(220.0, (total_w - 280.0).max(220.0));
+        let right_w = (total_w - left_w - v_splitter_w).max(200.0);
 
-            // Left: Protocol layer tree + optional tshark -V button
-            cols[0].horizontal(|ui| {
-                ui.strong(RichText::new("协议层详情").color(Palette::TEXT_MUTED));
-                if let Some(ref d) = detail {
-                    if let Some(sid) = d.stream_id
-                        && ui.small_button(format!("追踪流 #{sid}")).clicked()
-                    {
-                        self.open_stream(sid);
-                    }
-                    if self.tshark.is_available() {
-                        if ui
-                            .add_enabled(
-                                !self.tshark_tree_loading,
-                                egui::Button::new("tshark -V 展开").small(),
-                            )
-                            .clicked()
-                        {
-                            self.request_tshark_tree(d.frame_number);
-                        }
-                        if self.tshark_tree_loading {
-                            ui.spinner();
-                        }
-                    }
-                }
-            });
-            cols[0].separator();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
 
-            ScrollArea::both()
-                .id_salt("packet_tree_scroll")
-                .auto_shrink([false, false])
-                .max_height((bottom_height - 28.0).max(80.0))
-                .show(&mut cols[0], |ui| {
-                    if let Some(err) = &self.detail_error {
-                        ui.label(RichText::new(err).color(Palette::ERR));
-                    } else if let Some(ref d) = detail {
-                        for layer in &d.layers {
-                            egui::CollapsingHeader::new(
-                                RichText::new(&layer.name)
-                                    .strong()
-                                    .color(Palette::ACCENT),
-                            )
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                for (k, v) in &layer.fields {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("{k}:"))
-                                                .monospace()
-                                                .small()
-                                                .color(Palette::TEXT_MUTED),
-                                        );
-                                        ui.label(RichText::new(v).monospace().small());
-                                    });
+            // Bottom-left: Protocol tree card (explicit vertical layout inside horizontal_top!)
+            Frame::new()
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(t.shadow_card)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2((left_w - 26.0).max(160.0), (bottom_h - 18.0).max(80.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("协议层详情").strong().size(12.5).color(t.text_primary));
+                                if let Some(ref d) = detail {
+                                    if let Some(sid) = d.stream_id
+                                        && ui.small_button(format!("追踪流 #{sid}")).clicked()
+                                    {
+                                        self.open_stream(sid);
+                                    }
+                                    if self.tshark.is_available() {
+                                        if ui
+                                            .add_enabled(
+                                                !self.tshark_tree_loading,
+                                                egui::Button::new(RichText::new("tshark -V").small()),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.request_tshark_tree(d.frame_number);
+                                        }
+                                        if self.tshark_tree_loading {
+                                            ui.spinner();
+                                        }
+                                    }
                                 }
                             });
-                        }
+                            ui.separator();
 
-                        if let Some(tree) = &self.tshark_tree_text {
-                            ui.add_space(6.0);
-                            egui::CollapsingHeader::new(
-                                RichText::new("tshark -V 完整协议树")
-                                    .strong()
-                                    .color(Palette::OK),
-                            )
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                let mut s = tree.as_str();
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut s)
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_width(f32::INFINITY)
-                                        .frame(egui::Frame::NONE),
-                                );
-                            });
-                        }
-                    } else {
-                        ui.label(RichText::new("点击上方任意数据包查看详情").color(Palette::TEXT_DIM));
-                    }
-                });
+                            ScrollArea::both()
+                                .id_salt("packet_tree_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    if let Some(err) = &self.detail_error {
+                                        ui.label(RichText::new(err).color(t.err));
+                                    } else if let Some(ref d) = detail {
+                                        for layer in &d.layers {
+                                            egui::CollapsingHeader::new(
+                                                RichText::new(&layer.name)
+                                                    .strong()
+                                                    .size(12.5)
+                                                    .color(t.primary),
+                                            )
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                for (k, v) in &layer.fields {
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("{k}:"))
+                                                                .monospace()
+                                                                .size(11.6)
+                                                                .color(t.text_secondary),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(v)
+                                                                .monospace()
+                                                                .size(11.6)
+                                                                .color(t.text_primary),
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
 
-            // Right: Hex / ASCII
-            cols[1].horizontal(|ui| {
-                ui.strong(RichText::new("Hex / ASCII 原始字节").color(Palette::TEXT_MUTED));
-                if let Some(ref d) = detail {
-                    ui.label(
-                        RichText::new(format!("共 {} 字节", d.raw.len()))
-                            .small()
-                            .color(Palette::TEXT_DIM),
+                                        if let Some(tree) = &self.tshark_tree_text {
+                                            ui.add_space(6.0);
+                                            egui::CollapsingHeader::new(
+                                                RichText::new("tshark -V 完整协议树")
+                                                    .strong()
+                                                    .color(t.ok),
+                                            )
+                                            .default_open(true)
+                                            .show(ui, |ui| {
+                                                let mut s = tree.as_str();
+                                                ui.add(
+                                                    egui::TextEdit::multiline(&mut s)
+                                                        .font(egui::TextStyle::Monospace)
+                                                        .desired_width(f32::INFINITY)
+                                                        .frame(Frame::NONE),
+                                                );
+                                            });
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("点击上方任意数据包查看分层解析")
+                                                .color(t.text_muted),
+                                        );
+                                    }
+                                });
+                        },
                     );
-                }
-            });
-            cols[1].separator();
-            if let Some(ref d) = detail {
-                egui::Frame::new().show(&mut cols[1], |ui| {
-                    ui.set_max_height((bottom_height - 28.0).max(80.0));
-                    show_hex_view(ui, &d.raw, 64 * 1024);
                 });
-            } else {
-                cols[1].label(RichText::new("未选中数据包").color(Palette::TEXT_DIM));
+
+            // Vertical draggable splitter
+            let (v_rect, v_resp) =
+                ui.allocate_exact_size(vec2(v_splitter_w, bottom_h), egui::Sense::drag());
+            if v_resp.hovered() || v_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
+            if v_resp.dragged() && total_w > 480.0 {
+                let delta = v_resp.drag_delta().x / (total_w - v_splitter_w);
+                self.detail_split_ratio = (self.detail_split_ratio + delta).clamp(0.25, 0.72);
+            }
+            let v_grip = if v_resp.hovered() || v_resp.dragged() {
+                t.primary
+            } else {
+                t.border_strong
+            };
+            ui.painter().rect_filled(
+                egui::Rect::from_center_size(v_rect.center(), vec2(3.0, 38.0)),
+                CornerRadius::same(2),
+                v_grip,
+            );
+
+            // Bottom-right: Hex / ASCII card (explicit vertical layout!)
+            Frame::new()
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(t.shadow_card)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2((right_w - 26.0).max(160.0), (bottom_h - 18.0).max(80.0)),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("原始字节（Hex / ASCII）")
+                                        .strong()
+                                        .size(12.5)
+                                        .color(t.text_primary),
+                                );
+                                if let Some(ref d) = detail {
+                                    ui.label(
+                                        RichText::new(format!("{} 字节", d.raw.len()))
+                                            .size(11.5)
+                                            .color(t.text_muted),
+                                    );
+                                }
+                            });
+                            ui.separator();
+
+                            if let Some(ref d) = detail {
+                                show_hex_view(ui, &d.raw, 64 * 1024, &t, "pkt_hex_scroll");
+                            } else {
+                                ui.label(RichText::new("未选中数据包").color(t.text_muted));
+                            }
+                        },
+                    );
+                });
         });
     }
 
@@ -1169,51 +1781,76 @@ impl FutilewireApp {
             self.show_empty_state(ui);
             return;
         }
+        let t = self.tokens;
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("流 ID：").color(Palette::TEXT_MUTED));
-            let resp = ui.add(
-                egui::TextEdit::singleline(&mut self.stream_id_input)
-                    .desired_width(90.0)
-                    .font(egui::TextStyle::Monospace),
-            );
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("加载流").clicked() || enter)
-                && let Ok(id) = self.stream_id_input.trim().parse::<u32>()
-            {
-                self.open_stream(id);
-            }
-            ui.separator();
-            ui.selectable_value(&mut self.stream_mode, StreamViewMode::Text, "文本视图");
-            ui.selectable_value(&mut self.stream_mode, StreamViewMode::Hex, "Hex 视图");
+        Frame::new()
+            .fill(t.bg_panel)
+            .stroke(Stroke::new(1.0, t.border))
+            .corner_radius(CornerRadius::same(8))
+            .shadow(t.shadow_card)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("流 ID").color(t.text_secondary));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.stream_id_input)
+                            .desired_width(84.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui
+                        .add(
+                            egui::Button::new(RichText::new("加载流").color(t.primary_text).size(12.5))
+                                .fill(t.primary)
+                                .stroke(Stroke::NONE)
+                                .min_size(vec2(64.0, 26.0)),
+                        )
+                        .clicked()
+                        || enter)
+                        && let Ok(id) = self.stream_id_input.trim().parse::<u32>()
+                    {
+                        self.open_stream(id);
+                    }
+                    ui.separator();
+                    ui.selectable_value(&mut self.stream_mode, StreamViewMode::Text, "文本视图");
+                    ui.selectable_value(&mut self.stream_mode, StreamViewMode::Hex, "Hex 视图");
 
-            if let Some(s) = &self.active_stream
-                && s.truncated
-            {
-                ui.label(
-                    RichText::new("⚠ 已达单流重组上限，载荷已截断")
-                        .small()
-                        .color(Palette::WARN),
-                );
-            }
-        });
-        ui.separator();
+                    if let Some(s) = &self.active_stream
+                        && s.truncated
+                    {
+                        ui.label(
+                            RichText::new("已达单流重组上限，载荷已截断")
+                                .size(12.0)
+                                .color(t.warn),
+                        );
+                    }
+                });
+            });
+
+        ui.add_space(8.0);
 
         if let Some(err) = &self.stream_error {
-            ui.label(RichText::new(err).color(Palette::ERR));
+            ui.label(RichText::new(err).color(t.err));
             return;
         }
 
         let Some(stream) = self.active_stream.clone() else {
-            ui.label(
-                RichText::new("输入流 ID，或在「包与会话」/「总览」中点击流链接查看重组内容。")
-                    .color(Palette::TEXT_DIM),
-            );
+            Self::card_frame(&t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "输入流 ID 加载内容，或在「总览与线索」「包与会话」中双击任意会话行直接跳转。",
+                    )
+                    .color(t.text_secondary),
+                );
+            });
             return;
         };
 
         if stream.segments.is_empty() {
-            ui.label(RichText::new("该流没有可显示的应用层载荷。").color(Palette::TEXT_DIM));
+            Self::card_frame(&t).show(ui, |ui| {
+                ui.label(RichText::new("该流没有可显示的应用层载荷。").color(t.text_muted));
+            });
             return;
         }
 
@@ -1222,26 +1859,29 @@ impl FutilewireApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for (i, seg) in stream.segments.iter().enumerate() {
-                    let (dir, color, bg) = if seg.is_b2a {
-                        ("B → A", Color32::from_rgb(96, 214, 152), Color32::from_rgb(20, 36, 30))
+                    let (dir, fg, bg) = if seg.is_b2a {
+                        ("B → A（响应）", t.stream_b_fg, t.stream_b_bg)
                     } else {
-                        ("A → B", Palette::ACCENT, Color32::from_rgb(20, 31, 44))
+                        ("A → B（请求）", t.stream_a_fg, t.stream_a_bg)
                     };
-                    egui::Frame::new()
+                    Frame::new()
                         .fill(bg)
-                        .stroke(egui::Stroke::new(1.0, Palette::BORDER))
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "片段 #{i} · {dir} · {} 字节",
+                                    "片段 #{}  |  {}  |  {} 字节",
+                                    i,
+                                    dir,
                                     seg.data.len()
                                 ))
-                                .small()
+                                .size(11.5)
                                 .strong()
-                                .color(color),
+                                .color(fg),
                             );
+                            ui.add_space(4.0);
                             match self.stream_mode {
                                 StreamViewMode::Text => {
                                     let text = String::from_utf8_lossy(&seg.data);
@@ -1249,16 +1889,23 @@ impl FutilewireApp {
                                     ui.add(
                                         egui::TextEdit::multiline(&mut s)
                                             .font(egui::TextStyle::Monospace)
+                                            .text_color(t.text_primary)
                                             .desired_width(f32::INFINITY)
-                                            .frame(egui::Frame::NONE),
+                                            .frame(Frame::NONE),
                                     );
                                 }
                                 StreamViewMode::Hex => {
-                                    show_hex_view(ui, &seg.data, 32 * 1024);
+                                    show_hex_view(
+                                        ui,
+                                        &seg.data,
+                                        32 * 1024,
+                                        &t,
+                                        &format!("stream_hex_{i}"),
+                                    );
                                 }
                             }
                         });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
             });
     }
@@ -1269,16 +1916,15 @@ impl eframe::App for FutilewireApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
         self.handle_dropped_files(&ctx);
-        self.show_top_bar(ui);
+
+        self.show_sidebar(ui);
+        self.show_header_bar(ui);
         self.show_status_bar(ui);
         self.show_tshark_dialog(&ctx);
 
+        let bg_app = self.tokens.bg_app;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(Palette::BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(10, 8)),
-            )
+            .frame(Frame::new().fill(bg_app).inner_margin(Margin::symmetric(14, 12)))
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Overview => self.show_overview(ui),
                 ActiveTab::Packets => self.show_packets_view(ui),
