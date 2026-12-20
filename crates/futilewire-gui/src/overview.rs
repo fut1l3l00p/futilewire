@@ -1,0 +1,1337 @@
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, pos2, vec2};
+use futilewire_core::{CaptureIndex, NO_STREAM, TransportProto, proto};
+
+use crate::theme::ThemeTokens;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StatsSubTab {
+    Endpoints,
+    Conversations,
+    Ports,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EndpointSort {
+    Bytes,
+    Packets,
+    TxBytes,
+    RxBytes,
+    Ratio,
+    Flows,
+    Peers,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConvSort {
+    WireBytes,
+    Packets,
+    A2b,
+    B2a,
+    Duration,
+    Id,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PortSort {
+    Bytes,
+    Packets,
+    Streams,
+    Port,
+}
+
+#[derive(Clone)]
+pub struct HierarchyRow {
+    pub depth: usize,
+    pub label: &'static str,
+    pub badge_key: &'static str,
+    pub filter_expr: &'static str,
+    pub packets: u64,
+    pub bytes: u64,
+    pub pkt_pct: f32,
+    pub byte_pct: f32,
+}
+
+#[derive(Clone)]
+pub struct EndpointRow {
+    pub ip_str: String,
+    pub is_private: bool,
+    pub packets: u64,
+    pub total_bytes: u64,
+    pub byte_pct: f32,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_rx_ratio: f32,
+    pub flow_count: u32,
+    pub peer_count: u32,
+}
+
+#[derive(Clone)]
+pub struct ConvRow {
+    pub id: u32,
+    pub proto_label: String,
+    pub app_proto: Option<String>,
+    pub src: String,
+    pub dst: String,
+    pub packets: u32,
+    pub wire_bytes: u64,
+    pub a2b_payload: u64,
+    pub b2a_payload: u64,
+    pub byte_pct: f32,
+    pub duration_ms: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone)]
+pub struct PortRow {
+    pub port: u16,
+    pub transport: &'static str,
+    pub guess_service: &'static str,
+    pub stream_count: u32,
+    pub packets: u64,
+    pub bytes: u64,
+    pub byte_pct: f32,
+}
+
+#[derive(Clone)]
+pub struct LengthBucket {
+    pub label: &'static str,
+    pub packets: u64,
+    pub bytes: u64,
+    pub pkt_pct: f32,
+    pub byte_pct: f32,
+}
+
+#[derive(Clone)]
+pub struct TimelineBin {
+    pub start_s: f64,
+    pub end_s: f64,
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+/// All Overview / Wireshark Statistics aggregates computed once per capture load.
+#[derive(Clone, Default)]
+pub struct OverviewStats {
+    pub total_wire_bytes: u64,
+    pub total_packets: u64,
+    pub avg_packet_len: f64,
+    pub pps: f64,
+    pub bps: f64,
+    pub unique_ips: usize,
+    pub hierarchy: Vec<HierarchyRow>,
+    pub endpoints: Vec<EndpointRow>,
+    pub conversations: Vec<ConvRow>,
+    pub ports: Vec<PortRow>,
+    pub length_buckets: Vec<LengthBucket>,
+    pub timeline: Vec<TimelineBin>,
+    pub max_bin_packets: u64,
+    pub max_bin_bytes: u64,
+}
+
+#[derive(Clone)]
+pub enum OverviewAction {
+    ApplyFilter(String),
+    FollowStream(u32),
+    GoToPackets,
+}
+
+impl OverviewStats {
+    pub fn compute(index: &CaptureIndex) -> Self {
+        let total_packets = index.packets.len() as u64;
+        let mut total_wire_bytes = 0u64;
+
+        // Hierarchy counters: (packets, wire_bytes)
+        let mut eth_c = (0u64, 0u64);
+        let mut usb_c = (0u64, 0u64);
+        let mut wifi_c = (0u64, 0u64);
+        let mut bt_c = (0u64, 0u64);
+        let mut ipv4_c = (0u64, 0u64);
+        let mut ipv6_c = (0u64, 0u64);
+        let mut arp_c = (0u64, 0u64);
+        let mut tcp_c = (0u64, 0u64);
+        let mut udp_c = (0u64, 0u64);
+        let mut icmp_c = (0u64, 0u64);
+        let mut http_c = (0u64, 0u64);
+        let mut tls_c = (0u64, 0u64);
+        let mut dns_c = (0u64, 0u64);
+        let mut ftp_c = (0u64, 0u64);
+        let mut smtp_c = (0u64, 0u64);
+
+        let mut len_counts = [(0u64, 0u64); 7];
+        const LEN_LABELS: [&str; 7] = [
+            "0–63 B",
+            "64–127 B",
+            "128–255 B",
+            "256–511 B",
+            "512–1023 B",
+            "1024–1514 B",
+            "1515+ B",
+        ];
+
+        const BINS: usize = 60;
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        for rec in &index.packets {
+            min_ts = min_ts.min(rec.ts_rel_us);
+            max_ts = max_ts.max(rec.ts_rel_us);
+        }
+        let span_us = if total_packets > 0 && max_ts > min_ts {
+            max_ts - min_ts
+        } else {
+            1_000_000
+        };
+        let mut timeline: Vec<TimelineBin> = (0..BINS)
+            .map(|i| {
+                let s = (span_us as f64 * (i as f64 / BINS as f64)) / 1_000_000.0;
+                let e = (span_us as f64 * ((i + 1) as f64 / BINS as f64)) / 1_000_000.0;
+                TimelineBin {
+                    start_s: s,
+                    end_s: e,
+                    packets: 0,
+                    bytes: 0,
+                }
+            })
+            .collect();
+
+        // Stream wire byte accumulator & per-endpoint accumulator
+        let mut stream_wire_bytes: Vec<u64> = vec![0; index.streams.len()];
+        let mut stream_id_to_pos: HashMap<u32, usize> = HashMap::with_capacity(index.streams.len());
+        for (pos, s) in index.streams.iter().enumerate() {
+            stream_id_to_pos.insert(s.id, pos);
+        }
+
+        #[derive(Default)]
+        struct EpAcc {
+            tx_pkts: u64,
+            tx_bytes: u64,
+            rx_pkts: u64,
+            rx_bytes: u64,
+            flows: HashSet<u32>,
+            peers: HashSet<IpAddr>,
+        }
+        let mut ep_map: HashMap<IpAddr, EpAcc> = HashMap::new();
+
+        for (idx, rec) in index.packets.iter().enumerate() {
+            let b = rec.origlen as u64;
+            total_wire_bytes += b;
+
+            let f = rec.proto_flags;
+            if matches!(rec.link_type, 189 | 220 | 249) {
+                usb_c.0 += 1;
+                usb_c.1 += b;
+            } else if f & proto::WIRELESS_80211 != 0 || matches!(rec.link_type, 105 | 127) {
+                wifi_c.0 += 1;
+                wifi_c.1 += b;
+            } else if f & proto::BLUETOOTH != 0 || matches!(rec.link_type, 201 | 254) {
+                bt_c.0 += 1;
+                bt_c.1 += b;
+            } else {
+                eth_c.0 += 1;
+                eth_c.1 += b;
+            }
+
+            if f & proto::IPV4 != 0 {
+                ipv4_c.0 += 1;
+                ipv4_c.1 += b;
+            }
+            if f & proto::IPV6 != 0 {
+                ipv6_c.0 += 1;
+                ipv6_c.1 += b;
+            }
+            if f & proto::ARP != 0 {
+                arp_c.0 += 1;
+                arp_c.1 += b;
+            }
+            if f & proto::TCP != 0 {
+                tcp_c.0 += 1;
+                tcp_c.1 += b;
+            }
+            if f & proto::UDP != 0 {
+                udp_c.0 += 1;
+                udp_c.1 += b;
+            }
+            if f & proto::ICMP != 0 {
+                icmp_c.0 += 1;
+                icmp_c.1 += b;
+            }
+            if f & proto::HTTP != 0 {
+                http_c.0 += 1;
+                http_c.1 += b;
+            }
+            if f & proto::TLS != 0 {
+                tls_c.0 += 1;
+                tls_c.1 += b;
+            }
+            if f & proto::DNS != 0 {
+                dns_c.0 += 1;
+                dns_c.1 += b;
+            }
+            if f & proto::FTP != 0 {
+                ftp_c.0 += 1;
+                ftp_c.1 += b;
+            }
+            if f & proto::SMTP != 0 {
+                smtp_c.0 += 1;
+                smtp_c.1 += b;
+            }
+
+            let bucket = match rec.origlen {
+                0..=63 => 0,
+                64..=127 => 1,
+                128..=255 => 2,
+                256..=511 => 3,
+                512..=1023 => 4,
+                1024..=1514 => 5,
+                _ => 6,
+            };
+            len_counts[bucket].0 += 1;
+            len_counts[bucket].1 += b;
+
+            let bin_idx = if total_packets > 0 && max_ts > min_ts {
+                let rel = (rec.ts_rel_us - min_ts) as f64 / span_us as f64;
+                ((rel * BINS as f64) as usize).min(BINS - 1)
+            } else {
+                0
+            };
+            timeline[bin_idx].packets += 1;
+            timeline[bin_idx].bytes += b;
+
+            if rec.stream_id != NO_STREAM
+                && let Some(&pos) = stream_id_to_pos.get(&rec.stream_id)
+            {
+                stream_wire_bytes[pos] += b;
+                let s = &index.streams[pos];
+                let is_b2a = index.packet_is_b2a_fast(idx);
+                let (src, dst) = if is_b2a {
+                    (s.dst_ip, s.src_ip)
+                } else {
+                    (s.src_ip, s.dst_ip)
+                };
+                let src_acc = ep_map.entry(src).or_default();
+                src_acc.tx_pkts += 1;
+                src_acc.tx_bytes += b;
+                src_acc.flows.insert(s.id);
+                src_acc.peers.insert(dst);
+
+                let dst_acc = ep_map.entry(dst).or_default();
+                dst_acc.rx_pkts += 1;
+                dst_acc.rx_bytes += b;
+                dst_acc.flows.insert(s.id);
+                dst_acc.peers.insert(src);
+            }
+        }
+
+        let tot_p = total_packets.max(1) as f32;
+        let tot_b = total_wire_bytes.max(1) as f32;
+
+        let mut hierarchy = Vec::with_capacity(16);
+        let push_h = |vec: &mut Vec<HierarchyRow>,
+                      depth: usize,
+                      label: &'static str,
+                      badge_key: &'static str,
+                      filter_expr: &'static str,
+                      c: (u64, u64)| {
+            if c.0 > 0 {
+                vec.push(HierarchyRow {
+                    depth,
+                    label,
+                    badge_key,
+                    filter_expr,
+                    packets: c.0,
+                    bytes: c.1,
+                    pkt_pct: c.0 as f32 / tot_p * 100.0,
+                    byte_pct: c.1 as f32 / tot_b * 100.0,
+                });
+            }
+        };
+
+        push_h(&mut hierarchy, 0, "Frame", "Frame", "", (total_packets, total_wire_bytes));
+        push_h(&mut hierarchy, 1, "Ethernet / IP 链路", "TCP", "", eth_c);
+        push_h(&mut hierarchy, 1, "USB 捕获", "USB", "", usb_c);
+        push_h(&mut hierarchy, 1, "IEEE 802.11", "802.11", "", wifi_c);
+        push_h(&mut hierarchy, 1, "Bluetooth HCI", "Bluetooth", "", bt_c);
+        push_h(&mut hierarchy, 2, "IPv4", "IPv4", "ip.addr != 0.0.0.0", ipv4_c);
+        push_h(&mut hierarchy, 2, "IPv6", "IPv6", "", ipv6_c);
+        push_h(&mut hierarchy, 2, "ARP", "ARP", "arp", arp_c);
+        push_h(&mut hierarchy, 3, "TCP", "TCP", "tcp", tcp_c);
+        push_h(&mut hierarchy, 4, "HTTP", "HTTP", "http", http_c);
+        push_h(&mut hierarchy, 4, "TLS", "TLS", "tls", tls_c);
+        push_h(&mut hierarchy, 4, "FTP", "FTP", "ftp", ftp_c);
+        push_h(&mut hierarchy, 4, "SMTP", "SMTP", "smtp", smtp_c);
+        push_h(&mut hierarchy, 3, "UDP", "UDP", "udp", udp_c);
+        push_h(&mut hierarchy, 4, "DNS", "DNS", "dns", dns_c);
+        push_h(&mut hierarchy, 3, "ICMP", "ICMP", "icmp", icmp_c);
+
+        // Endpoints table
+        let mut endpoints: Vec<EndpointRow> = ep_map
+            .into_iter()
+            .map(|(ip, acc)| {
+                let packets = acc.tx_pkts + acc.rx_pkts;
+                let total_bytes = acc.tx_bytes + acc.rx_bytes;
+                let ratio = if acc.rx_bytes > 0 {
+                    acc.tx_bytes as f32 / acc.rx_bytes as f32
+                } else if acc.tx_bytes > 0 {
+                    f32::INFINITY
+                } else {
+                    0.0
+                };
+                EndpointRow {
+                    ip_str: ip.to_string(),
+                    is_private: is_private_ip(ip),
+                    packets,
+                    total_bytes,
+                    byte_pct: total_bytes as f32 / tot_b * 100.0,
+                    tx_packets: acc.tx_pkts,
+                    tx_bytes: acc.tx_bytes,
+                    rx_packets: acc.rx_pkts,
+                    rx_bytes: acc.rx_bytes,
+                    tx_rx_ratio: ratio,
+                    flow_count: acc.flows.len() as u32,
+                    peer_count: acc.peers.len() as u32,
+                }
+            })
+            .collect();
+        endpoints.sort_by_key(|e| std::cmp::Reverse(e.total_bytes));
+
+        // Conversations table + Top Ports accumulator
+        let mut port_map: HashMap<(&'static str, u16), (u32, u64, u64)> = HashMap::new();
+        let mut conversations = Vec::with_capacity(index.streams.len());
+
+        for (pos, s) in index.streams.iter().enumerate() {
+            let wire_bytes = stream_wire_bytes[pos];
+            let first_ts = index
+                .packets
+                .get(s.first_pkt as usize)
+                .map(|p| p.ts_rel_us)
+                .unwrap_or(0);
+            let last_ts = index
+                .packets
+                .get(s.last_pkt as usize)
+                .map(|p| p.ts_rel_us)
+                .unwrap_or(first_ts);
+            let duration_ms = (last_ts.saturating_sub(first_ts).max(0) as u64) / 1000;
+
+            let trans_str = match s.proto {
+                TransportProto::Tcp => "TCP",
+                TransportProto::Udp => "UDP",
+                TransportProto::Icmp => "ICMP",
+                TransportProto::Other(_) => "Other",
+            };
+            let proto_label = s
+                .app_proto
+                .clone()
+                .unwrap_or_else(|| trans_str.to_string());
+            let src = if s.src_port != 0 {
+                format!("{}:{}", s.src_ip, s.src_port)
+            } else {
+                s.src_ip.to_string()
+            };
+            let dst = if s.dst_port != 0 {
+                format!("{}:{}", s.dst_ip, s.dst_port)
+            } else {
+                s.dst_ip.to_string()
+            };
+
+            conversations.push(ConvRow {
+                id: s.id,
+                proto_label,
+                app_proto: s.app_proto.clone(),
+                src,
+                dst,
+                packets: s.packet_count,
+                wire_bytes,
+                a2b_payload: s.bytes_a2b,
+                b2a_payload: s.bytes_b2a,
+                byte_pct: wire_bytes as f32 / tot_b * 100.0,
+                duration_ms,
+                truncated: s.truncated,
+            });
+
+            if matches!(s.proto, TransportProto::Tcp | TransportProto::Udp) {
+                // Pick the service port (lower port heuristic matches Wireshark analyst habits)
+                let svc_port = if s.dst_port > 0 && (s.src_port == 0 || s.dst_port <= s.src_port) {
+                    s.dst_port
+                } else {
+                    s.src_port
+                };
+                if svc_port > 0 {
+                    let entry = port_map.entry((trans_str, svc_port)).or_insert((0, 0, 0));
+                    entry.0 += 1;
+                    entry.1 += s.packet_count as u64;
+                    entry.2 += wire_bytes;
+                }
+            }
+        }
+        conversations.sort_by_key(|c| std::cmp::Reverse(c.wire_bytes));
+
+        let mut ports: Vec<PortRow> = port_map
+            .into_iter()
+            .map(|((transport, port), (stream_count, packets, bytes))| PortRow {
+                port,
+                transport,
+                guess_service: well_known_service(port),
+                stream_count,
+                packets,
+                bytes,
+                byte_pct: bytes as f32 / tot_b * 100.0,
+            })
+            .collect();
+        ports.sort_by_key(|p| std::cmp::Reverse(p.bytes));
+
+        let length_buckets: Vec<LengthBucket> = len_counts
+            .iter()
+            .enumerate()
+            .map(|(i, &(packets, bytes))| LengthBucket {
+                label: LEN_LABELS[i],
+                packets,
+                bytes,
+                pkt_pct: packets as f32 / tot_p * 100.0,
+                byte_pct: bytes as f32 / tot_b * 100.0,
+            })
+            .collect();
+
+        let max_bin_packets = timeline.iter().map(|b| b.packets).max().unwrap_or(1).max(1);
+        let max_bin_bytes = timeline.iter().map(|b| b.bytes).max().unwrap_or(1).max(1);
+        let dur_s = (index.stats.duration_ms as f64 / 1000.0).max(0.001);
+
+        Self {
+            total_wire_bytes,
+            total_packets,
+            avg_packet_len: if total_packets > 0 {
+                total_wire_bytes as f64 / total_packets as f64
+            } else {
+                0.0
+            },
+            pps: total_packets as f64 / dur_s,
+            bps: total_wire_bytes as f64 * 8.0 / dur_s,
+            unique_ips: endpoints.len(),
+            hierarchy,
+            endpoints,
+            conversations,
+            ports,
+            length_buckets,
+            timeline,
+            max_bin_packets,
+            max_bin_bytes,
+        }
+    }
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+    }
+}
+
+fn well_known_service(port: u16) -> &'static str {
+    match port {
+        20 | 21 => "FTP",
+        22 => "SSH",
+        23 => "Telnet",
+        25 | 465 | 587 => "SMTP",
+        53 => "DNS",
+        67 | 68 => "DHCP",
+        80 | 8080 | 8000 => "HTTP",
+        110 => "POP3",
+        123 => "NTP",
+        143 => "IMAP",
+        161 | 162 => "SNMP",
+        389 => "LDAP",
+        443 | 8443 => "HTTPS/TLS",
+        445 => "SMB",
+        1433 => "MSSQL",
+        3306 => "MySQL",
+        3389 => "RDP",
+        5432 => "PostgreSQL",
+        6379 => "Redis",
+        _ => "—",
+    }
+}
+
+pub struct OverviewUiState {
+    pub stats_tab: StatsSubTab,
+    pub timeline_by_bytes: bool,
+    pub search: String,
+    pub ep_sort: EndpointSort,
+    pub ep_desc: bool,
+    pub conv_sort: ConvSort,
+    pub conv_desc: bool,
+    pub port_sort: PortSort,
+    pub port_desc: bool,
+}
+
+impl Default for OverviewUiState {
+    fn default() -> Self {
+        Self {
+            stats_tab: StatsSubTab::Endpoints,
+            timeline_by_bytes: true,
+            search: String::new(),
+            ep_sort: EndpointSort::Bytes,
+            ep_desc: true,
+            conv_sort: ConvSort::WireBytes,
+            conv_desc: true,
+            port_sort: PortSort::Bytes,
+            port_desc: true,
+        }
+    }
+}
+
+fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_bps(bps: f64) -> String {
+    if bps >= 1_000_000_000.0 {
+        format!("{:.2} Gbps", bps / 1_000_000_000.0)
+    } else if bps >= 1_000_000.0 {
+        format!("{:.2} Mbps", bps / 1_000_000.0)
+    } else if bps >= 1_000.0 {
+        format!("{:.1} kbps", bps / 1_000.0)
+    } else {
+        format!("{:.0} bps", bps)
+    }
+}
+
+fn card_frame(t: &ThemeTokens) -> Frame {
+    Frame::new()
+        .fill(t.bg_panel)
+        .stroke(Stroke::new(1.0, t.border))
+        .corner_radius(CornerRadius::same(8))
+        .shadow(t.shadow_card)
+        .inner_margin(Margin::symmetric(14, 11))
+}
+
+fn kpi_card(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    title: &str,
+    value: String,
+    subtitle: String,
+    accent: Color32,
+) {
+    let avail = ui.available_width();
+    card_frame(t).show(ui, |ui| {
+        ui.set_min_width((avail - 30.0).max(110.0));
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(RichText::new(title).size(11.5).color(t.text_secondary));
+            ui.label(RichText::new(value).size(22.0).strong().color(accent));
+            ui.label(RichText::new(subtitle).size(11.0).color(t.text_muted));
+        });
+    });
+}
+
+fn sort_header_btn<T: Copy + Eq>(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    label: &str,
+    key: T,
+    cur: &mut T,
+    desc: &mut bool,
+) {
+    let active = *cur == key;
+    let text = if active {
+        if *desc {
+            format!("{label} ▼")
+        } else {
+            format!("{label} ▲")
+        }
+    } else {
+        label.to_string()
+    };
+    let resp = ui.add(
+        egui::Label::new(
+            RichText::new(text)
+                .size(11.5)
+                .strong()
+                .color(if active { t.primary } else { t.text_secondary }),
+        )
+        .sense(egui::Sense::click()),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        if active {
+            *desc = !*desc;
+        } else {
+            *cur = key;
+            *desc = true;
+        }
+    }
+}
+
+pub fn show_overview_dashboard(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    cap: &CaptureIndex,
+    stats: &OverviewStats,
+    state: &mut OverviewUiState,
+) -> Option<OverviewAction> {
+    let mut action = None;
+
+    ScrollArea::vertical()
+        .id_salt("overview_dashboard_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let full_w = ui.available_width().max(640.0);
+
+            // Row 1: 5 balanced vertically-stacked KPI cards filling 100% width via columns
+            ui.columns(5, |cols| {
+                kpi_card(
+                    &mut cols[0],
+                    t,
+                    "抓包体积",
+                    fmt_bytes(cap.stats.file_size),
+                    format!("格式 {:?} · 均包长 {:.0} B", cap.format, stats.avg_packet_len),
+                    t.text_primary,
+                );
+                kpi_card(
+                    &mut cols[1],
+                    t,
+                    "数据包与速率",
+                    format!("{}", stats.total_packets),
+                    format!("{:.1} 包/s · {}", stats.pps, fmt_bps(stats.bps)),
+                    t.primary,
+                );
+                kpi_card(
+                    &mut cols[2],
+                    t,
+                    "会话与端点",
+                    format!("{} 流", cap.streams.len()),
+                    format!("{} 个 IP · {} 端口", stats.unique_ips, stats.ports.len()),
+                    t.ok,
+                );
+                kpi_card(
+                    &mut cols[3],
+                    t,
+                    "持续时长",
+                    format!("{:.2} s", cap.stats.duration_ms as f64 / 1000.0),
+                    format!("线速总字节 {}", fmt_bytes(stats.total_wire_bytes)),
+                    t.text_primary,
+                );
+                let anom = cap.stats.malformed_count
+                    + cap.stats.truncated_count
+                    + cap.stats.fragment_drops;
+                kpi_card(
+                    &mut cols[4],
+                    t,
+                    "异常与密钥",
+                    format!("{anom}"),
+                    format!(
+                        "畸 {} · 截 {} · DSB {}",
+                        cap.stats.malformed_count, cap.stats.truncated_count, cap.stats.dsb_count
+                    ),
+                    if anom > 0 { t.warn } else { t.text_secondary },
+                );
+            });
+
+            if cap.stats.has_wireless || cap.stats.has_bluetooth {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(t.ok_bg)
+                    .stroke(Stroke::new(1.0, t.ok))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "检测到无线链路层特征：802.11 = {}，Bluetooth = {}（无线专项面板将在 M4 开放）",
+                                cap.stats.has_wireless, cap.stats.has_bluetooth
+                            ))
+                            .color(t.text_primary)
+                            .size(12.0),
+                        );
+                    });
+            }
+
+            ui.add_space(10.0);
+
+            // Row 2: Left = Protocol Hierarchy (Packets % + Bytes %), Right = Timeline + Packet Lengths
+            let row2_gap = 10.0;
+            let left_w = (full_w - row2_gap) * 0.52;
+            let right_w = full_w - row2_gap - left_w;
+            let row2_h = 294.0;
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = row2_gap;
+
+                // Left: Wireshark-style Protocol Hierarchy (locked Grid columns)
+                card_frame(t).show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2((left_w - 28.0).max(260.0), row2_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("协议分级统计（包数 & 字节双维）")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("点击协议跳转过滤")
+                                            .size(11.0)
+                                            .color(t.text_muted),
+                                    );
+                                });
+                            });
+                            ui.separator();
+
+                            ScrollArea::vertical()
+                                .id_salt("hierarchy_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    egui::Grid::new("proto_hierarchy_grid")
+                                        .striped(true)
+                                        .num_columns(6)
+                                        .spacing([12.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for h in ["协议层", "包数", "包占比", "字节", "字节占比", "包(上) / 字节(下)"] {
+                                                ui.label(
+                                                    RichText::new(h)
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(t.text_muted),
+                                                );
+                                            }
+                                            ui.end_row();
+
+                                            for row in &stats.hierarchy {
+                                                let fg = t.proto_badge_fg(row.badge_key);
+                                                let clickable = !row.filter_expr.is_empty();
+
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    if row.depth > 0 {
+                                                        ui.add_space(row.depth as f32 * 11.0);
+                                                        ui.label(
+                                                            RichText::new("└")
+                                                                .size(10.5)
+                                                                .color(t.border_strong),
+                                                        );
+                                                    }
+                                                    let lbl = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(row.label)
+                                                                .size(11.6)
+                                                                .strong()
+                                                                .color(fg),
+                                                        )
+                                                        .sense(if clickable {
+                                                            egui::Sense::click()
+                                                        } else {
+                                                            egui::Sense::hover()
+                                                        }),
+                                                    );
+                                                    if clickable && lbl.hovered() {
+                                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                    }
+                                                    if clickable && lbl.clicked() {
+                                                        action = Some(OverviewAction::ApplyFilter(
+                                                            row.filter_expr.to_string(),
+                                                        ));
+                                                    }
+                                                });
+
+                                                ui.label(
+                                                    RichText::new(format!("{}", row.packets))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(t.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("{:>5.1}%", row.pkt_pct))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(t.text_secondary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(fmt_bytes(row.bytes))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(t.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("{:>5.1}%", row.byte_pct))
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(t.text_primary),
+                                                );
+
+                                                let bar_w = 108.0;
+                                                let (br, _) = ui.allocate_exact_size(
+                                                    vec2(bar_w, 12.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                let p_bg = egui::Rect::from_min_size(br.min, vec2(bar_w, 4.5));
+                                                let b_bg = egui::Rect::from_min_size(
+                                                    pos2(br.min.x, br.min.y + 7.0),
+                                                    vec2(bar_w, 4.5),
+                                                );
+                                                ui.painter().rect_filled(p_bg, CornerRadius::same(2), t.bg_elevated);
+                                                ui.painter().rect_filled(b_bg, CornerRadius::same(2), t.bg_elevated);
+
+                                                let pw = (bar_w * (row.pkt_pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+                                                let bw = (bar_w * (row.byte_pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(p_bg.min, vec2(pw, 4.5)),
+                                                    CornerRadius::same(2),
+                                                    fg,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    egui::Rect::from_min_size(b_bg.min, vec2(bw, 4.5)),
+                                                    CornerRadius::same(2),
+                                                    t.primary,
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        },
+                    );
+                });
+
+                // Right column: I/O Timeline Sparkline + Packet Length Distribution
+                card_frame(t).show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2((right_w - 28.0).max(240.0), row2_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            // Timeline header
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("流量时间轴（I/O 脉冲）")
+                                        .size(14.0)
+                                        .strong()
+                                        .color(t.text_primary),
+                                );
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.selectable_value(&mut state.timeline_by_bytes, false, "包数");
+                                    ui.selectable_value(&mut state.timeline_by_bytes, true, "字节");
+                                });
+                            });
+                            ui.add_space(4.0);
+
+                            // Interactive 60-bin bar chart
+                            let chart_w = ui.available_width().max(160.0);
+                            let chart_h = 88.0;
+                            let (chart_rect, chart_resp) =
+                                ui.allocate_exact_size(vec2(chart_w, chart_h), egui::Sense::hover());
+                            ui.painter().rect_filled(chart_rect, CornerRadius::same(6), t.bg_elevated);
+
+                            let bin_count = stats.timeline.len().max(1);
+                            let step = chart_w / bin_count as f32;
+                            let gap_x = 1.2f32.min(step * 0.25);
+                            let bar_w = (step - gap_x).max(1.0);
+                            let max_val = if state.timeline_by_bytes {
+                                stats.max_bin_bytes as f32
+                            } else {
+                                stats.max_bin_packets as f32
+                            };
+
+                            let hover_pos = chart_resp.hover_pos();
+                            let mut hovered_bin = None;
+                            for (i, bin) in stats.timeline.iter().enumerate() {
+                                let val = if state.timeline_by_bytes {
+                                    bin.bytes as f32
+                                } else {
+                                    bin.packets as f32
+                                };
+                                let h_frac = (val / max_val).clamp(0.0, 1.0);
+                                let bh = if val > 0.0 {
+                                    (h_frac * (chart_h - 14.0)).max(3.0)
+                                } else {
+                                    0.0
+                                };
+                                let x0 = chart_rect.left() + i as f32 * step + gap_x * 0.5;
+                                let hit_rect = egui::Rect::from_min_max(
+                                    pos2(x0, chart_rect.top()),
+                                    pos2(x0 + bar_w, chart_rect.bottom()),
+                                );
+                                let is_hover = hover_pos.is_some_and(|p| hit_rect.contains(p));
+                                if is_hover {
+                                    hovered_bin = Some(bin);
+                                    ui.painter().rect_filled(hit_rect, 0.0, t.bg_selected);
+                                }
+                                if bh > 0.0 {
+                                    let rect = egui::Rect::from_min_max(
+                                        pos2(x0, chart_rect.bottom() - bh - 3.0),
+                                        pos2(x0 + bar_w, chart_rect.bottom() - 3.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(2),
+                                        if is_hover { t.ok } else { t.primary },
+                                    );
+                                }
+                            }
+                            if let Some(bin) = hovered_bin {
+                                chart_resp.on_hover_text(format!(
+                                    "{:.2}s – {:.2}s\n{} 包  |  {}",
+                                    bin.start_s,
+                                    bin.end_s,
+                                    bin.packets,
+                                    fmt_bytes(bin.bytes)
+                                ));
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("0.0s").size(10.5).color(t.text_muted));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.2}s  |  峰值 {}",
+                                            cap.stats.duration_ms as f64 / 1000.0,
+                                            if state.timeline_by_bytes {
+                                                fmt_bytes(stats.max_bin_bytes)
+                                            } else {
+                                                format!("{} 包", stats.max_bin_packets)
+                                            }
+                                        ))
+                                        .size(10.5)
+                                        .color(t.text_muted),
+                                    );
+                                });
+                            });
+
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("包长分布（Packet Lengths）")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(t.text_primary),
+                            );
+                            ui.add_space(3.0);
+
+                            egui::Grid::new("pkt_lengths_grid")
+                                .num_columns(3)
+                                .spacing([10.0, 4.0])
+                                .show(ui, |ui| {
+                                    for b in &stats.length_buckets {
+                                        ui.label(
+                                            RichText::new(b.label)
+                                                .monospace()
+                                                .size(10.8)
+                                                .color(t.text_secondary),
+                                        );
+                                        let bw = 180.0;
+                                        let (br, _) = ui.allocate_exact_size(vec2(bw, 9.0), egui::Sense::hover());
+                                        ui.painter().rect_filled(br, CornerRadius::same(4), t.bg_elevated);
+                                        if b.packets > 0 {
+                                            let fw = (bw * (b.pkt_pct / 100.0).clamp(0.0, 1.0)).max(2.0);
+                                            ui.painter().rect_filled(
+                                                egui::Rect::from_min_size(br.min, vec2(fw, 9.0)),
+                                                CornerRadius::same(4),
+                                                t.ok,
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:>5} ({:>4.1}%) · {:>8} ({:>3.0}%)",
+                                                b.packets,
+                                                b.pkt_pct,
+                                                fmt_bytes(b.bytes),
+                                                b.byte_pct
+                                            ))
+                                            .monospace()
+                                            .size(10.2)
+                                            .color(t.text_secondary),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        },
+                    );
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // Row 3: Wireshark Statistics Tabs — Endpoints / Conversations / Top Ports
+            card_frame(t).show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2((full_w - 28.0).max(560.0), 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(
+                                &mut state.stats_tab,
+                                StatsSubTab::Endpoints,
+                                format!("端点 Endpoints ({})", stats.endpoints.len()),
+                            );
+                            ui.selectable_value(
+                                &mut state.stats_tab,
+                                StatsSubTab::Conversations,
+                                format!("会话 Conversations ({})", stats.conversations.len()),
+                            );
+                            ui.selectable_value(
+                                &mut state.stats_tab,
+                                StatsSubTab::Ports,
+                                format!("端口分布 Ports ({})", stats.ports.len()),
+                            );
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("进入包列表").clicked() {
+                                    action = Some(OverviewAction::GoToPackets);
+                                }
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.search)
+                                        .hint_text("筛选 IP / 端口 / 协议...")
+                                        .desired_width(180.0),
+                                );
+                            });
+                        });
+                        ui.separator();
+
+                        let needle = state.search.trim().to_ascii_lowercase();
+                        ScrollArea::both()
+                            .id_salt("overview_stats_table")
+                            .max_height(320.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match state.stats_tab {
+                                StatsSubTab::Endpoints => {
+                                    let mut rows: Vec<&EndpointRow> = stats
+                                        .endpoints
+                                        .iter()
+                                        .filter(|e| {
+                                            needle.is_empty()
+                                                || e.ip_str.to_ascii_lowercase().contains(&needle)
+                                        })
+                                        .collect();
+                                    rows.sort_by(|a, b| {
+                                        let ord = match state.ep_sort {
+                                            EndpointSort::Bytes => a.total_bytes.cmp(&b.total_bytes),
+                                            EndpointSort::Packets => a.packets.cmp(&b.packets),
+                                            EndpointSort::TxBytes => a.tx_bytes.cmp(&b.tx_bytes),
+                                            EndpointSort::RxBytes => a.rx_bytes.cmp(&b.rx_bytes),
+                                            EndpointSort::Ratio => a
+                                                .tx_rx_ratio
+                                                .partial_cmp(&b.tx_rx_ratio)
+                                                .unwrap_or(std::cmp::Ordering::Equal),
+                                            EndpointSort::Flows => a.flow_count.cmp(&b.flow_count),
+                                            EndpointSort::Peers => a.peer_count.cmp(&b.peer_count),
+                                        };
+                                        if state.ep_desc { ord.reverse() } else { ord }
+                                    });
+                                    rows.truncate(120);
+
+                                    egui::Grid::new("ep_stats_grid")
+                                        .striped(true)
+                                        .num_columns(10)
+                                        .spacing([28.0, 5.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("IP 地址").size(11.5).strong().color(t.text_muted));
+                                            ui.label(RichText::new("范围").size(11.5).strong().color(t.text_muted));
+                                            sort_header_btn(ui, t, "包数", EndpointSort::Packets, &mut state.ep_sort, &mut state.ep_desc);
+                                            sort_header_btn(ui, t, "总字节", EndpointSort::Bytes, &mut state.ep_sort, &mut state.ep_desc);
+                                            ui.label(RichText::new("字节占比").size(11.5).strong().color(t.text_muted));
+                                            sort_header_btn(ui, t, "Tx 发送", EndpointSort::TxBytes, &mut state.ep_sort, &mut state.ep_desc);
+                                            sort_header_btn(ui, t, "Rx 接收", EndpointSort::RxBytes, &mut state.ep_sort, &mut state.ep_desc);
+                                            sort_header_btn(ui, t, "Tx/Rx 比", EndpointSort::Ratio, &mut state.ep_sort, &mut state.ep_desc);
+                                            sort_header_btn(ui, t, "流数", EndpointSort::Flows, &mut state.ep_sort, &mut state.ep_desc);
+                                            sort_header_btn(ui, t, "对端数", EndpointSort::Peers, &mut state.ep_sort, &mut state.ep_desc);
+                                            ui.end_row();
+
+                                            for e in rows {
+                                                if ui
+                                                    .link(RichText::new(&e.ip_str).monospace().size(11.8).color(t.primary))
+                                                    .on_hover_text("点击在包列表中过滤该 IP")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OverviewAction::ApplyFilter(format!(
+                                                        "ip.addr == {}",
+                                                        e.ip_str
+                                                    )));
+                                                }
+                                                let (tag, tc) = if e.is_private {
+                                                    ("内网", t.text_secondary)
+                                                } else {
+                                                    ("公网", t.warn)
+                                                };
+                                                ui.label(RichText::new(tag).size(11.0).color(tc));
+                                                ui.label(RichText::new(e.packets.to_string()).monospace().size(11.5));
+                                                ui.label(RichText::new(fmt_bytes(e.total_bytes)).monospace().size(11.5));
+                                                ui.label(RichText::new(format!("{:.1}%", e.byte_pct)).monospace().size(11.5).color(t.text_secondary));
+                                                ui.label(RichText::new(format!("{} ({})", fmt_bytes(e.tx_bytes), e.tx_packets)).monospace().size(11.2));
+                                                ui.label(RichText::new(format!("{} ({})", fmt_bytes(e.rx_bytes), e.rx_packets)).monospace().size(11.2));
+                                                let ratio_str = if e.tx_rx_ratio.is_infinite() {
+                                                    "∞".to_string()
+                                                } else {
+                                                    format!("{:.2}x", e.tx_rx_ratio)
+                                                };
+                                                let rc = if e.tx_rx_ratio > 3.0 && e.tx_bytes > 4096 {
+                                                    t.err
+                                                } else if e.tx_rx_ratio > 1.5 && e.tx_bytes > 4096 {
+                                                    t.warn
+                                                } else {
+                                                    t.text_secondary
+                                                };
+                                                ui.label(RichText::new(ratio_str).monospace().size(11.5).strong().color(rc));
+                                                ui.label(RichText::new(e.flow_count.to_string()).monospace().size(11.5));
+                                                ui.label(RichText::new(e.peer_count.to_string()).monospace().size(11.5));
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                                StatsSubTab::Conversations => {
+                                    let mut rows: Vec<&ConvRow> = stats
+                                        .conversations
+                                        .iter()
+                                        .filter(|c| {
+                                            needle.is_empty()
+                                                || c.src.to_ascii_lowercase().contains(&needle)
+                                                || c.dst.to_ascii_lowercase().contains(&needle)
+                                                || c.proto_label.to_ascii_lowercase().contains(&needle)
+                                        })
+                                        .collect();
+                                    rows.sort_by(|a, b| {
+                                        let ord = match state.conv_sort {
+                                            ConvSort::WireBytes => a.wire_bytes.cmp(&b.wire_bytes),
+                                            ConvSort::Packets => a.packets.cmp(&b.packets),
+                                            ConvSort::A2b => a.a2b_payload.cmp(&b.a2b_payload),
+                                            ConvSort::B2a => a.b2a_payload.cmp(&b.b2a_payload),
+                                            ConvSort::Duration => a.duration_ms.cmp(&b.duration_ms),
+                                            ConvSort::Id => a.id.cmp(&b.id),
+                                        };
+                                        if state.conv_desc { ord.reverse() } else { ord }
+                                    });
+                                    rows.truncate(150);
+
+                                    egui::Grid::new("conv_stats_grid")
+                                        .striped(true)
+                                        .num_columns(10)
+                                        .spacing([14.0, 5.0])
+                                        .show(ui, |ui| {
+                                            sort_header_btn(ui, t, "流 ID", ConvSort::Id, &mut state.conv_sort, &mut state.conv_desc);
+                                            ui.label(RichText::new("协议").size(11.5).strong().color(t.text_muted));
+                                            ui.label(RichText::new("端点 A").size(11.5).strong().color(t.text_muted));
+                                            ui.label(RichText::new("端点 B").size(11.5).strong().color(t.text_muted));
+                                            sort_header_btn(ui, t, "包数", ConvSort::Packets, &mut state.conv_sort, &mut state.conv_desc);
+                                            sort_header_btn(ui, t, "总字节", ConvSort::WireBytes, &mut state.conv_sort, &mut state.conv_desc);
+                                            ui.label(RichText::new("占比").size(11.5).strong().color(t.text_muted));
+                                            sort_header_btn(ui, t, "A→B 载荷", ConvSort::A2b, &mut state.conv_sort, &mut state.conv_desc);
+                                            sort_header_btn(ui, t, "B→A 载荷", ConvSort::B2a, &mut state.conv_sort, &mut state.conv_desc);
+                                            sort_header_btn(ui, t, "持续", ConvSort::Duration, &mut state.conv_sort, &mut state.conv_desc);
+                                            ui.end_row();
+
+                                            for c in rows {
+                                                if ui
+                                                    .link(RichText::new(format!("#{}", c.id)).monospace().color(t.primary))
+                                                    .on_hover_text("点击追踪该会话流")
+                                                    .clicked()
+                                                {
+                                                    action = Some(OverviewAction::FollowStream(c.id));
+                                                }
+                                                let badge_key = c.app_proto.as_deref().unwrap_or(&c.proto_label);
+                                                ui.label(
+                                                    RichText::new(&c.proto_label)
+                                                        .size(11.3)
+                                                        .strong()
+                                                        .color(t.proto_badge_fg(badge_key)),
+                                                );
+                                                ui.label(RichText::new(&c.src).monospace().size(11.5));
+                                                ui.label(RichText::new(&c.dst).monospace().size(11.5));
+                                                ui.label(RichText::new(c.packets.to_string()).monospace().size(11.5));
+                                                ui.label(RichText::new(fmt_bytes(c.wire_bytes)).monospace().size(11.5));
+                                                ui.label(RichText::new(format!("{:.1}%", c.byte_pct)).monospace().size(11.2).color(t.text_secondary));
+                                                ui.label(RichText::new(fmt_bytes(c.a2b_payload)).monospace().size(11.2));
+                                                ui.label(RichText::new(fmt_bytes(c.b2a_payload)).monospace().size(11.2));
+                                                let dur_s = if c.truncated {
+                                                    format!("{:.2}s*", c.duration_ms as f64 / 1000.0)
+                                                } else {
+                                                    format!("{:.2}s", c.duration_ms as f64 / 1000.0)
+                                                };
+                                                ui.label(RichText::new(dur_s).monospace().size(11.2).color(t.text_secondary));
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                                StatsSubTab::Ports => {
+                                    let mut rows: Vec<&PortRow> = stats
+                                        .ports
+                                        .iter()
+                                        .filter(|p| {
+                                            needle.is_empty()
+                                                || p.port.to_string().contains(&needle)
+                                                || p.guess_service.to_ascii_lowercase().contains(&needle)
+                                                || p.transport.to_ascii_lowercase().contains(&needle)
+                                        })
+                                        .collect();
+                                    rows.sort_by(|a, b| {
+                                        let ord = match state.port_sort {
+                                            PortSort::Bytes => a.bytes.cmp(&b.bytes),
+                                            PortSort::Packets => a.packets.cmp(&b.packets),
+                                            PortSort::Streams => a.stream_count.cmp(&b.stream_count),
+                                            PortSort::Port => a.port.cmp(&b.port),
+                                        };
+                                        if state.port_desc { ord.reverse() } else { ord }
+                                    });
+                                    rows.truncate(120);
+
+                                    egui::Grid::new("port_stats_grid")
+                                        .striped(true)
+                                        .num_columns(7)
+                                        .spacing([20.0, 5.0])
+                                        .show(ui, |ui| {
+                                            sort_header_btn(ui, t, "端口", PortSort::Port, &mut state.port_sort, &mut state.port_desc);
+                                            ui.label(RichText::new("传输层").size(11.5).strong().color(t.text_muted));
+                                            ui.label(RichText::new("常见服务").size(11.5).strong().color(t.text_muted));
+                                            sort_header_btn(ui, t, "流数", PortSort::Streams, &mut state.port_sort, &mut state.port_desc);
+                                            sort_header_btn(ui, t, "包数", PortSort::Packets, &mut state.port_sort, &mut state.port_desc);
+                                            sort_header_btn(ui, t, "总字节", PortSort::Bytes, &mut state.port_sort, &mut state.port_desc);
+                                            ui.label(RichText::new("字节占比").size(11.5).strong().color(t.text_muted));
+                                            ui.end_row();
+
+                                            for p in rows {
+                                                let expr = if p.transport == "UDP" {
+                                                    format!("udp.port == {}", p.port)
+                                                } else {
+                                                    format!("tcp.port == {}", p.port)
+                                                };
+                                                if ui
+                                                    .link(RichText::new(p.port.to_string()).monospace().color(t.primary))
+                                                    .on_hover_text(format!("点击过滤 {expr}"))
+                                                    .clicked()
+                                                {
+                                                    action = Some(OverviewAction::ApplyFilter(expr));
+                                                }
+                                                ui.label(RichText::new(p.transport).monospace().size(11.5).color(t.proto_badge_fg(p.transport)));
+                                                ui.label(RichText::new(p.guess_service).size(11.5).color(t.text_secondary));
+                                                ui.label(RichText::new(p.stream_count.to_string()).monospace().size(11.5));
+                                                ui.label(RichText::new(p.packets.to_string()).monospace().size(11.5));
+                                                ui.label(RichText::new(fmt_bytes(p.bytes)).monospace().size(11.5));
+                                                ui.label(RichText::new(format!("{:.1}%", p.byte_pct)).monospace().size(11.2).color(t.text_secondary));
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
+                    },
+                );
+            });
+        });
+
+    action
+}

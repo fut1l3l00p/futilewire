@@ -4,6 +4,7 @@ mod app;
 mod fonts;
 mod hex;
 mod icons;
+mod overview;
 mod theme;
 
 use std::path::PathBuf;

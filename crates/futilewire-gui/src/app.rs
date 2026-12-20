@@ -7,13 +7,14 @@ use egui::{Color32, CornerRadius, CursorIcon, Frame, Margin, RichText, ScrollAre
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, FilterError, IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig,
-    StreamPayload, filter_packets, index_capture, proto,
+    StreamPayload, filter_packets, index_capture,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
 use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
+use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,7 +39,7 @@ enum StreamViewMode {
 
 enum WorkerEvent {
     IndexProgress(IndexProgress),
-    IndexDone(Result<CaptureIndex, String>),
+    IndexDone(Result<(CaptureIndex, OverviewStats), String>),
     TsharkFilterDone {
         expr: String,
         result: Result<Vec<u32>, String>,
@@ -62,8 +63,14 @@ pub struct FutilewireApp {
     tshark_detecting: bool,
     show_tshark_window: bool,
 
+    // Auto-hide hover sidebar state (smooth animated drawer + optional pin)
+    sidebar_pinned: bool,
+    sidebar_hover_open: bool,
+
     active_tab: ActiveTab,
     capture: Option<Arc<CaptureIndex>>,
+    overview_stats: OverviewStats,
+    overview_ui: OverviewUiState,
     loading_path: Option<PathBuf>,
     load_progress: IndexProgress,
     error_banner: Option<String>,
@@ -93,9 +100,6 @@ pub struct FutilewireApp {
     active_stream: Option<StreamPayload>,
     stream_error: Option<String>,
     stream_mode: StreamViewMode,
-
-    // Protocol distribution cached on capture load
-    proto_counts: Vec<(&'static str, u64)>,
 }
 
 impl FutilewireApp {
@@ -110,8 +114,12 @@ impl FutilewireApp {
             tshark: TsharkBridge::undetected(),
             tshark_detecting: false,
             show_tshark_window: false,
+            sidebar_pinned: false,
+            sidebar_hover_open: false,
             active_tab: ActiveTab::Overview,
             capture: None,
+            overview_stats: OverviewStats::default(),
+            overview_ui: OverviewUiState::default(),
             loading_path: None,
             load_progress: IndexProgress::default(),
             error_banner: None,
@@ -133,7 +141,6 @@ impl FutilewireApp {
             active_stream: None,
             stream_error: None,
             stream_mode: StreamViewMode::Text,
-            proto_counts: Vec::new(),
         };
 
         app.redetect_tshark();
@@ -199,66 +206,13 @@ impl FutilewireApp {
                     let _ = tx.send(WorkerEvent::IndexProgress(progress));
                 }
             })
+            .map(|idx| {
+                let stats = OverviewStats::compute(&idx);
+                (idx, stats)
+            })
             .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::IndexDone(result));
         });
-    }
-
-    fn compute_proto_counts(index: &CaptureIndex) -> Vec<(&'static str, u64)> {
-        let mut counts = [
-            ("HTTP", 0u64),
-            ("TLS", 0u64),
-            ("DNS", 0u64),
-            ("FTP", 0u64),
-            ("SMTP", 0u64),
-            ("TCP", 0u64),
-            ("UDP", 0u64),
-            ("ICMP", 0u64),
-            ("ARP", 0u64),
-            ("USB", 0u64),
-            ("802.11", 0u64),
-            ("Bluetooth", 0u64),
-        ];
-        for rec in &index.packets {
-            let f = rec.proto_flags;
-            if f & proto::HTTP != 0 {
-                counts[0].1 += 1;
-            }
-            if f & proto::TLS != 0 {
-                counts[1].1 += 1;
-            }
-            if f & proto::DNS != 0 {
-                counts[2].1 += 1;
-            }
-            if f & proto::FTP != 0 {
-                counts[3].1 += 1;
-            }
-            if f & proto::SMTP != 0 {
-                counts[4].1 += 1;
-            }
-            if f & proto::TCP != 0 {
-                counts[5].1 += 1;
-            }
-            if f & proto::UDP != 0 {
-                counts[6].1 += 1;
-            }
-            if f & proto::ICMP != 0 {
-                counts[7].1 += 1;
-            }
-            if f & proto::ARP != 0 {
-                counts[8].1 += 1;
-            }
-            if matches!(rec.link_type, 189 | 220 | 249) {
-                counts[9].1 += 1;
-            }
-            if f & proto::WIRELESS_80211 != 0 {
-                counts[10].1 += 1;
-            }
-            if f & proto::BLUETOOTH != 0 {
-                counts[11].1 += 1;
-            }
-        }
-        counts.into_iter().filter(|(_, c)| *c > 0).collect()
     }
 
     fn apply_filter(&mut self) {
@@ -383,15 +337,15 @@ impl FutilewireApp {
                 WorkerEvent::IndexDone(result) => {
                     self.loading_path = None;
                     match result {
-                        Ok(index) => {
-                            self.proto_counts = Self::compute_proto_counts(&index);
+                        Ok((index, stats)) => {
+                            self.overview_stats = stats;
                             self.visible_indices = (0..index.packets.len() as u32).collect();
                             let has_packets = !index.packets.is_empty();
                             self.capture = Some(Arc::new(index));
                             if has_packets {
                                 self.select_packet(0);
                             }
-                            self.active_tab = ActiveTab::Packets;
+                            self.active_tab = ActiveTab::Overview;
                         }
                         Err(msg) => {
                             self.error_banner = Some(format!("打开抓包失败：{msg}"));
@@ -556,7 +510,176 @@ impl FutilewireApp {
         enabled && resp.clicked()
     }
 
-    fn show_sidebar(&mut self, ui: &mut Ui) {
+    fn sidebar_contents(&mut self, ui: &mut Ui) {
+        let t = self.tokens;
+
+        // Brand header (LovelyMem style) + pin/auto-hide toggle
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(30.0, 30.0), egui::Sense::hover());
+            paint_brand_mark(ui.painter(), rect, t.primary, t.primary_text);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.label(
+                    RichText::new("futilewire")
+                        .size(15.0)
+                        .strong()
+                        .color(t.text_primary),
+                );
+                ui.label(
+                    RichText::new("离线流量取证")
+                        .size(10.5)
+                        .color(t.text_muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pin_label = if self.sidebar_pinned { "已固定" } else { "固定" };
+                let pin_btn = egui::Button::new(
+                    RichText::new(pin_label)
+                        .size(10.5)
+                        .color(if self.sidebar_pinned { t.primary } else { t.text_secondary }),
+                )
+                .fill(if self.sidebar_pinned { t.bg_active_nav } else { t.bg_elevated })
+                .stroke(Stroke::new(1.0, if self.sidebar_pinned { t.primary } else { t.border }))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(42.0, 22.0));
+                if ui
+                    .add(pin_btn)
+                    .on_hover_text("固定常驻或取消固定改为鼠标靠左自动唤起")
+                    .clicked()
+                {
+                    self.sidebar_pinned = !self.sidebar_pinned;
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+        ui.label(RichText::new("分析工作台").size(11.0).color(t.text_muted));
+        ui.add_space(4.0);
+
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Overview,
+            "总览与统计",
+            None,
+            self.active_tab == ActiveTab::Overview,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Overview;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Packets,
+            "包与会话",
+            None,
+            self.active_tab == ActiveTab::Packets,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Packets;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Stream,
+            "流追踪",
+            None,
+            self.active_tab == ActiveTab::Stream,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Stream;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+
+        ui.add_space(16.0);
+        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
+        ui.add_space(4.0);
+
+        Self::nav_item(ui, &t, IconKind::Files, "文件与降噪", Some("M1b"), false, false);
+        Self::nav_item(ui, &t, IconKind::Decode, "解码工作台", Some("M2"), false, false);
+        Self::nav_item(ui, &t, IconKind::Endpoints, "端点与心跳", Some("M3"), false, false);
+        Self::nav_item(ui, &t, IconKind::Timeline, "攻击线", Some("M3"), false, false);
+        Self::nav_item(ui, &t, IconKind::Wireless, "无线专项", Some("M4"), false, false);
+
+        // Bottom area: theme switcher + engine pill
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(2.0);
+            let (dot_color, engine_label) = match self.tshark.status() {
+                TsharkStatus::Available(info) => (
+                    t.ok,
+                    format!(
+                        "tshark v{}.{}.{}",
+                        info.version.major, info.version.minor, info.version.patch
+                    ),
+                ),
+                TsharkStatus::NotFound => (t.text_muted, "纯 Rust 引擎".to_string()),
+                TsharkStatus::TooOld { .. } => (t.warn, "tshark 版本过旧".to_string()),
+                TsharkStatus::Error(_) => (t.err, "tshark 异常".to_string()),
+            };
+
+            let engine_btn = Frame::new()
+                .fill(t.bg_elevated)
+                .stroke(Stroke::new(1.0, t.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
+                        ui.label(
+                            RichText::new(engine_label)
+                                .size(11.5)
+                                .color(t.text_secondary),
+                        );
+                    });
+                });
+            if engine_btn
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_text("点击查看 tshark 动态字段映射")
+                .clicked()
+            {
+                self.show_tshark_window = !self.show_tshark_window;
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let mut next_theme = None;
+                for candidate in AppTheme::ALL {
+                    let active = self.theme == candidate;
+                    let btn = egui::Button::new(
+                        RichText::new(candidate.label())
+                            .size(11.5)
+                            .color(if active { t.primary_text } else { t.text_secondary }),
+                    )
+                    .fill(if active { t.primary } else { t.bg_elevated })
+                    .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(54.0, 26.0));
+                    if ui.add(btn).clicked() {
+                        next_theme = Some(candidate);
+                    }
+                }
+                if let Some(kind) = next_theme {
+                    self.set_theme(ui.ctx(), kind);
+                }
+            });
+            ui.label(RichText::new("界面主题").size(11.0).color(t.text_muted));
+        });
+    }
+
+    fn show_pinned_sidebar(&mut self, ui: &mut Ui) {
         let t = self.tokens;
         egui::Panel::left("lovely_sidebar")
             .resizable(false)
@@ -568,151 +691,110 @@ impl FutilewireApp {
                     .inner_margin(Margin::symmetric(12, 14)),
             )
             .show(ui, |ui| {
-                // Brand header (LovelyMem style)
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
-                    paint_brand_mark(ui.painter(), rect, t.primary, t.primary_text);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new("futilewire")
-                                .size(15.5)
-                                .strong()
-                                .color(t.text_primary),
-                        );
-                        ui.label(
-                            RichText::new("离线流量取证工作台")
-                                .size(10.5)
-                                .color(t.text_muted),
-                        );
-                    });
-                });
-
-                ui.add_space(16.0);
-                ui.label(
-                    RichText::new("分析工作台")
-                        .size(11.0)
-                        .color(t.text_muted),
-                );
-                ui.add_space(4.0);
-
-                if Self::nav_item(
-                    ui,
-                    &t,
-                    IconKind::Overview,
-                    "总览与线索",
-                    None,
-                    self.active_tab == ActiveTab::Overview,
-                    true,
-                ) {
-                    self.active_tab = ActiveTab::Overview;
-                }
-                if Self::nav_item(
-                    ui,
-                    &t,
-                    IconKind::Packets,
-                    "包与会话",
-                    None,
-                    self.active_tab == ActiveTab::Packets,
-                    true,
-                ) {
-                    self.active_tab = ActiveTab::Packets;
-                }
-                if Self::nav_item(
-                    ui,
-                    &t,
-                    IconKind::Stream,
-                    "流追踪",
-                    None,
-                    self.active_tab == ActiveTab::Stream,
-                    true,
-                ) {
-                    self.active_tab = ActiveTab::Stream;
-                }
-
-                ui.add_space(16.0);
-                ui.label(
-                    RichText::new("后续模块")
-                        .size(11.0)
-                        .color(t.text_muted),
-                );
-                ui.add_space(4.0);
-
-                Self::nav_item(ui, &t, IconKind::Files, "文件与降噪", Some("M1b"), false, false);
-                Self::nav_item(ui, &t, IconKind::Decode, "解码工作台", Some("M2"), false, false);
-                Self::nav_item(ui, &t, IconKind::Endpoints, "端点与心跳", Some("M3"), false, false);
-                Self::nav_item(ui, &t, IconKind::Timeline, "攻击线", Some("M3"), false, false);
-                Self::nav_item(ui, &t, IconKind::Wireless, "无线专项", Some("M4"), false, false);
-
-                // Bottom area: theme switcher + engine pill
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    ui.add_space(2.0);
-                    let (dot_color, engine_label) = match self.tshark.status() {
-                        TsharkStatus::Available(info) => (
-                            t.ok,
-                            format!(
-                                "tshark v{}.{}.{}",
-                                info.version.major, info.version.minor, info.version.patch
-                            ),
-                        ),
-                        TsharkStatus::NotFound => (t.text_muted, "纯 Rust 引擎".to_string()),
-                        TsharkStatus::TooOld { .. } => (t.warn, "tshark 版本过旧".to_string()),
-                        TsharkStatus::Error(_) => (t.err, "tshark 异常".to_string()),
-                    };
-
-                    let engine_btn = Frame::new()
-                        .fill(t.bg_elevated)
-                        .stroke(Stroke::new(1.0, t.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let (dot_r, _) =
-                                    ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
-                                ui.painter().circle_filled(dot_r.center(), 3.6, dot_color);
-                                ui.label(
-                                    RichText::new(engine_label)
-                                        .size(11.5)
-                                        .color(t.text_secondary),
-                                );
-                            });
-                        });
-                    if engine_btn
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_text("点击查看 tshark 动态字段映射")
-                        .clicked()
-                    {
-                        self.show_tshark_window = !self.show_tshark_window;
-                    }
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let mut next_theme = None;
-                        for candidate in AppTheme::ALL {
-                            let active = self.theme == candidate;
-                            let btn = egui::Button::new(
-                                RichText::new(candidate.label())
-                                    .size(11.5)
-                                    .color(if active { t.primary_text } else { t.text_secondary }),
-                            )
-                            .fill(if active { t.primary } else { t.bg_elevated })
-                            .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(vec2(54.0, 26.0));
-                            if ui.add(btn).clicked() {
-                                next_theme = Some(candidate);
-                            }
-                        }
-                        if let Some(kind) = next_theme {
-                            self.set_theme(ui.ctx(), kind);
-                        }
-                    });
-                    ui.label(RichText::new("界面主题").size(11.0).color(t.text_muted));
-                });
+                self.sidebar_contents(ui);
             });
+    }
+
+    fn show_autohide_sidebar(&mut self, ctx: &egui::Context) {
+        let t = self.tokens;
+        let pointer = ctx.pointer_hover_pos();
+        let screen = ctx.content_rect();
+        const DRAWER_W: f32 = 208.0;
+
+        // Open when pointer approaches left edge; keep open while pointer stays inside drawer.
+        if let Some(p) = pointer {
+            if p.x <= 18.0 && p.y >= screen.top() && p.y <= screen.bottom() {
+                self.sidebar_hover_open = true;
+            } else if p.x > DRAWER_W + 18.0 {
+                self.sidebar_hover_open = false;
+            }
+        }
+
+        // Smooth easing animation (~160ms, drives high-FPS slide without reflowing main workspace).
+        let open_t = ctx.animate_bool_with_time(
+            egui::Id::unique("autohide_sidebar_anim"),
+            self.sidebar_hover_open,
+            0.16,
+        );
+
+        // Subtle left-edge hover trigger rail when collapsed.
+        if open_t < 0.99 {
+            egui::Area::new(egui::Id::unique("sidebar_edge_rail"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(0.0, screen.top()))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    let rail_rect =
+                        egui::Rect::from_min_size(egui::pos2(0.0, screen.top()), vec2(10.0, screen.height()));
+                    let hovered = pointer.is_some_and(|p| p.x <= 22.0);
+                    if hovered {
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(0.0, screen.top()),
+                                vec2(3.0, screen.height()),
+                            ),
+                            0.0,
+                            Color32::from_rgba_unmultiplied(t.primary.r(), t.primary.g(), t.primary.b(), 140),
+                        );
+                    }
+                    // Centered subtle pill handle
+                    let pill = egui::Rect::from_center_size(
+                        egui::pos2(4.0, rail_rect.center().y),
+                        vec2(4.0, 56.0),
+                    );
+                    ui.painter().rect_filled(
+                        pill,
+                        CornerRadius::same(2),
+                        if hovered { t.primary } else { t.border_strong },
+                    );
+                });
+        }
+
+        // Floating drawer overlay (slides from -DRAWER_W to 0)
+        if open_t > 0.01 {
+            // Subtle backdrop scrim
+            let scrim_alpha = (open_t * 38.0) as u8;
+            if scrim_alpha > 0 {
+                egui::Area::new(egui::Id::unique("sidebar_scrim"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(screen.min)
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.painter().rect_filled(
+                            screen,
+                            0.0,
+                            Color32::from_black_alpha(scrim_alpha),
+                        );
+                    });
+            }
+
+            let slide_x = -DRAWER_W * (1.0 - open_t);
+            let drawer_h = screen.height();
+            egui::Area::new(egui::Id::unique("sidebar_drawer"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(slide_x, screen.top()))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(t.bg_sidebar)
+                        .stroke(Stroke::new(1.0, t.border_strong))
+                        .shadow(egui::Shadow {
+                            offset: [4, 0],
+                            blur: 18,
+                            spread: 0,
+                            color: Color32::from_black_alpha(48),
+                        })
+                        .inner_margin(Margin::symmetric(12, 14))
+                        .show(ui, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(DRAWER_W - 24.0, (drawer_h - 28.0).max(200.0)),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    self.sidebar_contents(ui);
+                                },
+                            );
+                        });
+                });
+        }
     }
 
     fn show_header_bar(&mut self, ui: &mut Ui) {
@@ -726,6 +808,31 @@ impl FutilewireApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if !self.sidebar_pinned {
+                        let nav_btn = egui::Button::new(
+                            RichText::new("导航")
+                                .size(12.0)
+                                .color(t.text_secondary),
+                        )
+                        .fill(t.bg_elevated)
+                        .stroke(Stroke::new(1.0, t.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(50.0, 28.0));
+                        if ui
+                            .add(nav_btn)
+                            .on_hover_text("展开侧边栏（也可将鼠标移至窗口最左侧边缘自动唤起）")
+                            .clicked()
+                        {
+                            self.sidebar_hover_open = !self.sidebar_hover_open;
+                        }
+                    }
+
+                    // Compact quick tab pills in header so switching stays 1-click even when sidebar is hidden
+                    ui.selectable_value(&mut self.active_tab, ActiveTab::Overview, "总览与统计");
+                    ui.selectable_value(&mut self.active_tab, ActiveTab::Packets, "包与会话");
+                    ui.selectable_value(&mut self.active_tab, ActiveTab::Stream, "流追踪");
+                    ui.separator();
+
                     let open_btn = egui::Button::new(
                         RichText::new("打开抓包")
                             .strong()
@@ -793,12 +900,30 @@ impl FutilewireApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let page_title = match self.active_tab {
-                            ActiveTab::Overview => "总览与线索",
-                            ActiveTab::Packets => "包与会话",
-                            ActiveTab::Stream => "流追踪",
-                        };
-                        ui.label(RichText::new(page_title).size(12.5).color(t.text_secondary));
+                        // Quick theme dots on right so users can flip theme even without opening sidebar
+                        let mut next_theme = None;
+                        for candidate in AppTheme::ALL.into_iter().rev() {
+                            let active = self.theme == candidate;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(candidate.label())
+                                            .size(11.0)
+                                            .color(if active { t.primary_text } else { t.text_secondary }),
+                                    )
+                                    .fill(if active { t.primary } else { t.bg_elevated })
+                                    .stroke(Stroke::new(1.0, if active { t.primary } else { t.border }))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(42.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                next_theme = Some(candidate);
+                            }
+                        }
+                        if let Some(kind) = next_theme {
+                            self.set_theme(ui.ctx(), kind);
+                        }
                     });
                 });
 
@@ -846,7 +971,7 @@ impl FutilewireApp {
             });
     }
 
-    fn show_status_bar(&self, ui: &mut Ui) {
+    fn show_status_bar(&mut self, ui: &mut Ui) {
         let t = self.tokens;
         egui::Panel::bottom("status_bar")
             .frame(
@@ -879,9 +1004,37 @@ impl FutilewireApp {
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (dot_color, engine_label) = match self.tshark.status() {
+                            TsharkStatus::Available(info) => (
+                                t.ok,
+                                format!(
+                                    "tshark v{}.{}.{}",
+                                    info.version.major, info.version.minor, info.version.patch
+                                ),
+                            ),
+                            TsharkStatus::NotFound => (t.text_muted, "纯 Rust".to_string()),
+                            TsharkStatus::TooOld { .. } => (t.warn, "tshark 过旧".to_string()),
+                            TsharkStatus::Error(_) => (t.err, "tshark 异常".to_string()),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(engine_label).size(11.0).color(t.text_secondary),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("点击查看 tshark 动态字段映射")
+                            .clicked()
+                        {
+                            self.show_tshark_window = !self.show_tshark_window;
+                        }
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(vec2(8.0, 8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(dot_r.center(), 3.2, dot_color);
+                        ui.separator();
                         let font_state = match (&self.loaded_fonts.ui, &self.loaded_fonts.mono) {
-                            (Some(_), Some(_)) => "系统中文与等宽字体已就绪",
-                            (Some(_), None) => "中文字体已就绪",
+                            (Some(_), Some(_)) => "系统字体就绪",
+                            (Some(_), None) => "中文字体就绪",
                             _ => "默认字体",
                         };
                         ui.label(
@@ -1006,17 +1159,6 @@ impl FutilewireApp {
         });
     }
 
-    fn stat_card(ui: &mut Ui, t: &ThemeTokens, title: &str, value: String, subtitle: &str, accent: Color32) {
-        Self::card_frame(t).show(ui, |ui| {
-            ui.set_min_width(178.0);
-            ui.label(RichText::new(title).size(12.0).color(t.text_secondary));
-            ui.add_space(4.0);
-            ui.label(RichText::new(value).size(24.0).strong().color(accent));
-            ui.add_space(2.0);
-            ui.label(RichText::new(subtitle).size(11.0).color(t.text_muted));
-        });
-    }
-
     fn show_overview(&mut self, ui: &mut Ui) {
         let Some(cap) = self.capture.clone() else {
             self.show_empty_state(ui);
@@ -1024,178 +1166,21 @@ impl FutilewireApp {
         };
         let t = self.tokens;
 
-        ScrollArea::vertical()
-            .id_salt("overview_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                // Top KPI row
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
-                    Self::stat_card(
-                        ui,
-                        &t,
-                        "抓包体积",
-                        Self::format_bytes(cap.stats.file_size),
-                        &format!("格式 {:?}", cap.format),
-                        t.text_primary,
-                    );
-                    Self::stat_card(
-                        ui,
-                        &t,
-                        "总数据包",
-                        cap.stats.packet_count.to_string(),
-                        &format!("索引 {} B/包", std::mem::size_of::<futilewire_core::PacketRecord>()),
-                        t.primary,
-                    );
-                    Self::stat_card(
-                        ui,
-                        &t,
-                        "会话流数",
-                        cap.streams.len().to_string(),
-                        &format!("持续 {:.2} 秒", cap.stats.duration_ms as f64 / 1000.0),
-                        t.ok,
-                    );
-                    let anom = cap.stats.malformed_count
-                        + cap.stats.truncated_count
-                        + cap.stats.fragment_drops;
-                    Self::stat_card(
-                        ui,
-                        &t,
-                        "异常与密钥",
-                        format!("{anom}"),
-                        &format!(
-                            "畸形 {} / 截断 {} / DSB {}",
-                            cap.stats.malformed_count, cap.stats.truncated_count, cap.stats.dsb_count
-                        ),
-                        if anom > 0 { t.warn } else { t.text_secondary },
-                    );
-                });
-
-                if cap.stats.has_wireless || cap.stats.has_bluetooth {
-                    ui.add_space(10.0);
-                    Frame::new()
-                        .fill(t.ok_bg)
-                        .stroke(Stroke::new(1.0, t.ok))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(14, 9))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "检测到无线链路层特征：802.11 = {}，Bluetooth = {}（无线专项面板将在 M4 开放）",
-                                    cap.stats.has_wireless, cap.stats.has_bluetooth
-                                ))
-                                .color(t.text_primary)
-                                .size(12.5),
-                            );
-                        });
+        if let Some(act) = show_overview_dashboard(ui, &t, &cap, &self.overview_stats, &mut self.overview_ui) {
+            match act {
+                OverviewAction::ApplyFilter(expr) => {
+                    self.filter_input = expr;
+                    self.apply_filter();
+                    self.active_tab = ActiveTab::Packets;
                 }
-
-                ui.add_space(14.0);
-
-                // Two-column dashboard cards (LovelyMem clean split)
-                let avail_w = ui.available_width();
-                let left_w = (avail_w * 0.36).clamp(280.0, 420.0);
-                let mut jump_stream = None;
-
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-
-                    // Left card: Protocol Distribution
-                    ui.allocate_ui(vec2(left_w, 0.0), |ui| {
-                        Self::card_frame(&t).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("协议分布").size(14.5).strong().color(t.text_primary));
-                            ui.add_space(8.0);
-                            let total = cap.stats.packet_count.max(1) as f32;
-                            for &(label, count) in &self.proto_counts {
-                                let fg = t.proto_badge_fg(label);
-                                let frac = (count as f32 / total).clamp(0.0, 1.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_sized(
-                                        vec2(68.0, 20.0),
-                                        egui::Label::new(
-                                            RichText::new(label)
-                                                .size(12.0)
-                                                .strong()
-                                                .color(fg),
-                                        ),
-                                    );
-                                    let bar_w = (ui.available_width() - 96.0).max(80.0);
-                                    let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 10.0), egui::Sense::hover());
-                                    ui.painter().rect_filled(bar_rect, CornerRadius::same(5), t.bg_elevated);
-                                    let fill_rect = egui::Rect::from_min_size(
-                                        bar_rect.min,
-                                        vec2((bar_rect.width() * frac).max(3.0), bar_rect.height()),
-                                    );
-                                    ui.painter().rect_filled(fill_rect, CornerRadius::same(5), fg);
-                                    ui.label(
-                                        RichText::new(format!("{count} ({:.0}%)", frac * 100.0))
-                                            .size(11.5)
-                                            .color(t.text_secondary),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                            }
-                        });
-                    });
-
-                    // Right card: Top Streams
-                    Self::card_frame(&t).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("高流量会话").size(14.5).strong().color(t.text_primary));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("进入包列表").clicked() {
-                                    self.active_tab = ActiveTab::Packets;
-                                }
-                            });
-                        });
-                        ui.add_space(6.0);
-
-                        let mut top_streams: Vec<_> = cap.streams.iter().collect();
-                        top_streams.sort_by_key(|s| std::cmp::Reverse(s.bytes_a2b + s.bytes_b2a));
-                        top_streams.truncate(14);
-
-                        ScrollArea::horizontal().id_salt("overview_streams_h").show(ui, |ui| {
-                            egui::Grid::new("overview_top_streams")
-                                .striped(true)
-                                .num_columns(6)
-                                .spacing([16.0, 6.0])
-                                .show(ui, |ui| {
-                                    for h in ["流 ID", "协议", "端点 A", "端点 B", "包数", "总字节"] {
-                                        ui.label(RichText::new(h).size(11.5).strong().color(t.text_muted));
-                                    }
-                                    ui.end_row();
-                                    for s in top_streams {
-                                        if ui
-                                            .link(RichText::new(format!("#{}", s.id)).monospace().color(t.primary))
-                                            .clicked()
-                                        {
-                                            jump_stream = Some(s.id);
-                                        }
-                                        let plabel = s.app_proto.clone().unwrap_or_else(|| format!("{:?}", s.proto));
-                                        ui.label(
-                                            RichText::new(&plabel)
-                                                .size(11.5)
-                                                .strong()
-                                                .color(t.proto_badge_fg(s.app_proto.as_deref().unwrap_or(""))),
-                                        );
-                                        ui.label(RichText::new(format!("{}:{}", s.src_ip, s.src_port)).monospace().size(11.5));
-                                        ui.label(RichText::new(format!("{}:{}", s.dst_ip, s.dst_port)).monospace().size(11.5));
-                                        ui.label(RichText::new(s.packet_count.to_string()).size(11.5).color(t.text_secondary));
-                                        ui.label(RichText::new(Self::format_bytes(s.bytes_a2b + s.bytes_b2a)).size(11.5).color(t.text_primary));
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                    });
-                });
-
-                if let Some(id) = jump_stream {
+                OverviewAction::FollowStream(id) => {
                     self.open_stream(id);
                 }
-            });
+                OverviewAction::GoToPackets => {
+                    self.active_tab = ActiveTab::Packets;
+                }
+            }
+        }
     }
 
     fn show_filter_bar(&mut self, ui: &mut Ui) {
@@ -1917,18 +1902,24 @@ impl eframe::App for FutilewireApp {
         self.drain_events(&ctx);
         self.handle_dropped_files(&ctx);
 
-        self.show_sidebar(ui);
+        if self.sidebar_pinned {
+            self.show_pinned_sidebar(ui);
+        }
         self.show_header_bar(ui);
         self.show_status_bar(ui);
         self.show_tshark_dialog(&ctx);
 
         let bg_app = self.tokens.bg_app;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(bg_app).inner_margin(Margin::symmetric(14, 12)))
+            .frame(Frame::new().fill(bg_app).inner_margin(Margin::symmetric(14, 10)))
             .show(ui, |ui| match self.active_tab {
                 ActiveTab::Overview => self.show_overview(ui),
                 ActiveTab::Packets => self.show_packets_view(ui),
                 ActiveTab::Stream => self.show_stream_view(ui),
             });
+
+        if !self.sidebar_pinned {
+            self.show_autohide_sidebar(&ctx);
+        }
     }
 }
