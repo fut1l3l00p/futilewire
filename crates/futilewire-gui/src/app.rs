@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -10,8 +11,8 @@ use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, ClueHit, ExtractedArtifact, FilterError, HttpPathNode, HttpTransaction,
     IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig, StreamPayload, build_http_path_tree,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
-    index_capture, search_clues,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues_cancellable,
+    index_capture, search_clues_cancellable,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
@@ -98,6 +99,11 @@ enum WorkerEvent {
         frame: u32,
         result: Result<String, String>,
     },
+    StreamLoaded {
+        capture_gen: u64,
+        stream_gen: u64,
+        result: Result<(Arc<StreamPayload>, Vec<String>), String>,
+    },
     TsharkDetected(TsharkBridge),
 }
 
@@ -161,11 +167,15 @@ pub struct FutilewireApp {
     artifacts: Vec<ExtractedArtifact>,
     clues: Vec<ClueHit>,
     workbench_scanning_gen: Option<u64>,
+    scan_cancel: Option<Arc<AtomicBool>>,
     clues_searching: bool,
+    clues_cancel: Option<Arc<AtomicBool>>,
     workbench_ui: WorkbenchState,
 
     // Stream follower state
     stream_id_input: String,
+    stream_gen: u64,
+    stream_loading: bool,
     active_stream: Option<Arc<StreamPayload>>,
     cached_stream_texts: Vec<String>,
     stream_error: Option<String>,
@@ -232,9 +242,13 @@ impl FutilewireApp {
             artifacts: Vec::new(),
             clues: Vec::new(),
             workbench_scanning_gen: None,
+            scan_cancel: None,
             clues_searching: false,
+            clues_cancel: None,
             workbench_ui,
             stream_id_input: String::new(),
+            stream_gen: 0,
+            stream_loading: false,
             active_stream: None,
             cached_stream_texts: Vec::new(),
             stream_error: None,
@@ -257,6 +271,18 @@ impl FutilewireApp {
         }
     }
 
+    fn cancel_workbench_tasks(&mut self) {
+        if let Some(flag) = self.scan_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.clues_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.workbench_scanning_gen = None;
+        self.clues_searching = false;
+        self.clues_gen = self.clues_gen.wrapping_add(1);
+    }
+
     fn spawn_workbench_scan(&mut self) {
         let Some(cap) = self.capture.clone() else {
             return;
@@ -266,13 +292,27 @@ impl FutilewireApp {
         if self.workbench_scanning_gen == Some(capture_gen) {
             return;
         }
+        if let Some(prev) = self.scan_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(cancel.clone());
         self.workbench_scanning_gen = Some(capture_gen);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let paths = build_http_path_tree(&txns);
             let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
-            let clues = find_default_clues(&cap, &txns, 300);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let clues = find_default_clues_cancellable(&cap, &txns, 300, Some(&cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::WorkbenchScanDone {
                 capture_gen,
                 clues_gen,
@@ -288,6 +328,11 @@ impl FutilewireApp {
         let Some(cap) = self.capture.clone() else {
             return;
         };
+        if let Some(prev) = self.clues_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clues_cancel = Some(cancel.clone());
         let capture_gen = self.capture_gen;
         self.clues_gen = self.clues_gen.wrapping_add(1);
         let clues_gen = self.clues_gen;
@@ -295,7 +340,11 @@ impl FutilewireApp {
         let tx = self.tx.clone();
         self.clues_searching = true;
         thread::spawn(move || {
-            let result = search_clues(&cap, &txns, &pattern, 500).map_err(|e| e.to_string());
+            let result = search_clues_cancellable(&cap, &txns, &pattern, 500, Some(&cancel))
+                .map_err(|e| e.to_string());
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::CluesDone {
                 capture_gen,
                 clues_gen,
@@ -308,6 +357,11 @@ impl FutilewireApp {
         let Some(cap) = self.capture.clone() else {
             return;
         };
+        if let Some(prev) = self.clues_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.clues_cancel = Some(cancel.clone());
         let capture_gen = self.capture_gen;
         self.clues_gen = self.clues_gen.wrapping_add(1);
         let clues_gen = self.clues_gen;
@@ -315,7 +369,10 @@ impl FutilewireApp {
         let tx = self.tx.clone();
         self.clues_searching = true;
         thread::spawn(move || {
-            let hits = find_default_clues(&cap, &txns, 300);
+            let hits = find_default_clues_cancellable(&cap, &txns, 300, Some(&cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::CluesDone {
                 capture_gen,
                 clues_gen,
@@ -333,8 +390,7 @@ impl FutilewireApp {
         let timeout_secs = self.prefs.tshark_timeout_secs;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let bridge =
-                TsharkBridge::detect(custom.as_deref()).with_timeout_secs(Some(timeout_secs));
+            let bridge = TsharkBridge::detect_with_timeout(custom.as_deref(), Some(timeout_secs));
             let _ = tx.send(WorkerEvent::TsharkDetected(bridge));
         });
     }
@@ -350,12 +406,12 @@ impl FutilewireApp {
     }
 
     fn open_capture(&mut self, path: PathBuf) {
+        self.cancel_workbench_tasks();
         self.capture_gen = self.capture_gen.wrapping_add(1);
         let capture_gen = self.capture_gen;
         self.filter_gen = self.filter_gen.wrapping_add(1);
-        self.clues_gen = self.clues_gen.wrapping_add(1);
-        self.workbench_scanning_gen = None;
-        self.clues_searching = false;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        self.stream_loading = false;
         self.filter_running = false;
         self.tshark_tree_loading = false;
 
@@ -484,40 +540,48 @@ impl FutilewireApp {
     }
 
     fn open_stream(&mut self, stream_id: u32) {
-        let Some(cap) = &self.capture else {
+        let Some(cap) = self.capture.clone() else {
             return;
         };
+        let capture_gen = self.capture_gen;
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        let stream_gen = self.stream_gen;
         self.stream_id_input = stream_id.to_string();
         self.active_tab = ActiveTab::Stream;
-        match cap.follow_stream(stream_id, 4 * 1024 * 1024) {
-            Ok(payload) => {
-                // Precompute UTF-8 lossy previews once per load instead of per frame (M-08).
-                const MAX_INLINE_TEXT_BYTES: usize = 256 * 1024;
-                self.cached_stream_texts = payload
-                    .segments
-                    .iter()
-                    .map(|seg| {
-                        let shown = seg.data.len().min(MAX_INLINE_TEXT_BYTES);
-                        let mut s = String::from_utf8_lossy(&seg.data[..shown]).into_owned();
-                        if seg.data.len() > MAX_INLINE_TEXT_BYTES {
-                            s.push_str(&format!(
-                                "\n\n...（仅内联显示前 {} KB，共 {} 字节；可切换 Hex 视图查看）",
-                                MAX_INLINE_TEXT_BYTES / 1024,
-                                seg.data.len()
-                            ));
-                        }
-                        s
-                    })
-                    .collect();
-                self.active_stream = Some(Arc::new(payload));
-                self.stream_error = None;
-            }
-            Err(err) => {
-                self.active_stream = None;
-                self.cached_stream_texts.clear();
-                self.stream_error = Some(err.to_string());
-            }
-        }
+        self.stream_loading = true;
+        self.stream_error = None;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = cap
+                .follow_stream(stream_id, 4 * 1024 * 1024)
+                .map(|payload| {
+                    // Precompute UTF-8 lossy previews off the UI thread (M-08, R-07).
+                    const MAX_INLINE_TEXT_BYTES: usize = 256 * 1024;
+                    let texts = payload
+                        .segments
+                        .iter()
+                        .map(|seg| {
+                            let shown = seg.data.len().min(MAX_INLINE_TEXT_BYTES);
+                            let mut s = String::from_utf8_lossy(&seg.data[..shown]).into_owned();
+                            if seg.data.len() > MAX_INLINE_TEXT_BYTES {
+                                s.push_str(&format!(
+                                    "\n\n...（仅内联显示前 {} KB，共 {} 字节；可切换 Hex 视图查看）",
+                                    MAX_INLINE_TEXT_BYTES / 1024,
+                                    seg.data.len()
+                                ));
+                            }
+                            s
+                        })
+                        .collect();
+                    (Arc::new(payload), texts)
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::StreamLoaded {
+                capture_gen,
+                stream_gen,
+                result,
+            });
+        });
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
@@ -585,6 +649,7 @@ impl FutilewireApp {
                     }
                     if self.workbench_scanning_gen == Some(capture_gen) {
                         self.workbench_scanning_gen = None;
+                        self.scan_cancel = None;
                     }
                     self.http_txns = Arc::new(txns);
                     self.http_paths = paths;
@@ -604,6 +669,7 @@ impl FutilewireApp {
                         continue;
                     }
                     self.clues_searching = false;
+                    self.clues_cancel = None;
                     match result {
                         Ok(hits) => {
                             self.clues = hits;
@@ -717,6 +783,29 @@ impl FutilewireApp {
                             Err(msg) => {
                                 self.tshark_tree_text = Some(format!("tshark -V 执行失败：{msg}"))
                             }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::StreamLoaded {
+                    capture_gen,
+                    stream_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || stream_gen != self.stream_gen {
+                        continue;
+                    }
+                    self.stream_loading = false;
+                    match result {
+                        Ok((payload, texts)) => {
+                            self.active_stream = Some(payload);
+                            self.cached_stream_texts = texts;
+                            self.stream_error = None;
+                        }
+                        Err(err) => {
+                            self.active_stream = None;
+                            self.cached_stream_texts.clear();
+                            self.stream_error = Some(err);
                         }
                     }
                     ctx.request_repaint();
@@ -2429,6 +2518,16 @@ impl FutilewireApp {
 
         ui.add_space(8.0);
 
+        if self.stream_loading {
+            Self::card_frame(&t).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new("正在后台重组流载荷...").color(t.text_secondary));
+                });
+            });
+            return;
+        }
+
         if let Some(err) = &self.stream_error {
             ui.label(RichText::new(err).color(t.err));
             return;
@@ -2524,7 +2623,7 @@ impl FutilewireApp {
         let act = show_workbench(
             ui,
             &t,
-            &cap.path,
+            &cap,
             &mut self.artifacts,
             &self.http_paths,
             &self.clues,
@@ -2550,6 +2649,11 @@ impl FutilewireApp {
                 WorkbenchAction::RunRegexSearch(pat) => self.spawn_regex_search(pat),
                 WorkbenchAction::LoadDefaultClues => self.spawn_default_clues(),
                 WorkbenchAction::RescanArtifacts => self.spawn_workbench_scan(),
+                WorkbenchAction::CancelScan => {
+                    self.cancel_workbench_tasks();
+                    self.workbench_ui.status_msg =
+                        Some(("已取消当前扫描/检索任务".to_string(), false));
+                }
             }
         }
     }

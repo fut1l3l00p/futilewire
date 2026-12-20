@@ -55,10 +55,10 @@ pub struct ExtractedArtifact {
     pub tail_offset: Option<usize>,
     #[serde(default)]
     pub truncated: bool,
-    #[serde(skip)]
     /// True when the full (or capped) bytes are retained in `data`; false when dropped by global budget (N-20).
     #[serde(default = "default_true")]
     pub content_retained: bool,
+    #[serde(skip)]
     pub data: Vec<u8>,
 }
 
@@ -678,7 +678,21 @@ fn should_keep_http_response(txn: &HttpTransaction) -> bool {
     if is_binary_declared_mime(&txn.content_type) {
         return true;
     }
+    // Keep standalone PHP source responses (e.g. `GET /shell` with `text/plain`)
+    // as normal extractable artifacts without flagging secondary `<?php` tags as EmbeddedMagic (R-05).
+    if starts_with_php_tag(body) {
+        return true;
+    }
     txn.spoof_exempt || has_suspicious_body_shape(body)
+}
+
+fn starts_with_php_tag(data: &[u8]) -> bool {
+    let trimmed = data
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &data[i..])
+        .unwrap_or(&[]);
+    trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<?php")
 }
 
 fn extract_http(
@@ -889,6 +903,139 @@ fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+struct FtpCtrlSeg {
+    seq: Option<u32>,
+    pkt_idx: u32,
+    data: Vec<u8>,
+}
+
+/// Reassemble one direction of an FTP control stream by wrapping TCP sequence
+/// number, trimming retransmitted/overlapping bytes (including merged/resegmented
+/// retransmits), and returning `(line_start_pkt_idx, line)` pairs in strict sequence order.
+fn assemble_ftp_control_lines(segments: &[FtpCtrlSeg]) -> Vec<(u32, String)> {
+    if segments.is_empty() {
+        return Vec::new();
+    }
+    let has_seq = segments.iter().all(|s| s.seq.is_some());
+    type FtpChunk = (Vec<u8>, Vec<(usize, u32)>);
+    let mut chunks: Vec<FtpChunk> = Vec::new();
+
+    if has_seq {
+        let base = segments[0].seq.expect("checked all some");
+        let mut refs: Vec<&FtpCtrlSeg> = segments.iter().collect();
+        refs.sort_by_key(|seg| {
+            (
+                seg.seq.expect("checked all some").wrapping_sub(base) as i32,
+                seg.pkt_idx,
+            )
+        });
+
+        let mut cur_bytes: Vec<u8> = Vec::new();
+        let mut cur_offsets: Vec<(usize, u32)> = Vec::new();
+        let mut started = false;
+        let mut next_seq = 0u32;
+
+        for seg in refs {
+            if seg.data.is_empty() {
+                continue;
+            }
+            let seq = seg.seq.expect("checked all some");
+            if !started {
+                cur_offsets.push((0, seg.pkt_idx));
+                cur_bytes.extend_from_slice(&seg.data);
+                next_seq = seq.wrapping_add(seg.data.len() as u32);
+                started = true;
+                continue;
+            }
+            let diff = seq.wrapping_sub(next_seq) as i32;
+            if diff < 0 {
+                // Retransmission or overlap (including resegmented / merged segments):
+                // skip already-covered prefix.
+                let skip = next_seq.wrapping_sub(seq) as usize;
+                if skip < seg.data.len() {
+                    let tail = &seg.data[skip..];
+                    cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
+                    cur_bytes.extend_from_slice(tail);
+                    next_seq = next_seq.wrapping_add(tail.len() as u32);
+                }
+            } else if diff == 0 {
+                cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
+                cur_bytes.extend_from_slice(&seg.data);
+                next_seq = next_seq.wrapping_add(seg.data.len() as u32);
+            } else {
+                // Sequence gap: flush previous contiguous chunk so partial lines do not fuse.
+                if !cur_bytes.is_empty() {
+                    chunks.push((
+                        std::mem::take(&mut cur_bytes),
+                        std::mem::take(&mut cur_offsets),
+                    ));
+                }
+                cur_offsets.push((0, seg.pkt_idx));
+                cur_bytes.extend_from_slice(&seg.data);
+                next_seq = seq.wrapping_add(seg.data.len() as u32);
+            }
+        }
+        if !cur_bytes.is_empty() {
+            chunks.push((cur_bytes, cur_offsets));
+        }
+    } else {
+        let mut cur_bytes = Vec::new();
+        let mut cur_offsets = Vec::new();
+        for seg in segments {
+            if !seg.data.is_empty() {
+                cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
+                cur_bytes.extend_from_slice(&seg.data);
+            }
+        }
+        if !cur_bytes.is_empty() {
+            chunks.push((cur_bytes, cur_offsets));
+        }
+    }
+
+    let lookup_pkt = |offsets: &[(usize, u32)], byte_pos: usize| -> u32 {
+        match offsets.binary_search_by_key(&byte_pos, |(off, _)| *off) {
+            Ok(i) => offsets[i].1,
+            Err(0) => offsets.first().map(|(_, p)| *p).unwrap_or(0),
+            Err(i) => offsets[i - 1].1,
+        }
+    };
+
+    let mut lines = Vec::new();
+    let chunk_count = chunks.len();
+    for (chunk_idx, (bytes, offsets)) in chunks.into_iter().enumerate() {
+        let is_last_chunk = chunk_idx + 1 == chunk_count;
+        let mut start = 0usize;
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                let mut end = i;
+                if end > start && bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                let pkt = lookup_pkt(&offsets, start);
+                lines.push((
+                    pkt,
+                    String::from_utf8_lossy(&bytes[start..end]).into_owned(),
+                ));
+                start = i + 1;
+            }
+        }
+        // Only flush an unterminated trailing line for the final EOF chunk;
+        // gap-terminated chunks may end mid-command (L4-02).
+        if is_last_chunk && start < bytes.len() {
+            let mut end = bytes.len();
+            if end > start && bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            let pkt = lookup_pkt(&offsets, start);
+            lines.push((
+                pkt,
+                String::from_utf8_lossy(&bytes[start..end]).into_owned(),
+            ));
+        }
+    }
+    lines
+}
+
 enum PendingFtpCmd {
     List {
         cmd_pkt: u32,
@@ -908,15 +1055,15 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
         if !stream_is_ftp(index, control) {
             continue;
         }
-        // Walk control packets in chronological order to maintain PASV/PORT vs LIST/RETR/STOR state (L-09).
+        // Collect control segments per direction, reassemble by wrapping TCP sequence
+        // number with overlap/resegmentation trimming, then merge client/server lines
+        // while preserving each direction's strict TCP sequence order (L-09, N-02, R-02).
         let pkt_indices = index.packets_for_stream(control.id);
 
         let mut pending_data_port: Option<u16> = None;
         let mut waiting_cmds: std::collections::VecDeque<PendingFtpCmd> =
             std::collections::VecDeque::new();
         let mut transfers: Vec<(bool, String, u16, u32)> = Vec::new(); // (is_retr, filename, port, cmd_pkt)
-        let mut a2b_tail = String::new();
-        let mut b2a_tail = String::new();
         let mut pending_dir_cmd = false;
         let mut seen_list_data_ports: Vec<(u16, u32)> = Vec::new();
         let mut server_ip: Option<std::net::IpAddr> = if control.dst_port == 21 {
@@ -926,7 +1073,8 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
         } else {
             None
         };
-        let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
+        let mut a2b_segs: Vec<FtpCtrlSeg> = Vec::new();
+        let mut b2a_segs: Vec<FtpCtrlSeg> = Vec::new();
 
         for &pkt_idx in pkt_indices {
             let rec = match index.packets.get(pkt_idx as usize) {
@@ -950,63 +1098,63 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 continue;
             }
             let is_b2a = index.packet_is_b2a_fast(pkt_idx as usize);
-            // Deduplicate exact TCP retransmissions on control stream (N-02).
-            if let Some(seq) = parsed.tcp_seq
-                && !seen_tcp_segs.insert((is_b2a, seq, payload.len()))
-            {
-                continue;
+            let seg = FtpCtrlSeg {
+                seq: parsed.tcp_seq,
+                pkt_idx,
+                data: payload.to_vec(),
+            };
+            if is_b2a {
+                b2a_segs.push(seg);
+            } else {
+                a2b_segs.push(seg);
             }
-            let tail = if is_b2a { &mut b2a_tail } else { &mut a2b_tail };
-            tail.push_str(&String::from_utf8_lossy(payload));
+        }
 
-            let mut complete_lines = Vec::new();
-            while let Some(pos) = tail.find('\n') {
-                let line = tail[..pos].trim_end_matches('\r').to_string();
-                tail.drain(..=pos);
-                complete_lines.push(line);
+        let a2b_lines = assemble_ftp_control_lines(&a2b_segs);
+        let b2a_lines = assemble_ftp_control_lines(&b2a_segs);
+
+        // Two-pointer merge keeps each direction strictly in TCP sequence order
+        // while interleaving client commands and server replies by packet index.
+        let mut ia = 0usize;
+        let mut ib = 0usize;
+        let mut ordered_lines: Vec<(bool, u32, &str)> =
+            Vec::with_capacity(a2b_lines.len() + b2a_lines.len());
+        while ia < a2b_lines.len() || ib < b2a_lines.len() {
+            let take_b = match (a2b_lines.get(ia), b2a_lines.get(ib)) {
+                (Some((pa, _)), Some((pb, _))) => pb < pa,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if take_b {
+                let (pkt_idx, line) = &b2a_lines[ib];
+                ordered_lines.push((true, *pkt_idx, line.as_str()));
+                ib += 1;
+            } else {
+                let (pkt_idx, line) = &a2b_lines[ia];
+                ordered_lines.push((false, *pkt_idx, line.as_str()));
+                ia += 1;
+            }
+        }
+
+        for (is_b2a, pkt_idx, line) in ordered_lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
             }
             let pkt_src_ip = if is_b2a {
                 control.dst_ip
             } else {
                 control.src_ip
             };
-            for line in complete_lines {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let is_reply_line = trimmed.len() >= 3
-                    && trimmed.as_bytes()[..3].iter().all(u8::is_ascii_digit)
-                    && matches!(trimmed.as_bytes().get(3), None | Some(b' ') | Some(b'-'));
-                if is_reply_line && server_ip.is_none() {
-                    server_ip = Some(pkt_src_ip);
-                }
-                let is_from_server = server_ip == Some(pkt_src_ip) || is_reply_line;
-                if is_from_server {
-                    if let Some(p) = parse_passive_227(trimmed).or_else(|| parse_epsv_229(trimmed))
-                    {
-                        match waiting_cmds.pop_front() {
-                            Some(PendingFtpCmd::Transfer {
-                                is_retr,
-                                filename,
-                                cmd_pkt,
-                            }) => transfers.push((is_retr, filename, p, cmd_pkt)),
-                            Some(PendingFtpCmd::List { cmd_pkt }) => {
-                                seen_list_data_ports.push((p, cmd_pkt))
-                            }
-                            None => pending_data_port = Some(p),
-                        }
-                        continue;
-                    }
-                    if pending_dir_cmd && trimmed.starts_with("226") {
-                        pending_dir_cmd = false;
-                    }
-                    // Never treat server lines (e.g. `211-Features: ... MLSD`) as client commands!
-                    continue;
-                }
-
-                if let Some(p) = parse_port_command(trimmed).or_else(|| parse_eprt_command(trimmed))
-                {
+            let is_reply_line = trimmed.len() >= 3
+                && trimmed.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+                && matches!(trimmed.as_bytes().get(3), None | Some(b' ') | Some(b'-'));
+            if is_reply_line && server_ip.is_none() {
+                server_ip = Some(pkt_src_ip);
+            }
+            let is_from_server = server_ip == Some(pkt_src_ip) || is_reply_line;
+            if is_from_server {
+                if let Some(p) = parse_passive_227(trimmed).or_else(|| parse_epsv_229(trimmed)) {
                     match waiting_cmds.pop_front() {
                         Some(PendingFtpCmd::Transfer {
                             is_retr,
@@ -1020,69 +1168,59 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                     }
                     continue;
                 }
-                let upper = trimmed.to_ascii_uppercase();
-                if upper == "LIST"
-                    || upper.starts_with("LIST ")
-                    || upper == "NLST"
-                    || upper.starts_with("NLST ")
-                    || upper == "MLSD"
-                    || upper.starts_with("MLSD ")
-                {
-                    if let Some(p) = pending_data_port.take() {
-                        seen_list_data_ports.push((p, pkt_idx));
-                    } else {
-                        waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: pkt_idx });
-                    }
-                    pending_dir_cmd = true;
-                    continue;
+                if pending_dir_cmd && trimmed.starts_with("226") {
+                    pending_dir_cmd = false;
                 }
-                if (upper.starts_with("RETR ") || upper.starts_with("STOR ")) && trimmed.len() > 5 {
-                    let is_retr = upper.starts_with("RETR ");
-                    let name = trimmed[5..].trim().to_string();
-                    if !name.is_empty() {
-                        pending_dir_cmd = false;
-                        if let Some(port) = pending_data_port.take() {
-                            transfers.push((is_retr, name, port, pkt_idx));
-                        } else {
-                            waiting_cmds.push_back(PendingFtpCmd::Transfer {
-                                is_retr,
-                                filename: name,
-                                cmd_pkt: pkt_idx,
-                            });
-                        }
-                    }
-                    continue;
-                }
+                // Never treat server lines (e.g. `211-Features: ... MLSD`) as client commands!
+                continue;
             }
-        }
-        // Flush trailing unterminated lines (in case final command lacked newline).
-        for tail in [&a2b_tail, &b2a_tail] {
-            let trimmed = tail.trim();
-            if trimmed.is_empty() {
+
+            if let Some(p) = parse_port_command(trimmed).or_else(|| parse_eprt_command(trimmed)) {
+                match waiting_cmds.pop_front() {
+                    Some(PendingFtpCmd::Transfer {
+                        is_retr,
+                        filename,
+                        cmd_pkt,
+                    }) => transfers.push((is_retr, filename, p, cmd_pkt)),
+                    Some(PendingFtpCmd::List { cmd_pkt }) => {
+                        seen_list_data_ports.push((p, cmd_pkt))
+                    }
+                    None => pending_data_port = Some(p),
+                }
                 continue;
             }
             let upper = trimmed.to_ascii_uppercase();
-            let last_pkt = pkt_indices.last().copied().unwrap_or(control.last_pkt);
+            if upper == "LIST"
+                || upper.starts_with("LIST ")
+                || upper == "NLST"
+                || upper.starts_with("NLST ")
+                || upper == "MLSD"
+                || upper.starts_with("MLSD ")
+            {
+                if let Some(p) = pending_data_port.take() {
+                    seen_list_data_ports.push((p, pkt_idx));
+                } else {
+                    waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: pkt_idx });
+                }
+                pending_dir_cmd = true;
+                continue;
+            }
             if (upper.starts_with("RETR ") || upper.starts_with("STOR ")) && trimmed.len() > 5 {
                 let is_retr = upper.starts_with("RETR ");
                 let name = trimmed[5..].trim().to_string();
                 if !name.is_empty() {
+                    pending_dir_cmd = false;
                     if let Some(port) = pending_data_port.take() {
-                        transfers.push((is_retr, name, port, last_pkt));
+                        transfers.push((is_retr, name, port, pkt_idx));
                     } else {
                         waiting_cmds.push_back(PendingFtpCmd::Transfer {
                             is_retr,
                             filename: name,
-                            cmd_pkt: last_pkt,
+                            cmd_pkt: pkt_idx,
                         });
                     }
                 }
-            } else if upper == "LIST" || upper == "NLST" || upper == "MLSD" {
-                if let Some(port) = pending_data_port.take() {
-                    seen_list_data_ports.push((port, last_pkt));
-                } else {
-                    waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: last_pkt });
-                }
+                continue;
             }
         }
 

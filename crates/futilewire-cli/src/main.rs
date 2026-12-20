@@ -3,9 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, ClueHit, FilterError, ReassemblyConfig, carve_polyglot_children, export_artifact,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
-    index_capture, search_clues,
+    CaptureStats, ClueHit, FilterError, ReassemblyConfig, carve_polyglot_children_with_base_id,
+    export_artifact, extract_artifacts, extract_http_transactions, filter_packets,
+    find_default_clues, index_capture, search_clues,
 };
 use futilewire_tshark::TsharkBridge;
 use serde::Serialize;
@@ -78,7 +78,7 @@ enum Commands {
         /// 自定义正则表达式（留空则运行默认线索扫描）
         #[arg(short, long)]
         regex: Option<String>,
-        /// 同时在解码后的正文/流内容中检索（内核默认已覆盖 HTTP 解压正文与重组流）
+        /// 同时在 URL/Base64/Hex 解码后的文本中检索（覆盖 HTTP URL/头/正文 与非 HTTP 流有界正文）
         #[arg(long)]
         decoded: bool,
         /// 最多返回命中条数
@@ -88,7 +88,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 导出攻击线报告（Markdown / JSON）
+    /// 导出预览版攻击线摘要报告（总览与默认线索；完整因果攻击线规划于 M3）
     Storyline {
         /// PCAP / PCAPNG / btsnoop 路径
         file: PathBuf,
@@ -214,7 +214,8 @@ fn markdown_escape(text: &str) -> String {
 
 fn render_storyline_markdown(report: &StorylineReport) -> String {
     let mut out = String::new();
-    out.push_str("# futilewire 攻击线报告\n\n");
+    out.push_str("# futilewire 攻击线报告（预览摘要）\n\n");
+    out.push_str("> 注：当前版本仅汇总总览统计与默认线索；完整因果时序攻击线规划于 M3。\n\n");
     out.push_str(&format!("- 文件：{}\n", report.file));
     out.push_str(&format!("- 格式：{}\n", report.format));
     out.push_str(&format!(
@@ -324,11 +325,13 @@ fn run() -> Result<(), String> {
                     std::mem::size_of::<futilewire_core::PacketRecord>()
                 );
                 println!(
-                    "时长：{} ms | 畸形：{} | 截断：{} | 分片丢弃：{} | DSB：{}",
+                    "时长：{} ms | 畸形：{} | 截断：{} | 分片丢弃：{} | 分片缓存丢弃：{} | 非流端点溢出：{} | DSB：{}",
                     index.stats.duration_ms,
                     index.stats.malformed_count,
                     index.stats.truncated_count,
                     index.stats.fragment_drops,
+                    index.stats.frag_cache_dropped,
+                    index.stats.non_stream_endpoints_dropped,
                     index.stats.dsb_count
                 );
                 println!(
@@ -410,15 +413,14 @@ fn run() -> Result<(), String> {
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
             let mut artifacts = extract_artifacts(&index, &txns, 64 * 1024 * 1024);
             if carve_polyglot {
+                let mut next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
                 let mut carved = Vec::new();
                 for a in &artifacts {
-                    carved.extend(carve_polyglot_children(a));
+                    let children = carve_polyglot_children_with_base_id(a, next_base);
+                    next_base = next_base.saturating_add(children.len());
+                    carved.extend(children);
                 }
-                let base_id = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
-                for (i, mut c) in carved.into_iter().enumerate() {
-                    c.id = base_id + i;
-                    artifacts.push(c);
-                }
+                artifacts.extend(carved);
             }
 
             let mut exported_paths: Vec<Option<PathBuf>> = Vec::new();
@@ -536,9 +538,12 @@ fn run() -> Result<(), String> {
             } else {
                 println!("命中 {} 条线索：", hits.len());
                 for h in hits {
+                    let stream_ord = h
+                        .stream_id
+                        .map(|sid| index.proto_stream_ord_for(sid).unwrap_or(sid));
                     println!(
-                        "  [{:?}] {} | 流={:?} 包={:?} | {}",
-                        h.kind, h.source, h.stream_id, h.frame_number, h.matched
+                        "  [{:?}] {} | 流={:?} 帧={:?} | {}",
+                        h.kind, h.source, stream_ord, h.frame_number, h.matched
                     );
                 }
             }

@@ -1,7 +1,5 @@
-use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::discovery;
 use crate::fields::{self, FieldMap};
@@ -36,15 +34,32 @@ impl TsharkBridge {
 
     /// Probe the system for tshark without panicking when it is missing.
     pub fn detect(custom_path: Option<&Path>) -> Self {
-        let status = discovery::detect_tshark(custom_path);
+        Self::detect_with_timeout(custom_path, env_timeout_secs())
+    }
+
+    /// Probe the system for tshark using an explicit optional timeout in seconds
+    /// (`Some(0)` disables timeout; `None` uses probe/command defaults).
+    pub fn detect_with_timeout(custom_path: Option<&Path>, timeout_secs: Option<u64>) -> Self {
+        let probe_override = timeout_secs.map(|s| {
+            if s == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(s))
+            }
+        });
+        let status = discovery::detect_tshark(custom_path, probe_override);
+        let fields_timeout =
+            probe_override.unwrap_or(Some(discovery::DEFAULT_PROBE_FIELDS_TIMEOUT));
         let fields = match &status {
-            TsharkStatus::Available(info) => fields::load_field_map(&info.path, &info.version),
+            TsharkStatus::Available(info) => {
+                fields::load_field_map(&info.path, &info.version, fields_timeout)
+            }
             _ => FieldMap::default(),
         };
         Self {
             status,
             fields,
-            timeout_secs: env_timeout_secs(),
+            timeout_secs,
         }
     }
 
@@ -119,72 +134,21 @@ impl TsharkBridge {
         timeout: Option<Duration>,
     ) -> Result<String, TsharkError> {
         let info = self.available_info()?;
-        let mut child = discovery::new_command(&info.path)
-            .arg("-n")
-            .arg("-r")
-            .arg(capture)
-            .args(extra_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let mut cmd = discovery::new_command(&info.path);
+        cmd.arg("-n").arg("-r").arg(capture).args(extra_args);
+        let output = discovery::run_command_with_timeout(&mut cmd, timeout, "tshark")?;
 
-        let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
-            TsharkError::ExecutionFailed("无法捕获 tshark 的 stdout 管道".to_string())
-        })?;
-        let mut stderr_pipe = child.stderr.take().ok_or_else(|| {
-            TsharkError::ExecutionFailed("无法捕获 tshark 的 stderr 管道".to_string())
-        })?;
-
-        let stdout_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
-            buf
-        });
-        let stderr_reader = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr_pipe.read_to_end(&mut buf);
-            buf
-        });
-
-        let start = Instant::now();
-        let exit_status = loop {
-            match child.try_wait()? {
-                Some(status) => break Some(status),
-                None => {
-                    if let Some(limit) = timeout
-                        && start.elapsed() >= limit
-                    {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
-        };
-
-        let stdout_bytes = stdout_reader.join().unwrap_or_default();
-        let stderr_bytes = stderr_reader.join().unwrap_or_default();
-
-        let Some(status) = exit_status else {
-            let secs = timeout.map_or(0, |d| d.as_secs());
-            return Err(TsharkError::ExecutionFailed(format!(
-                "tshark 执行超时（{secs} 秒；可增大超时或设为 0 不限）"
-            )));
-        };
-
-        if !status.success() {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = if stderr.trim().is_empty() {
-                format!("tshark 退出状态：{}", status)
+                format!("tshark 退出状态：{}", output.status)
             } else {
-                format!("tshark 退出状态：{}：{}", status, stderr.trim())
+                format!("tshark 退出状态：{}：{}", output.status, stderr.trim())
             };
             return Err(TsharkError::ExecutionFailed(detail));
         }
 
-        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Run a display filter and return the matching 1-based frame numbers.

@@ -1310,7 +1310,7 @@ fn default_clues_skip_empty_passwords_and_scan_raw_streams() {
     let clues = find_default_clues(&index, &[txn], 32);
     assert!(clues.iter().any(|c| c.kind == ClueKind::Flag
         && c.matched == "flag{raw_non_http_clue}"
-        && c.frame_number == Some(0)));
+        && c.frame_number == Some(1)));
     assert!(
         !clues
             .iter()
@@ -1808,7 +1808,7 @@ fn raw_stream_flag_clue_reports_actual_packet_index() {
     assert!(
         clues
             .iter()
-            .any(|c| c.matched == "flag{exact_pkt_1}" && c.frame_number == Some(1)),
+            .any(|c| c.matched == "flag{exact_pkt_1}" && c.frame_number == Some(2)),
         "clues={clues:?}"
     );
     let _ = std::fs::remove_file(&index.path);
@@ -1865,5 +1865,523 @@ fn http_body_prose_mentioning_http_1_1_is_not_falsely_split() {
     assert_eq!(txns.len(), 1);
     let body = String::from_utf8_lossy(&txns[0].resp_body);
     assert!(body.contains("line3"), "body was falsely truncated: {body}");
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn extracted_artifact_json_omits_data_and_keeps_content_retained() {
+    let mut art = sample_artifact(b"BINARYDATA");
+    art.content_retained = true;
+    let val = serde_json::to_value(&art).expect("serialize artifact");
+    assert_eq!(val.get("content_retained"), Some(&serde_json::json!(true)));
+    assert!(
+        val.get("data").is_none(),
+        "data must be skipped in JSON: {val}"
+    );
+
+    art.data.clear();
+    art.truncated = true;
+    art.content_retained = false;
+    let json = serde_json::to_string(&art).expect("serialize dropped artifact");
+    assert!(json.contains("\"content_retained\":false"), "json={json}");
+    assert!(!json.contains("\"data\""), "json={json}");
+
+    let roundtrip: ExtractedArtifact =
+        serde_json::from_str(&json).expect("deserialize JSON without data field");
+    assert!(!roundtrip.content_retained);
+    assert!(roundtrip.data.is_empty());
+}
+
+#[test]
+fn ftp_control_merged_retransmit_does_not_duplicate_or_misalign() {
+    let client = [10, 12, 0, 1];
+    let server = [10, 12, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                45000,
+                1,
+                b"227 Entering Passive Mode (10,12,0,2,195,80)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 45000, 21, 10, b"RETR a.txt\r\n"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 15,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 45000, 21, 22, b"RETR b.txt\r\n"),
+        },
+        // Merged retransmission spanning both commands (seq=10, len=24)
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 18,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                client,
+                server,
+                45000,
+                21,
+                10,
+                b"RETR a.txt\r\nRETR b.txt\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 1,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50000, 45001, 1, b"DATA-ONE"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 30,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                45000,
+                50,
+                b"227 Entering Passive Mode (10,12,0,2,195,81)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 2,
+            is_b2a: false,
+            ts_rel_us: 40,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50001, 45002, 1, b"DATA-TWO"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 50,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                45000,
+                100,
+                b"227 Entering Passive Mode (10,12,0,2,195,82)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 3,
+            is_b2a: false,
+            ts_rel_us: 60,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50002, 45003, 1, b"DATA-THREE"),
+        },
+    ];
+    let streams = vec![
+        stream_summary(0, client, server, 45000, 21, Some("FTP"), 6),
+        stream_summary(1, server, client, 50000, 45001, None, 1),
+        stream_summary(2, server, client, 50001, 45002, None, 1),
+        stream_summary(3, server, client, 50002, 45003, None, 1),
+    ];
+    let index = build_index(frames, streams);
+    let artifacts = extract_artifacts(&index, &[], 4096);
+    let summary: Vec<(&str, &[u8])> = artifacts
+        .iter()
+        .map(|a| (a.filename.as_str(), a.data.as_slice()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("a.txt", b"DATA-ONE".as_slice()),
+            ("b.txt", b"DATA-TWO".as_slice())
+        ]
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn ftp_control_out_of_order_commands_keep_sequence_order() {
+    let client = [10, 13, 0, 1];
+    let server = [10, 13, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                46000,
+                1,
+                b"227 Entering Passive Mode (10,13,0,2,195,80)\r\n",
+            ),
+        },
+        // Out of order: seq=22 arrives before seq=10
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 46000, 21, 22, b"RETR b.txt\r\n"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 15,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 46000, 21, 10, b"RETR a.txt\r\n"),
+        },
+        FrameSpec {
+            stream_id: 1,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50000, 46001, 1, b"FIRST-A"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 30,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                46000,
+                50,
+                b"227 Entering Passive Mode (10,13,0,2,195,81)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 2,
+            is_b2a: false,
+            ts_rel_us: 40,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50001, 46002, 1, b"SECOND-B"),
+        },
+    ];
+    let streams = vec![
+        stream_summary(0, client, server, 46000, 21, Some("FTP"), 4),
+        stream_summary(1, server, client, 50000, 46001, None, 1),
+        stream_summary(2, server, client, 50001, 46002, None, 1),
+    ];
+    let index = build_index(frames, streams);
+    let artifacts = extract_artifacts(&index, &[], 4096);
+    let summary: Vec<(&str, &[u8])> = artifacts
+        .iter()
+        .map(|a| (a.filename.as_str(), a.data.as_slice()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("a.txt", b"FIRST-A".as_slice()),
+            ("b.txt", b"SECOND-B".as_slice())
+        ]
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn raw_stream_flag_spanning_two_tcp_segments_reports_1based_start_frame() {
+    let client = [10, 14, 0, 1];
+    let server = [10, 14, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 1, b"pad:"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 5, b"flag{split_"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 16, b"across_segs}\n"),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(0, client, server, 42000, 9999, None, 3)],
+    );
+    let default_hits = find_default_clues(&index, &[], 16);
+    assert!(
+        default_hits
+            .iter()
+            .any(|c| c.matched == "flag{split_across_segs}" && c.frame_number == Some(2)),
+        "default_hits={default_hits:?}"
+    );
+    let regex_hits = search_clues(&index, &[], r"flag\{[^}]+\}", 16).unwrap();
+    assert!(
+        regex_hits
+            .iter()
+            .any(|c| c.matched == "flag{split_across_segs}" && c.frame_number == Some(2)),
+        "regex_hits={regex_hits:?}"
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn standalone_php_text_plain_response_extracted_without_embedded_magic() {
+    let body = b"<?php echo 1; ?>\n<?php echo 2; ?>";
+    let txn = http_txn("/shell", "text/plain", body);
+    let index = build_index(vec![], vec![]);
+    let artifacts = extract_artifacts(&index, &[txn], 4096);
+    assert_eq!(artifacts.len(), 1);
+    assert!(
+        !artifacts[0].risks.contains(&ArtifactRisk::EmbeddedMagic),
+        "risks={:?}",
+        artifacts[0].risks
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn http_per_body_max_cap_sets_truncated_flag() {
+    let client = [10, 15, 0, 1];
+    let server = [10, 15, 0, 2];
+    let req = b"GET /big HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let resp =
+        b"HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n0123456789012345678901234567890123456789";
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(client, server, 44000, 80, 1, req),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(server, client, 80, 44000, 1, resp),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(
+            0,
+            client,
+            server,
+            44000,
+            80,
+            Some("HTTP"),
+            2,
+        )],
+    );
+    let txns = extract_http_transactions_budgeted(&index, 12, 1024 * 1024);
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0].resp_body.len(), 12);
+    assert!(txns[0].resp_body_truncated);
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn search_clues_cancellable_stops_when_flag_set() {
+    let index = build_index(vec![], vec![]);
+    let txn = http_txn("/secret", "text/plain", b"flag{should_not_return}");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let default_hits =
+        find_default_clues_cancellable(&index, std::slice::from_ref(&txn), 16, Some(&cancel));
+    assert!(default_hits.is_empty());
+    let regex_hits = search_clues_cancellable(&index, &[txn], r"flag\{[^}]+\}", 16, Some(&cancel))
+        .expect("cancel returns ok");
+    assert!(regex_hits.is_empty());
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn search_clues_decoded_finds_base64_in_http_header_and_raw_stream() {
+    use base64::Engine as _;
+    let hdr_b64 = base64::engine::general_purpose::STANDARD.encode(b"flag{hdr_decoded_ok}");
+    let raw_b64 = base64::engine::general_purpose::STANDARD.encode(b"flag{raw_decoded_ok}");
+    let client = [10, 16, 0, 1];
+    let server = [10, 16, 0, 2];
+    let frames = vec![FrameSpec {
+        stream_id: 0,
+        is_b2a: false,
+        ts_rel_us: 0,
+        flags: proto::TCP,
+        bytes: tcp_frame(client, server, 42000, 9999, 1, raw_b64.as_bytes()),
+    }];
+    let index = build_index(
+        frames,
+        vec![stream_summary(0, client, server, 42000, 9999, None, 1)],
+    );
+    let mut txn = http_txn("/hdr", "text/plain", b"plain");
+    txn.stream_id = 99;
+    txn.request_frame = Some(0);
+    txn.req_headers.push(("X-Token".to_string(), hdr_b64));
+    let hits = search_clues_decoded(&index, &[txn], r"flag\{[^}]+\}", 16).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.matched == "flag{hdr_decoded_ok}" && h.frame_number == Some(1)),
+        "hits={hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h.matched == "flag{raw_decoded_ok}" && h.frame_number == Some(1)),
+        "hits={hits:?}"
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn chunked_response_missing_terminal_chunk_marks_truncated() {
+    let client = [10, 17, 0, 1];
+    let server = [10, 17, 0, 2];
+    let req = b"GET /chunk HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    // Missing terminal `0\r\n\r\n`
+    let resp = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(client, server, 44001, 80, 1, req),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(server, client, 80, 44001, 1, resp),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(
+            0,
+            client,
+            server,
+            44001,
+            80,
+            Some("HTTP"),
+            2,
+        )],
+    );
+    let txns = extract_http_transactions_budgeted(&index, 4096, 1024 * 1024);
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0].resp_body, b"hello");
+    assert!(txns[0].resp_body_truncated);
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn ftp_gap_chunk_discards_unterminated_partial_command() {
+    let client = [10, 18, 0, 1];
+    let server = [10, 18, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                47000,
+                1,
+                b"227 Entering Passive Mode (10,18,0,2,195,80)\r\n",
+            ),
+        },
+        // Partial command with 1-byte sequence gap before second segment
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 47000, 21, 10, b"RETR a."),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 15,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 47000, 21, 18, b"txt\r\n"),
+        },
+        FrameSpec {
+            stream_id: 1,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50000, 47001, 1, b"PAYLOAD"),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![
+            stream_summary(0, client, server, 47000, 21, Some("FTP"), 3),
+            stream_summary(1, server, client, 50000, 47001, None, 1),
+        ],
+    );
+    let artifacts = extract_artifacts(&index, &[], 4096);
+    assert!(
+        artifacts.is_empty(),
+        "gap-truncated command should not produce partial artifact: {:?}",
+        artifacts.iter().map(|a| &a.filename).collect::<Vec<_>>()
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn search_clues_decoded_raw_stream_maps_actual_1based_frame() {
+    use base64::Engine as _;
+    let raw_b64 = base64::engine::general_purpose::STANDARD.encode(b"flag{pkt2_b64_ok}");
+    let client = [10, 19, 0, 1];
+    let server = [10, 19, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 1, b"banner "),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP,
+            bytes: tcp_frame(client, server, 42000, 9999, 8, raw_b64.as_bytes()),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(0, client, server, 42000, 9999, None, 2)],
+    );
+    let hits = search_clues_decoded(&index, &[], r"flag\{[^}]+\}", 16).unwrap();
+    assert!(
+        hits.iter()
+            .any(|h| h.matched == "flag{pkt2_b64_ok}" && h.frame_number == Some(2)),
+        "hits={hits:?}"
+    );
     let _ = std::fs::remove_file(&index.path);
 }

@@ -34,7 +34,9 @@ pub struct HttpTransaction {
     pub is_static_ext: bool,
     pub spoof_exempt: bool,
     pub spoof_reason: Option<String>,
+    /// 0-based packet index of the HTTP request, if known.
     pub request_frame: Option<u32>,
+    /// 0-based packet index of the HTTP response, if known.
     pub response_frame: Option<u32>,
     pub req_body_truncated: bool,
     pub resp_body_truncated: bool,
@@ -78,10 +80,12 @@ pub fn decode_chunked(raw: &[u8], max_bytes: usize) -> Vec<u8> {
     decode_chunked_with_consumed(raw, max_bytes).0
 }
 
-fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize) {
+fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize, bool) {
     let mut out = Vec::new();
     let mut pos = 0usize;
     let mut consumed = 0usize;
+    let mut truncated = false;
+    let mut saw_terminal = false;
 
     loop {
         if pos >= raw.len() {
@@ -104,6 +108,7 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             i += 1;
         }
         let Some(line_end) = line_end else {
+            truncated = true;
             consumed = raw.len();
             break;
         };
@@ -115,10 +120,12 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
         let size_str = String::from_utf8_lossy(size_part);
         let size_str = size_str.trim();
         let Ok(size) = u64::from_str_radix(size_str, 16) else {
+            truncated = true;
             consumed = next_line;
             break;
         };
         if size == 0 {
+            saw_terminal = true;
             // Terminal chunk: skip optional trailer lines up to the blank line.
             let mut p = next_line;
             loop {
@@ -157,9 +164,15 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             let remaining = max_bytes - out.len();
             let copy = take.min(remaining);
             out.extend_from_slice(&raw[data_start..data_start + copy]);
+            if copy < take {
+                truncated = true;
+            }
+        } else if take > 0 {
+            truncated = true;
         }
         if (size as usize) > avail {
             // Truncated final chunk.
+            truncated = true;
             consumed = raw.len();
             break;
         }
@@ -178,15 +191,21 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             break;
         }
     }
-    (out, consumed)
+    if !saw_terminal {
+        truncated = true;
+    }
+    (out, consumed, truncated)
 }
 
-fn read_limited<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
+fn read_limited<R: Read>(mut reader: R, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
     if max_bytes == 0 {
-        return Some(out);
+        let mut probe = [0u8; 1];
+        let truncated = matches!(reader.read(&mut probe), Ok(n) if n > 0);
+        return Some((out, truncated));
     }
+    let mut truncated = false;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -194,7 +213,15 @@ fn read_limited<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
                 let remaining = max_bytes - out.len();
                 let take = n.min(remaining);
                 out.extend_from_slice(&buf[..take]);
+                if n > take {
+                    truncated = true;
+                    break;
+                }
                 if out.len() >= max_bytes {
+                    let mut probe = [0u8; 1];
+                    if matches!(reader.read(&mut probe), Ok(m) if m > 0) {
+                        truncated = true;
+                    }
                     break;
                 }
             }
@@ -202,14 +229,14 @@ fn read_limited<R: Read>(mut reader: R, max_bytes: usize) -> Option<Vec<u8>> {
             Err(_) => return None,
         }
     }
-    Some(out)
+    Some((out, truncated))
 }
 
-fn decompress_one(raw: &[u8], encoding: &str, max_bytes: usize) -> Option<Vec<u8>> {
+fn decompress_one(raw: &[u8], encoding: &str, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
     match encoding.trim().to_ascii_lowercase().as_str() {
         "" | "identity" => {
             let n = raw.len().min(max_bytes);
-            Some(raw[..n].to_vec())
+            Some((raw[..n].to_vec(), n < raw.len()))
         }
         "gzip" | "x-gzip" => {
             let decoder = flate2::read::MultiGzDecoder::new(raw);
@@ -229,17 +256,18 @@ fn decompress_one(raw: &[u8], encoding: &str, max_bytes: usize) -> Option<Vec<u8
         }
         _ => {
             let n = raw.len().min(max_bytes);
-            Some(raw[..n].to_vec())
+            Some((raw[..n].to_vec(), n < raw.len()))
         }
     }
 }
 
-/// Decompress an HTTP body according to `Content-Encoding`, truncating at
-/// `max_bytes` to resist decompression bombs. On decode failure the raw bytes
-/// are returned (truncated to `max_bytes`).
-pub fn decompress_body(raw: &[u8], content_encoding: &str, max_bytes: usize) -> Vec<u8> {
+fn decompress_body_with_trunc(
+    raw: &[u8],
+    content_encoding: &str,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
     if raw.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let encodings: Vec<String> = content_encoding
         .split(',')
@@ -248,22 +276,34 @@ pub fn decompress_body(raw: &[u8], content_encoding: &str, max_bytes: usize) -> 
         .collect();
     if encodings.is_empty() {
         let n = raw.len().min(max_bytes);
-        return raw[..n].to_vec();
+        return (raw[..n].to_vec(), n < raw.len());
     }
     let mut current = raw.to_vec();
+    let mut truncated = false;
     for enc in encodings.iter().rev() {
         match decompress_one(&current, enc, max_bytes) {
-            Some(out) => current = out,
+            Some((out, t)) => {
+                current = out;
+                truncated |= t;
+            }
             None => {
                 let n = raw.len().min(max_bytes);
-                return raw[..n].to_vec();
+                return (raw[..n].to_vec(), n < raw.len());
             }
         }
     }
     if current.len() > max_bytes {
         current.truncate(max_bytes);
+        truncated = true;
     }
-    current
+    (current, truncated)
+}
+
+/// Decompress an HTTP body according to `Content-Encoding`, truncating at
+/// `max_bytes` to resist decompression bombs. On decode failure the raw bytes
+/// are returned (truncated to `max_bytes`).
+pub fn decompress_body(raw: &[u8], content_encoding: &str, max_bytes: usize) -> Vec<u8> {
+    decompress_body_with_trunc(raw, content_encoding, max_bytes).0
 }
 
 struct HttpMessage {
@@ -272,6 +312,7 @@ struct HttpMessage {
     status: Option<u16>,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    body_truncated: bool,
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -324,22 +365,26 @@ fn parse_http_requests(buf: &[u8], max_body: usize) -> Vec<HttpMessage> {
         let encoding = header_value(&hdrs, "content-encoding")
             .unwrap_or("")
             .to_string();
-        let (body, next_pos) = if chunked {
-            let (decoded, used) = decode_chunked_with_consumed(
+        let (body, body_truncated, next_pos) = if chunked {
+            let (decoded, used, chunk_trunc) = decode_chunked_with_consumed(
                 &buf[body_start..],
                 max_body.saturating_mul(4).max(max_body),
             );
+            let (decompressed, decomp_trunc) =
+                decompress_body_with_trunc(&decoded, &encoding, max_body);
             (
-                decompress_body(&decoded, &encoding, max_body),
+                decompressed,
+                chunk_trunc || decomp_trunc,
                 body_start + used.max(1),
             )
         } else if let Some(len) = parse_content_length(&hdrs) {
             let avail = buf.len().saturating_sub(body_start);
             let take = len.min(avail);
             let raw = &buf[body_start..body_start + take];
-            (decompress_body(raw, &encoding, max_body), body_start + take)
+            let (decompressed, decomp_trunc) = decompress_body_with_trunc(raw, &encoding, max_body);
+            (decompressed, take < len || decomp_trunc, body_start + take)
         } else {
-            (Vec::new(), body_start)
+            (Vec::new(), false, body_start)
         };
         out.push(HttpMessage {
             method: Some(method),
@@ -347,6 +392,7 @@ fn parse_http_requests(buf: &[u8], max_body: usize) -> Vec<HttpMessage> {
             status: None,
             headers: hdrs,
             body,
+            body_truncated,
         });
         if next_pos <= pos || next_pos >= buf.len() {
             break;
@@ -461,22 +507,26 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
         let encoding = header_value(&hdrs, "content-encoding")
             .unwrap_or("")
             .to_string();
-        let (body, next_pos) = if no_body {
-            (Vec::new(), body_start)
+        let (body, body_truncated, next_pos) = if no_body {
+            (Vec::new(), false, body_start)
         } else if chunked {
-            let (decoded, used) = decode_chunked_with_consumed(
+            let (decoded, used, chunk_trunc) = decode_chunked_with_consumed(
                 &buf[body_start..],
                 max_body.saturating_mul(4).max(max_body),
             );
+            let (decompressed, decomp_trunc) =
+                decompress_body_with_trunc(&decoded, &encoding, max_body);
             (
-                decompress_body(&decoded, &encoding, max_body),
+                decompressed,
+                chunk_trunc || decomp_trunc,
                 body_start + used.max(1),
             )
         } else if let Some(len) = parse_content_length(&hdrs) {
             let avail = buf.len().saturating_sub(body_start);
             let take = len.min(avail);
             let raw = &buf[body_start..body_start + take];
-            (decompress_body(raw, &encoding, max_body), body_start + take)
+            let (decompressed, decomp_trunc) = decompress_body_with_trunc(raw, &encoding, max_body);
+            (decompressed, take < len || decomp_trunc, body_start + take)
         } else {
             let raw = &buf[body_start..];
             // No framing headers: a keep-alive body ends at the next
@@ -484,10 +534,9 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
             let boundary = find_next_http_response_boundary(raw);
             let body_end = boundary.unwrap_or(raw.len());
             let chunk = &raw[..body_end];
-            (
-                decompress_body(chunk, &encoding, max_body),
-                body_start + body_end,
-            )
+            let (decompressed, decomp_trunc) =
+                decompress_body_with_trunc(chunk, &encoding, max_body);
+            (decompressed, decomp_trunc, body_start + body_end)
         };
         if !informational {
             out.push(HttpMessage {
@@ -496,6 +545,7 @@ fn parse_http_responses(buf: &[u8], max_body: usize, head_hints: &[bool]) -> Vec
                 status,
                 headers: hdrs,
                 body,
+                body_truncated,
             });
         }
         if next_pos <= pos || next_pos >= buf.len() {
@@ -1113,8 +1163,25 @@ pub fn extract_http_transactions_budgeted(
                 .to_string();
             let mut req_body = req.map(|r| r.body.clone()).unwrap_or_default();
             let mut resp_body = resp.map(|r| r.body.clone()).unwrap_or_default();
-            let mut req_body_truncated = false;
-            let mut resp_body_truncated = false;
+            let mut req_body_truncated = req.is_some_and(|r| r.body_truncated);
+            let mut resp_body_truncated = resp.is_some_and(|r| r.body_truncated);
+            // If stream assembly hit follow_limit and this is the trailing response
+            // without explicit Content-Length, mark it truncated (N-05 residual).
+            if payload.truncated && i + 1 == count {
+                if let Some(r) = resp
+                    && parse_content_length(&r.headers).is_none()
+                    && !parse_transfer_chunked(&r.headers)
+                    && !matches!(r.status, Some(204) | Some(304))
+                {
+                    resp_body_truncated = true;
+                }
+                if let Some(r) = req
+                    && parse_content_length(&r.headers).is_none()
+                    && parse_transfer_chunked(&r.headers)
+                {
+                    req_body_truncated = true;
+                }
+            }
             let remaining = max_global_bytes.saturating_sub(global_body_bytes);
             if req_body.len() > remaining {
                 req_body.truncate(remaining);

@@ -1,9 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use crate::TsharkVersion;
-use crate::discovery::new_command;
+use crate::discovery::{new_command, run_command_with_timeout};
 
 /// Semantic key candidates covering tshark 3.4 through 5.0.x field renames.
 pub const FIELD_FALLBACKS: &[(&str, &[&str])] = &[
@@ -101,7 +102,11 @@ impl FieldMap {
 }
 
 /// Load (or reuse from the global cache) the field map for a tshark path/version pair.
-pub(crate) fn load_field_map(path: &Path, version: &TsharkVersion) -> FieldMap {
+pub(crate) fn load_field_map(
+    path: &Path,
+    version: &TsharkVersion,
+    timeout: Option<Duration>,
+) -> FieldMap {
     let key = (path.to_path_buf(), version.raw.clone());
 
     {
@@ -111,7 +116,9 @@ pub(crate) fn load_field_map(path: &Path, version: &TsharkVersion) -> FieldMap {
         }
     }
 
-    match new_command(path).args(["-G", "fields"]).output() {
+    let mut cmd = new_command(path);
+    cmd.args(["-G", "fields"]);
+    match run_command_with_timeout(&mut cmd, timeout, "tshark -G fields") {
         Ok(output) if output.status.success() => {
             let parsed = FieldMap::parse(&String::from_utf8_lossy(&output.stdout));
             let mut cache = FIELD_CACHE.lock().unwrap_or_else(|err| err.into_inner());

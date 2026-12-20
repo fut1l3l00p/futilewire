@@ -100,7 +100,7 @@
 
 | 领域 | 推荐选型 | 基准版本 | 注意点 |
 |---|---|---|---|
-| 工程组织 | Rust Workspace | `rustc >= 1.95` | 4 个 crate：`core`、`tshark`、`gui`、`cli` |
+| 工程组织 | Rust Workspace | `rustc >= 1.96` | 4 个 crate：`core`、`tshark`、`gui`、`cli` |
 | 抓包读取 | 纯 Rust 流式 PCAP/PCAPNG（含 DSB/SPB）+ `btsnoop` | 内置 | 零第三方读取依赖；单包硬上限 16 MB 防 OOM |
 | 协议解析 | 内置 L2–L4 解析 / `httparse` / `tls-parser` / `x509-parser` | 内置 / `1.10.1` / `0.12.2` / `0.18.1` | 配合有界 IP 分片（缓存重组结果供流追踪/详情）与 TCP 生命周期流重组 |
 | 规则与初筛 | `infer` / `aho-corasick` / `yara-x`（feature） | `0.22.0` / `1.1.5` / `1.25.0` | `yara-x >= 1.19.0`；禁开 `protoc` feature；M3 正式启用 |
@@ -159,9 +159,9 @@
 ```text
 futilewire [FILE]                                             # 无黑框启动 GUI
 futilewire-cli triage <FILE> [--json]                         # 快速输出总览与高危线索摘要
-futilewire-cli storyline <FILE> [--format md|json] [-o OUT]   # 导出攻击线报告
+futilewire-cli storyline <FILE> [--format md|json] [-o OUT]   # 导出攻击线报告（当前为预览摘要；完整因果线在 M3）
 futilewire-cli extract <FILE> -o <DIR> [--carve-polyglot]     # 批量提取隔离文件并输出校验清单
-futilewire-cli search <FILE> -r <REGEX> [--decoded]           # 跨协议及解码后正文全局正则检索
+futilewire-cli search <FILE> -r <REGEX> [--decoded]           # 跨协议及 URL/Base64/Hex 解码后文本全局正则检索（HTTP URL/头/正文 + 非 HTTP 流）
 # 预留：futilewire-cli mcp（本地只读 stdio MCP 服务）
 ```
 

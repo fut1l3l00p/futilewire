@@ -280,4 +280,37 @@ mod tests {
         assert!(!bridge.is_available());
         assert!(matches!(bridge.status(), TsharkStatus::Error(_)));
     }
+
+    #[test]
+    fn probe_command_timeout_kills_hanging_process() {
+        use std::time::{Duration, Instant};
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("powershell.exe"));
+            c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 5"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("sh"));
+            c.args(["-c", "sleep 5"]);
+            c
+        };
+        let start = Instant::now();
+        let res = discovery::run_command_with_timeout(
+            &mut cmd,
+            Some(Duration::from_millis(200)),
+            "probe-test",
+        );
+        let err = match res {
+            Ok(_) => panic!("hanging process should time out"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("超时"), "err={err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(3),
+            "elapsed={:?}",
+            start.elapsed()
+        );
+    }
 }

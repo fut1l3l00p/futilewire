@@ -3,9 +3,9 @@ use std::collections::HashSet;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    ArtifactRisk, ArtifactSource, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    carve_polyglot_children, default_quarantine_dir, export_artifact, is_dangerous_extension,
-    write_quarantined_artifact,
+    ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
+    carve_polyglot_children_with_base_id, default_quarantine_dir, export_artifact,
+    is_dangerous_extension, write_quarantined_artifact,
 };
 
 use crate::hex::show_hex_view;
@@ -44,6 +44,7 @@ pub enum WorkbenchAction {
     RunRegexSearch(String),
     LoadDefaultClues,
     RescanArtifacts,
+    CancelScan,
 }
 
 pub struct WorkbenchState {
@@ -143,7 +144,7 @@ fn card_frame(t: &ThemeTokens) -> Frame {
 pub fn show_workbench(
     ui: &mut Ui,
     t: &ThemeTokens,
-    capture_path: &std::path::Path,
+    cap: &CaptureIndex,
     artifacts: &mut Vec<ExtractedArtifact>,
     http_paths: &[HttpPathNode],
     clues: &[ClueHit],
@@ -178,8 +179,11 @@ pub fn show_workbench(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if scanning {
-                    ui.spinner();
+                    if ui.small_button("取消").clicked() {
+                        action = Some(WorkbenchAction::CancelScan);
+                    }
                     ui.label(RichText::new("分析中...").small().color(t.warn));
+                    ui.spinner();
                 } else if ui.small_button("重新扫描").clicked() {
                     action = Some(WorkbenchAction::RescanArtifacts);
                 }
@@ -205,29 +209,34 @@ pub fn show_workbench(
 
     match state.sub_tab {
         WorkbenchSubTab::Artifacts => {
-            action = show_artifacts_tab(ui, t, capture_path, artifacts, state).or(action);
+            action = show_artifacts_tab(ui, t, cap, artifacts, state).or(action);
         }
         WorkbenchSubTab::HttpTree => {
-            action = show_http_tree_tab(ui, t, http_paths, state).or(action);
+            action = show_http_tree_tab(ui, t, cap, http_paths, state).or(action);
         }
         WorkbenchSubTab::Clues => {
-            action = show_clues_tab(ui, t, clues, state).or(action);
+            action = show_clues_tab(ui, t, cap, clues, state).or(action);
         }
         WorkbenchSubTab::Bookmarks => {
-            action = show_bookmarks_tab(ui, t, state).or(action);
+            action = show_bookmarks_tab(ui, t, cap, state).or(action);
         }
     }
 
     action
 }
 
+fn format_stream_ord(cap: &CaptureIndex, stream_id: u32) -> u32 {
+    cap.proto_stream_ord_for(stream_id).unwrap_or(stream_id)
+}
+
 fn show_artifacts_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
-    capture_path: &std::path::Path,
+    cap: &CaptureIndex,
     artifacts: &mut Vec<ExtractedArtifact>,
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
+    let capture_path = cap.path.as_path();
     let mut action = None;
 
     // Filter + export toolbar
@@ -435,12 +444,9 @@ fn show_artifacts_tab(
                             .clicked();
                     });
                     row.col(|ui| {
+                        let ord = format_stream_ord(cap, a.stream_id);
                         if ui
-                            .link(
-                                RichText::new(format!("#{}", a.stream_id))
-                                    .monospace()
-                                    .size(11.2),
-                            )
+                            .link(RichText::new(format!("#{ord}")).monospace().size(11.2))
                             .clicked()
                         {
                             action = Some(WorkbenchAction::FollowStream(a.stream_id));
@@ -607,10 +613,8 @@ fn show_artifacts_tab(
                         if art.truncated {
                             ui.label(RichText::new("[已截断]").size(11.5).strong().color(t.warn));
                         }
-                        if ui
-                            .small_button(format!("追踪流 #{}", art.stream_id))
-                            .clicked()
-                        {
+                        let ord = format_stream_ord(cap, art.stream_id);
+                        if ui.small_button(format!("追踪流 #{ord}")).clicked() {
                             action = Some(WorkbenchAction::FollowStream(art.stream_id));
                         }
                         if ui.small_button("写入只读隔离区").clicked() {
@@ -774,7 +778,7 @@ fn show_artifacts_tab(
                 artifacts.iter().map(|a| a.sha256.clone()).collect();
             let next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
             let parent_name = artifacts[sel].filename.clone();
-            let carved = carve_polyglot_children(&artifacts[sel]);
+            let carved = carve_polyglot_children_with_base_id(&artifacts[sel], next_base);
             let mut added = 0usize;
             for mut child in carved {
                 if existing_hashes.insert(child.sha256.clone()) {
@@ -800,6 +804,7 @@ fn show_artifacts_tab(
 fn show_http_tree_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
+    cap: &CaptureIndex,
     http_paths: &[HttpPathNode],
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
@@ -923,10 +928,11 @@ fn show_http_tree_tab(
                     });
                     row.col(|ui| {
                         ui.horizontal(|ui| {
-                            if let Some(first_sid) = n.stream_ids.first()
-                                && ui.small_button(format!("流 #{first_sid}")).clicked()
-                            {
-                                action = Some(WorkbenchAction::FollowStream(*first_sid));
+                            if let Some(first_sid) = n.stream_ids.first() {
+                                let ord = format_stream_ord(cap, *first_sid);
+                                if ui.small_button(format!("流 #{ord}")).clicked() {
+                                    action = Some(WorkbenchAction::FollowStream(*first_sid));
+                                }
                             }
                             if !n.spoof_reasons.is_empty() {
                                 ui.add(
@@ -950,6 +956,7 @@ fn show_http_tree_tab(
 fn show_clues_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
+    cap: &CaptureIndex,
     clues: &[ClueHit],
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
@@ -1033,7 +1040,8 @@ fn show_clues_tab(
                     });
                     row.col(|ui| {
                         if let Some(sid) = c.stream_id {
-                            if ui.link(RichText::new(format!("流 #{sid}")).monospace().size(11.2)).clicked() {
+                            let ord = format_stream_ord(cap, sid);
+                            if ui.link(RichText::new(format!("流 #{ord}")).monospace().size(11.2)).clicked() {
                                 action = Some(WorkbenchAction::FollowStream(sid));
                             }
                         } else if let Some(fno) = c.frame_number {
@@ -1060,6 +1068,7 @@ fn show_clues_tab(
 fn show_bookmarks_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
+    cap: &CaptureIndex,
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
     let mut action = None;
@@ -1079,10 +1088,12 @@ fn show_bookmarks_tab(
                     && ui.link(RichText::new(format!("包 #{}", fidx + 1)).monospace().color(t.primary)).clicked() {
                         action = Some(WorkbenchAction::JumpPacket(fidx));
                     }
-                if let Some(sid) = bm.stream_id
-                    && ui.link(RichText::new(format!("流 #{sid}")).monospace().color(t.ok)).clicked() {
+                if let Some(sid) = bm.stream_id {
+                    let ord = format_stream_ord(cap, sid);
+                    if ui.link(RichText::new(format!("流 #{ord}")).monospace().color(t.ok)).clicked() {
                         action = Some(WorkbenchAction::FollowStream(sid));
                     }
+                }
                 ui.label(RichText::new(&bm.label).size(12.0).color(t.text_primary));
                 ui.add(
                     egui::TextEdit::singleline(&mut bm.note)

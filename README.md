@@ -24,7 +24,7 @@ futilewire/
 
 ## 环境要求与快速启动
 
-- Rust `>= 1.95`（推荐最新稳定版）
+- Rust `>= 1.96`（推荐最新稳定版）
 - 可选：`tshark`（`>= 3.4`，支持 4.x / 5.x；未安装时自动优雅降级）
 
 ```powershell
@@ -42,7 +42,8 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe triage <path-to-capture.pcap>
 .\target\release\futilewire-cli.exe filter <path-to-capture.pcap> "http"
 .\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name]
-.\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r "flag\\{[^}]+\\}"]
+.\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r "flag\\{[^}]+\\}"] [--decoded]
+.\target\release\futilewire-cli.exe storyline <path-to-capture.pcap> [--format md|json] [-o <out-file>]
 ```
 
 ## 安全默认值
@@ -53,7 +54,7 @@ cargo test --workspace
 
 ## 当前进度
 
-- **M1a / M1b（已完成并完成全量代码审计修复）**：紧凑流式索引、有界分片/TCP 生命周期流重组、双层 Wireshark 过滤（零 I/O 快路径 + 裸协议名 `tshark` 兜底）、HTTP/FTP/SMTP 文件提取与图种/夹带初筛、HTTP 路径树、全局线索检索、书签与三主题桌面 GUI。
-- **M2 → M4（规划中）**：解码工作台 / Web 剥壳 / Webshell / SQL 盲注 / 隐蔽信道 / USB HID / 心跳周期 / 攻击线 / `yara-x` / WiFi & 蓝牙专项。
+- **M1a / M1b（已完成并完成审计修复）**：紧凑流式索引、有界分片/TCP 生命周期流重组、双层 Wireshark 过滤（零 I/O 快路径 + 裸协议名 `tshark` 兜底）、HTTP/FTP/SMTP 文件提取与图种/夹带初筛、HTTP 路径树、全局线索检索（`--decoded` 支持 URL/Base64/Hex，覆盖 HTTP URL/头/正文与非 HTTP 流有界正文）、书签与三主题桌面 GUI；CLI `storyline` 当前为预览摘要占位（总览统计 + 默认线索）。
+- **M2 → M4（规划中）**：解码工作台 / Web 剥壳 / Webshell / SQL 盲注 / 隐蔽信道 / USB HID / 心跳周期 / 完整因果攻击线 / `yara-x` / WiFi & 蓝牙专项。
 
 完整设计与阶段规划见 [DESIGN.md](DESIGN.md)。

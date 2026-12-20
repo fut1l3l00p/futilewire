@@ -1,8 +1,19 @@
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::fields;
 use crate::{TsharkError, TsharkInfo, TsharkStatus, TsharkVersion};
+
+pub(crate) const DEFAULT_PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_PROBE_FIELDS_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) struct CommandOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+}
 
 /// Build a `Command` for tshark, suppressing the console window on Windows.
 pub(crate) fn new_command(program: &Path) -> Command {
@@ -14,6 +25,80 @@ pub(crate) fn new_command(program: &Path) -> Command {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command
+}
+
+/// Spawn `command` with piped stdout/stderr, null stdin, and an optional timeout.
+/// Kills and reaps the child process if the timeout expires (R-07).
+pub(crate) fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: Option<Duration>,
+    label: &str,
+) -> Result<CommandOutput, TsharkError> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| TsharkError::ExecutionFailed(format!("无法捕获 {label} 的 stdout 管道")))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| TsharkError::ExecutionFailed(format!("无法捕获 {label} 的 stderr 管道")))?;
+
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = Instant::now();
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(Some(status)),
+            Ok(None) => {
+                if let Some(limit) = timeout
+                    && start.elapsed() >= limit
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Ok(None);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                // Ensure child is terminated and reaped even if try_wait fails (L4-04).
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(err);
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+
+    let status_opt = exit_status?;
+    let Some(status) = status_opt else {
+        let secs = timeout.map_or(0, |d| d.as_secs());
+        return Err(TsharkError::ExecutionFailed(format!(
+            "{label} 执行超时（{secs} 秒；可增大超时或设为 0 不限）"
+        )));
+    };
+
+    Ok(CommandOutput {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
@@ -60,8 +145,10 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
-fn probe_version(path: &Path) -> Result<TsharkVersion, TsharkError> {
-    let output = new_command(path).arg("--version").output()?;
+fn probe_version(path: &Path, timeout: Option<Duration>) -> Result<TsharkVersion, TsharkError> {
+    let mut cmd = new_command(path);
+    cmd.arg("--version");
+    let output = run_command_with_timeout(&mut cmd, timeout, "tshark --version")?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let text = if stdout.trim().is_empty() {
@@ -92,13 +179,19 @@ fn probe_version(path: &Path) -> Result<TsharkVersion, TsharkError> {
 
 /// Probe tshark in priority order: explicit custom path (no silent fallback),
 /// otherwise `PATH` and OS default install directories.
-pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
+pub(crate) fn detect_tshark(
+    custom_path: Option<&Path>,
+    timeout_override: Option<Option<Duration>>,
+) -> TsharkStatus {
+    let ver_timeout = timeout_override.unwrap_or(Some(DEFAULT_PROBE_VERSION_TIMEOUT));
+    let fields_timeout = timeout_override.unwrap_or(Some(DEFAULT_PROBE_FIELDS_TIMEOUT));
+
     // Explicit custom path must fail loudly instead of silently falling back to PATH (N-17).
     if let Some(path) = custom_path {
         if !path.is_file() {
             return TsharkStatus::Error(format!("指定的 tshark 路径不存在：{}", path.display()));
         }
-        return match probe_version(path) {
+        return match probe_version(path, ver_timeout) {
             Ok(version) => {
                 if !version.is_supported() {
                     TsharkStatus::TooOld {
@@ -106,7 +199,7 @@ pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
                         version,
                     }
                 } else {
-                    let field_map = fields::load_field_map(path, &version);
+                    let field_map = fields::load_field_map(path, &version, fields_timeout);
                     TsharkStatus::Available(TsharkInfo {
                         path: path.to_path_buf(),
                         version,
@@ -126,7 +219,7 @@ pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
             continue;
         }
 
-        match probe_version(&path) {
+        match probe_version(&path, ver_timeout) {
             Ok(version) => {
                 if !version.is_supported() {
                     if first_too_old.is_none() {
@@ -134,7 +227,7 @@ pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
                     }
                     continue;
                 }
-                let field_map = fields::load_field_map(&path, &version);
+                let field_map = fields::load_field_map(&path, &version, fields_timeout);
                 return TsharkStatus::Available(TsharkInfo {
                     path,
                     version,

@@ -823,16 +823,31 @@ pub fn show_overview_dashboard(
                 );
                 let anom = cap.stats.malformed_count
                     + cap.stats.truncated_count
-                    + cap.stats.fragment_drops;
+                    + cap.stats.fragment_drops
+                    + cap.stats.frag_cache_dropped;
+                let anom_sub = if cap.stats.frag_cache_dropped > 0
+                    || cap.stats.non_stream_endpoints_dropped > 0
+                {
+                    format!(
+                        "畸 {} · 截 {} · 缓丢 {} · 端溢 {} · DSB {}",
+                        cap.stats.malformed_count,
+                        cap.stats.truncated_count,
+                        cap.stats.frag_cache_dropped,
+                        cap.stats.non_stream_endpoints_dropped,
+                        cap.stats.dsb_count
+                    )
+                } else {
+                    format!(
+                        "畸 {} · 截 {} · DSB {}",
+                        cap.stats.malformed_count, cap.stats.truncated_count, cap.stats.dsb_count
+                    )
+                };
                 kpi_card(
                     &mut cols[4],
                     t,
                     "异常与密钥",
                     format!("{anom}"),
-                    format!(
-                        "畸 {} · 截 {} · DSB {}",
-                        cap.stats.malformed_count, cap.stats.truncated_count, cap.stats.dsb_count
-                    ),
+                    anom_sub,
                     if anom > 0 { t.warn } else { t.text_secondary },
                 );
             });
