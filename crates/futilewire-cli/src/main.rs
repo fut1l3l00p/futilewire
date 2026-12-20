@@ -421,8 +421,18 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            let mut exported_paths = Vec::new();
+            let mut exported_paths: Vec<Option<PathBuf>> = Vec::new();
+            let mut skipped_empty = 0usize;
             for a in &artifacts {
+                if a.truncated && a.data.is_empty() {
+                    skipped_empty += 1;
+                    eprintln!(
+                        "警告：工件 #{} ({}) 因内存预算未保留正文内容，已跳过导出",
+                        a.id, a.filename
+                    );
+                    exported_paths.push(None);
+                    continue;
+                }
                 if preserve_name && futilewire_core::extract::is_dangerous_extension(&a.filename) {
                     eprintln!(
                         "警告：保留的文件名带有危险后缀，请勿直接执行：{}",
@@ -430,7 +440,7 @@ fn run() -> Result<(), String> {
                     );
                 }
                 let path = export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
-                exported_paths.push(path);
+                exported_paths.push(Some(path));
             }
 
             if json {
@@ -439,17 +449,33 @@ fn run() -> Result<(), String> {
                     serde_json::to_string_pretty(&artifacts).map_err(|e| e.to_string())?
                 );
             } else {
+                let ok_count = exported_paths.iter().filter(|p| p.is_some()).count();
                 println!(
-                    "共提取并导出 {} 个文件至 {}：",
+                    "共提取 {} 个文件，导出 {ok_count} 个至 {}{}：",
                     artifacts.len(),
-                    out.display()
+                    out.display(),
+                    if skipped_empty > 0 {
+                        format!("（跳过 {skipped_empty} 个预算未保留正文的空制品）")
+                    } else {
+                        String::new()
+                    }
                 );
                 for (a, p) in artifacts.iter().zip(exported_paths.iter()) {
+                    let ord = index
+                        .proto_stream_ord_for(a.stream_id)
+                        .unwrap_or(a.stream_id);
+                    let dest_str = match p {
+                        Some(path) => path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        None => "[跳过：预算未保留正文]".to_string(),
+                    };
                     println!(
                         "  [#{:<2}] {:?} | 流 #{} | {} 字节{} | {} | 风险: {:?} -> {}",
                         a.id,
                         a.source,
-                        a.stream_id,
+                        ord,
                         a.size,
                         if a.truncated { " [截断]" } else { "" },
                         if a.detected_mime.is_empty() {
@@ -458,9 +484,7 @@ fn run() -> Result<(), String> {
                             &a.detected_mime
                         },
                         a.risks,
-                        p.file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_default()
+                        dest_str
                     );
                 }
             }
@@ -517,6 +541,11 @@ fn run() -> Result<(), String> {
                 render_storyline_markdown(&report)
             };
             if let Some(out) = out {
+                let target_dir = out
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                ensure_output_outside_capture_tree(&file, target_dir)?;
                 std::fs::write(&out, format!("{rendered}\n"))
                     .map_err(|e| format!("写入报告失败 {}：{e}", out.display()))?;
                 println!("已写入攻击线报告：{}", out.display());

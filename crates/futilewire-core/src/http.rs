@@ -36,6 +36,8 @@ pub struct HttpTransaction {
     pub spoof_reason: Option<String>,
     pub request_frame: Option<u32>,
     pub response_frame: Option<u32>,
+    pub req_body_truncated: bool,
+    pub resp_body_truncated: bool,
 }
 
 /// Aggregated view of one `(host, path)` pair across HTTP transactions.
@@ -1009,7 +1011,8 @@ pub fn extract_http_transactions_budgeted(
                 .unwrap_or(&[]);
             starts_with_http_method(trimmed)
         };
-        let (req_buf, resp_buf) = if a2b_is_response || b2a_is_request {
+        let req_is_b2a = a2b_is_response || b2a_is_request;
+        let (req_buf, resp_buf) = if req_is_b2a {
             (&b2a[..], &a2b[..])
         } else {
             (&a2b[..], &b2a[..])
@@ -1030,18 +1033,37 @@ pub fn extract_http_transactions_budgeted(
         }
         let mut req_frames: Vec<u32> = Vec::new();
         let mut resp_frames: Vec<u32> = Vec::new();
+        let mut req_fallback: Vec<u32> = Vec::new();
+        let mut resp_fallback: Vec<u32> = Vec::new();
         for &idx in index.packets_for_stream(stream.id).iter() {
-            let Some(meta) = index.meta.get(&idx) else {
+            let idx_usize = idx as usize;
+            let Some(rec) = index.packets.get(idx_usize) else {
                 continue;
             };
-            if meta.http_method.is_some() {
-                req_frames.push(idx);
+            if let Some(meta) = index.meta.get(&idx) {
+                if meta.http_method.is_some() {
+                    req_frames.push(idx);
+                }
+                if let Some(status) = meta.http_status
+                    && !(100..=199).contains(&status)
+                {
+                    resp_frames.push(idx);
+                }
             }
-            if let Some(status) = meta.http_status
-                && !(100..=199).contains(&status)
-            {
-                resp_frames.push(idx);
+            if rec.proto_flags & proto::HTTP != 0 {
+                let dir_is_req = index.packet_is_b2a_fast(idx_usize) == req_is_b2a;
+                if dir_is_req {
+                    req_fallback.push(idx);
+                } else {
+                    resp_fallback.push(idx);
+                }
             }
+        }
+        if req_frames.is_empty() {
+            req_frames = req_fallback;
+        }
+        if resp_frames.is_empty() {
+            resp_frames = resp_fallback;
         }
         for i in 0..count {
             let req = requests.get(i);
@@ -1065,13 +1087,17 @@ pub fn extract_http_transactions_budgeted(
                 .to_string();
             let mut req_body = req.map(|r| r.body.clone()).unwrap_or_default();
             let mut resp_body = resp.map(|r| r.body.clone()).unwrap_or_default();
+            let mut req_body_truncated = false;
+            let mut resp_body_truncated = false;
             let remaining = max_global_bytes.saturating_sub(global_body_bytes);
             if req_body.len() > remaining {
                 req_body.truncate(remaining);
+                req_body_truncated = true;
             }
             let remaining = remaining.saturating_sub(req_body.len());
             if resp_body.len() > remaining {
                 resp_body.truncate(remaining);
+                resp_body_truncated = true;
             }
             global_body_bytes = global_body_bytes
                 .saturating_add(req_body.len())
@@ -1108,8 +1134,10 @@ pub fn extract_http_transactions_budgeted(
                 is_static_ext,
                 spoof_exempt,
                 spoof_reason,
-                request_frame: req_frames.get(i).copied(),
-                response_frame: resp_frames.get(i).copied(),
+                request_frame: req_frames.get(i).or_else(|| req_frames.first()).copied(),
+                response_frame: resp_frames.get(i).or_else(|| resp_frames.first()).copied(),
+                req_body_truncated,
+                resp_body_truncated,
             });
         }
     }

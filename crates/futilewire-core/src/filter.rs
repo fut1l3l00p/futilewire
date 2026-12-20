@@ -626,6 +626,7 @@ struct PacketCtx<'a> {
     endpoints: Option<(IpAddr, IpAddr)>,
     stream: Option<&'a StreamSummary>,
     is_b2a: bool,
+    has_ts: bool,
     stream_http_hosts: Option<&'a HashMap<u32, String>>,
     tcp_stream_ord: &'a HashMap<u32, u32>,
     udp_stream_ord: &'a HashMap<u32, u32>,
@@ -776,7 +777,11 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         FieldId::FrameLen => vec![Scalar::Num(ctx.record.origlen as i128)],
         FieldId::FrameCapLen => vec![Scalar::Num(ctx.record.caplen as i128)],
         FieldId::FrameTimeRelative => {
-            vec![Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0)]
+            if ctx.has_ts {
+                vec![Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0)]
+            } else {
+                Vec::new()
+            }
         }
         FieldId::IpAddr => {
             let mut out = Vec::new();
@@ -1369,15 +1374,15 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
         if parse_needed {
             if file.is_none() {
                 file = Some(std::fs::File::open(&index.path).map_err(|err| {
-                    FilterError::Syntax(format!("无法打开抓包文件 {}：{err}", index.path.display()))
+                    FilterError::Io(format!("无法打开抓包文件 {}：{err}", index.path.display()))
                 })?);
             }
             let f = file.as_mut().expect("capture file opened above");
             f.seek(SeekFrom::Start(record.file_offset))
-                .map_err(|err| FilterError::Syntax(format!("定位抓包数据失败：{err}")))?;
+                .map_err(|err| FilterError::Io(format!("定位抓包数据失败：{err}")))?;
             raw.resize(record.caplen as usize, 0);
             f.read_exact(&mut raw)
-                .map_err(|err| FilterError::Syntax(format!("读取抓包数据失败：{err}")))?;
+                .map_err(|err| FilterError::Io(format!("读取抓包数据失败：{err}")))?;
             parsed_storage = Some(protocols::parse_packet(&raw, record.link_type));
         }
         let parsed = parsed_storage.as_ref();
@@ -1401,6 +1406,7 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
             endpoints,
             stream,
             is_b2a: index.packet_is_b2a_fast(i),
+            has_ts: index.packet_has_timestamp(i),
             stream_http_hosts: stream_http_hosts.as_ref(),
             tcp_stream_ord: &tcp_stream_ord,
             udp_stream_ord: &udp_stream_ord,

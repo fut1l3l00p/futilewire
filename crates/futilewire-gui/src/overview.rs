@@ -95,6 +95,7 @@ pub struct EndpointRow {
 #[derive(Clone)]
 pub struct ConvRow {
     pub id: u32,
+    pub display_ord: u32,
     pub proto_label: String,
     pub app_proto: Option<String>,
     pub src: String,
@@ -252,7 +253,7 @@ impl OverviewStats {
             } else if f & proto::WIRELESS_80211 != 0 || matches!(rec.link_type, 105 | 127) {
                 wifi_c.0 += 1;
                 wifi_c.1 += b;
-            } else if f & proto::BLUETOOTH != 0 || matches!(rec.link_type, 201 | 254) {
+            } else if f & proto::BLUETOOTH != 0 || matches!(rec.link_type, 195 | 200 | 201 | 254) {
                 bt_c.0 += 1;
                 bt_c.1 += b;
             } else {
@@ -474,19 +475,12 @@ impl OverviewStats {
                 TransportProto::Other(_) => "Other",
             };
             let proto_label = s.app_proto.clone().unwrap_or_else(|| trans_str.to_string());
-            let src = if s.src_port != 0 {
-                format!("{}:{}", s.src_ip, s.src_port)
-            } else {
-                s.src_ip.to_string()
-            };
-            let dst = if s.dst_port != 0 {
-                format!("{}:{}", s.dst_ip, s.dst_port)
-            } else {
-                s.dst_ip.to_string()
-            };
+            let src = CaptureIndex::format_endpoint(s.src_ip, s.src_port);
+            let dst = CaptureIndex::format_endpoint(s.dst_ip, s.dst_port);
 
             conversations.push(ConvRow {
                 id: s.id,
+                display_ord: s.proto_stream_ord,
                 proto_label,
                 app_proto: s.app_proto.clone(),
                 src,
@@ -1374,8 +1368,8 @@ pub fn show_overview_dashboard(
                                             let c = rows[row.index()];
                                             row.col(|ui| {
                                                 if ui
-                                                    .link(RichText::new(format!("#{}", c.id)).monospace().color(t.primary))
-                                                    .on_hover_text("点击追踪该会话流")
+                                                    .link(RichText::new(format!("#{}", c.display_ord)).monospace().color(t.primary))
+                                                    .on_hover_text("点击追踪该会话流（按协议内序号，与 tcp/udp.stream 一致）")
                                                     .clicked()
                                                 {
                                                     action = Some(OverviewAction::FollowStream(c.id));

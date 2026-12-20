@@ -147,6 +147,7 @@ struct FlowState {
     stream_id: u32,
     seen_fin_or_rst: bool,
     initial_syn_seq: Option<u32>,
+    seen_non_syn: bool,
 }
 
 struct IndexBuilder<F> {
@@ -165,6 +166,8 @@ struct IndexBuilder<F> {
     min_ts_us: Option<i64>,
     max_ts_us: Option<i64>,
     flows: HashMap<FlowKey, FlowState>,
+    next_tcp_ord: u32,
+    next_udp_ord: u32,
     fragments: IpFragmentReassembler,
     reassembled_frags: HashMap<u32, (u8, Vec<u8>)>,
     frag_cache_bytes: usize,
@@ -192,6 +195,8 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             min_ts_us: None,
             max_ts_us: None,
             flows: HashMap::new(),
+            next_tcp_ord: 0,
+            next_udp_ord: 0,
             fragments: IpFragmentReassembler::with_config(config),
             reassembled_frags: HashMap::new(),
             frag_cache_bytes: 0,
@@ -260,6 +265,9 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                             self.frag_cache_bytes += full.len();
                             self.reassembled_frags
                                 .insert(packet_index as u32, (frag.protocol, full.clone()));
+                        } else {
+                            self.stats.frag_cache_dropped =
+                                self.stats.frag_cache_dropped.saturating_add(1);
                         }
                         protocols::reparse_reassembled(&mut parsed, frag.protocol, &full);
                     }
@@ -298,12 +306,23 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                     && (state.seen_fin_or_rst
                         || state
                             .initial_syn_seq
-                            .is_some_and(|s| Some(s) != parsed.tcp_seq))
+                            .is_some_and(|s| Some(s) != parsed.tcp_seq)
+                        || (state.initial_syn_seq.is_none() && state.seen_non_syn))
             });
             let id = if should_split || !self.flows.contains_key(&key) {
                 let id = self.streams.len() as u32;
+                let proto_stream_ord = if is_tcp {
+                    let ord = self.next_tcp_ord;
+                    self.next_tcp_ord = self.next_tcp_ord.saturating_add(1);
+                    ord
+                } else {
+                    let ord = self.next_udp_ord;
+                    self.next_udp_ord = self.next_udp_ord.saturating_add(1);
+                    ord
+                };
                 self.streams.push(StreamSummary {
                     id,
+                    proto_stream_ord,
                     proto: transport_kind.unwrap_or(TransportProto::Other(proto_num)),
                     src_ip,
                     dst_ip,
@@ -324,6 +343,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                         stream_id: id,
                         seen_fin_or_rst: false,
                         initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
+                        seen_non_syn: is_tcp && !is_pure_syn,
                     },
                 );
                 id
@@ -332,8 +352,12 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                     .flows
                     .get_mut(&key)
                     .expect("flow exists for existing stream");
-                if is_pure_syn && state.initial_syn_seq.is_none() {
-                    state.initial_syn_seq = Some(tcp_seq);
+                if is_tcp {
+                    if is_pure_syn && state.initial_syn_seq.is_none() {
+                        state.initial_syn_seq = Some(tcp_seq);
+                    } else if !is_pure_syn {
+                        state.seen_non_syn = true;
+                    }
                 }
                 state.stream_id
             };

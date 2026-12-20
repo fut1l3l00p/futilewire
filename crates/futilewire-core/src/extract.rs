@@ -365,7 +365,29 @@ fn zip_internal_local_header_offsets(data: &[u8]) -> HashSet<usize> {
     offsets
 }
 
-fn embedded_magic_offsets(data: &[u8]) -> Vec<usize> {
+fn is_php_source(filename: &str, declared_mime: &str, data: &[u8]) -> bool {
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "php" | "phtml" | "php3" | "php4" | "php5" | "php7" | "phps" | "inc"
+    ) {
+        return true;
+    }
+    if declared_mime.to_ascii_lowercase().contains("php") {
+        return true;
+    }
+    let trimmed = data
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &data[i..])
+        .unwrap_or(&[]);
+    trimmed.starts_with(b"<?php")
+}
+
+fn embedded_magic_offsets(data: &[u8], skip_php_tags: bool) -> Vec<usize> {
     let zip_local_offsets = if data.starts_with(b"PK\x03\x04") {
         zip_internal_local_header_offsets(data)
     } else {
@@ -380,9 +402,15 @@ fn embedded_magic_offsets(data: &[u8]) -> Vec<usize> {
         if zip_local_offsets.contains(&start) {
             continue;
         }
+        let pat = m.pattern().as_usize();
         // Two-byte "MZ" is only a valid embedded executable if it points to
         // a real PE header.
-        if m.pattern().as_usize() == 1 && !has_pe_header(data, start) {
+        if pat == 1 && !has_pe_header(data, start) {
+            continue;
+        }
+        // Multiple `<?php` blocks inside a legitimate PHP file are not embedded
+        // second-layer magics (N-08).
+        if pat == 6 && skip_php_tags {
             continue;
         }
         offsets.push(start);
@@ -500,7 +528,7 @@ fn analyze_file(filename: &str, declared_mime: &str, data: &[u8]) -> Analysis {
         notes.push(format!("图片结束标记之后发现尾随夹带数据（偏移 {off}）"));
     }
 
-    let embedded = embedded_magic_offsets(data);
+    let embedded = embedded_magic_offsets(data, is_php_source(filename, declared_mime, data));
     if let Some(first) = embedded.first().copied() {
         risks.push(ArtifactRisk::EmbeddedMagic);
         notes.push(format!(
@@ -594,7 +622,7 @@ fn has_suspicious_body_shape(body: &[u8]) -> bool {
     {
         return true;
     }
-    !embedded_magic_offsets(body).is_empty()
+    !embedded_magic_offsets(body, is_php_source("", "", body)).is_empty()
 }
 
 fn is_binary_declared_mime(content_type: &str) -> bool {
@@ -774,10 +802,12 @@ fn stream_is_ftp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     if stream.src_port == 21 || stream.dst_port == 21 {
         return true;
     }
-    index
-        .packets_for_stream(stream.id)
-        .iter()
-        .any(|&idx| (index.packets[idx as usize].proto_flags & proto::FTP) != 0)
+    index.packets_for_stream(stream.id).iter().any(|&idx| {
+        index
+            .packets
+            .get(idx as usize)
+            .is_some_and(|p| (p.proto_flags & proto::FTP) != 0)
+    })
 }
 
 fn find_subslice_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
@@ -851,6 +881,17 @@ fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+enum PendingFtpCmd {
+    List {
+        cmd_pkt: u32,
+    },
+    Transfer {
+        is_retr: bool,
+        filename: String,
+        cmd_pkt: u32,
+    },
+}
+
 fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
     let mut consumed_streams: BTreeSet<u32> = BTreeSet::new();
@@ -863,13 +904,21 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
         let pkt_indices = index.packets_for_stream(control.id);
 
         let mut pending_data_port: Option<u16> = None;
-        let mut waiting_transfers: std::collections::VecDeque<(bool, String, u32)> =
+        let mut waiting_cmds: std::collections::VecDeque<PendingFtpCmd> =
             std::collections::VecDeque::new();
         let mut transfers: Vec<(bool, String, u16, u32)> = Vec::new(); // (is_retr, filename, port, cmd_pkt)
         let mut a2b_tail = String::new();
         let mut b2a_tail = String::new();
         let mut pending_dir_cmd = false;
         let mut seen_list_data_ports: Vec<(u16, u32)> = Vec::new();
+        let mut server_ip: Option<std::net::IpAddr> = if control.dst_port == 21 {
+            Some(control.dst_ip)
+        } else if control.src_port == 21 {
+            Some(control.src_ip)
+        } else {
+            None
+        };
+        let mut seen_tcp_segs: HashSet<(bool, u32, usize)> = HashSet::new();
 
         for &pkt_idx in pkt_indices {
             let rec = match index.packets.get(pkt_idx as usize) {
@@ -879,12 +928,26 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
             let Ok(bytes) = index.read_packet_bytes(pkt_idx as usize) else {
                 continue;
             };
-            let parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
-            let payload = parsed.l4_payload(&bytes);
+            let mut parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
+            let payload_buf;
+            let payload: &[u8] =
+                if let Some((proto_num, full)) = index.reassembled_frags.get(&pkt_idx) {
+                    crate::protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+                    payload_buf = full;
+                    payload_buf.get(parsed.l4_payload_offset..).unwrap_or(&[])
+                } else {
+                    parsed.l4_payload(&bytes)
+                };
             if payload.is_empty() {
                 continue;
             }
             let is_b2a = index.packet_is_b2a_fast(pkt_idx as usize);
+            // Deduplicate exact TCP retransmissions on control stream (N-02).
+            if let Some(seq) = parsed.tcp_seq
+                && !seen_tcp_segs.insert((is_b2a, seq, payload.len()))
+            {
+                continue;
+            }
             let tail = if is_b2a { &mut b2a_tail } else { &mut a2b_tail };
             tail.push_str(&String::from_utf8_lossy(payload));
 
@@ -894,25 +957,58 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 tail.drain(..=pos);
                 complete_lines.push(line);
             }
+            let pkt_src_ip = if is_b2a {
+                control.dst_ip
+            } else {
+                control.src_ip
+            };
             for line in complete_lines {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Some(p) = parse_passive_227(trimmed).or_else(|| parse_epsv_229(trimmed)) {
-                    if let Some((is_retr, name, cmd_pkt)) = waiting_transfers.pop_front() {
-                        transfers.push((is_retr, name, p, cmd_pkt));
-                    } else {
-                        pending_data_port = Some(p);
+                let is_reply_line = trimmed.len() >= 3
+                    && trimmed.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+                    && matches!(trimmed.as_bytes().get(3), None | Some(b' ') | Some(b'-'));
+                if is_reply_line && server_ip.is_none() {
+                    server_ip = Some(pkt_src_ip);
+                }
+                let is_from_server = server_ip == Some(pkt_src_ip) || is_reply_line;
+                if is_from_server {
+                    if let Some(p) = parse_passive_227(trimmed).or_else(|| parse_epsv_229(trimmed))
+                    {
+                        match waiting_cmds.pop_front() {
+                            Some(PendingFtpCmd::Transfer {
+                                is_retr,
+                                filename,
+                                cmd_pkt,
+                            }) => transfers.push((is_retr, filename, p, cmd_pkt)),
+                            Some(PendingFtpCmd::List { cmd_pkt }) => {
+                                seen_list_data_ports.push((p, cmd_pkt))
+                            }
+                            None => pending_data_port = Some(p),
+                        }
+                        continue;
                     }
+                    if pending_dir_cmd && trimmed.starts_with("226") {
+                        pending_dir_cmd = false;
+                    }
+                    // Never treat server lines (e.g. `211-Features: ... MLSD`) as client commands!
                     continue;
                 }
+
                 if let Some(p) = parse_port_command(trimmed).or_else(|| parse_eprt_command(trimmed))
                 {
-                    if let Some((is_retr, name, cmd_pkt)) = waiting_transfers.pop_front() {
-                        transfers.push((is_retr, name, p, cmd_pkt));
-                    } else {
-                        pending_data_port = Some(p);
+                    match waiting_cmds.pop_front() {
+                        Some(PendingFtpCmd::Transfer {
+                            is_retr,
+                            filename,
+                            cmd_pkt,
+                        }) => transfers.push((is_retr, filename, p, cmd_pkt)),
+                        Some(PendingFtpCmd::List { cmd_pkt }) => {
+                            seen_list_data_ports.push((p, cmd_pkt))
+                        }
+                        None => pending_data_port = Some(p),
                     }
                     continue;
                 }
@@ -926,6 +1022,8 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 {
                     if let Some(p) = pending_data_port.take() {
                         seen_list_data_ports.push((p, pkt_idx));
+                    } else {
+                        waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: pkt_idx });
                     }
                     pending_dir_cmd = true;
                     continue;
@@ -938,13 +1036,14 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                         if let Some(port) = pending_data_port.take() {
                             transfers.push((is_retr, name, port, pkt_idx));
                         } else {
-                            waiting_transfers.push_back((is_retr, name, pkt_idx));
+                            waiting_cmds.push_back(PendingFtpCmd::Transfer {
+                                is_retr,
+                                filename: name,
+                                cmd_pkt: pkt_idx,
+                            });
                         }
                     }
                     continue;
-                }
-                if pending_dir_cmd && upper.starts_with("226") {
-                    pending_dir_cmd = false;
                 }
             }
         }
@@ -955,14 +1054,26 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 continue;
             }
             let upper = trimmed.to_ascii_uppercase();
+            let last_pkt = pkt_indices.last().copied().unwrap_or(control.last_pkt);
             if (upper.starts_with("RETR ") || upper.starts_with("STOR ")) && trimmed.len() > 5 {
                 let is_retr = upper.starts_with("RETR ");
                 let name = trimmed[5..].trim().to_string();
-                if !name.is_empty()
-                    && let Some(port) = pending_data_port.take()
-                {
-                    let last_pkt = pkt_indices.last().copied().unwrap_or(control.last_pkt);
-                    transfers.push((is_retr, name, port, last_pkt));
+                if !name.is_empty() {
+                    if let Some(port) = pending_data_port.take() {
+                        transfers.push((is_retr, name, port, last_pkt));
+                    } else {
+                        waiting_cmds.push_back(PendingFtpCmd::Transfer {
+                            is_retr,
+                            filename: name,
+                            cmd_pkt: last_pkt,
+                        });
+                    }
+                }
+            } else if upper == "LIST" || upper == "NLST" || upper == "MLSD" {
+                if let Some(port) = pending_data_port.take() {
+                    seen_list_data_ports.push((port, last_pkt));
+                } else {
+                    waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: last_pkt });
                 }
             }
         }
@@ -1020,7 +1131,10 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
             let Ok(data_payload) = index.follow_stream(data_stream.id, max_file_bytes) else {
                 continue;
             };
-            let server_is_data_src = data_stream.src_port == port;
+            let server_is_data_src = match server_ip {
+                Some(ip) => data_stream.src_ip == ip,
+                None => data_stream.src_port == port,
+            };
             let want_b2a = if is_retr {
                 !server_is_data_src
             } else {
@@ -1184,7 +1298,11 @@ fn decode_base64_text(raw: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn parse_mime_part(part: &[u8], fallback_index: usize) -> Option<(String, String, Vec<u8>)> {
+fn parse_mime_part(
+    part: &[u8],
+    fallback_index: usize,
+    strip_terminal_dot: bool,
+) -> Option<(String, String, Vec<u8>)> {
     let sep = find_subslice(part, b"\r\n\r\n")
         .map(|p| (p, 4))
         .or_else(|| find_subslice(part, b"\n\n").map(|p| (p, 2)))?;
@@ -1220,7 +1338,11 @@ fn parse_mime_part(part: &[u8], fallback_index: usize) -> Option<(String, String
     while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
         body.pop();
     }
-    if body.last() == Some(&b'.') && body.len() >= 2 && body[body.len() - 2] == b'\n' {
+    if strip_terminal_dot
+        && body.last() == Some(&b'.')
+        && body.len() >= 2
+        && body[body.len() - 2] == b'\n'
+    {
         body.pop();
         while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
             body.pop();
@@ -1275,7 +1397,7 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
                     end -= 1;
                 }
                 if end > start
-                    && let Some((name, mime, data)) = parse_mime_part(&raw[start..end], idx)
+                    && let Some((name, mime, data)) = parse_mime_part(&raw[start..end], idx, false)
                 {
                     idx += 1;
                     attachments.push((name, mime, data));
@@ -1293,7 +1415,7 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
             current_start = Some(part_start);
             search_from = part_start;
         }
-    } else if let Some((name, mime, data)) = parse_mime_part(raw, 0) {
+    } else if let Some((name, mime, data)) = parse_mime_part(raw, 0, true) {
         attachments.push((name, mime, data));
     }
     attachments
@@ -1313,10 +1435,12 @@ fn stream_is_smtp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     if matches!(stream.src_port, 25 | 587) || matches!(stream.dst_port, 25 | 587) {
         return true;
     }
-    index
-        .packets_for_stream(stream.id)
-        .iter()
-        .any(|&idx| (index.packets[idx as usize].proto_flags & proto::SMTP) != 0)
+    index.packets_for_stream(stream.id).iter().any(|&idx| {
+        index
+            .packets
+            .get(idx as usize)
+            .is_some_and(|p| (p.proto_flags & proto::SMTP) != 0)
+    })
 }
 
 fn extract_smtp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
@@ -1413,7 +1537,10 @@ pub fn carve_polyglot_children(parent: &ExtractedArtifact) -> Vec<ExtractedArtif
     {
         starts.insert(off);
     }
-    for off in embedded_magic_offsets(&parent.data) {
+    for off in embedded_magic_offsets(
+        &parent.data,
+        is_php_source(&parent.filename, &parent.declared_mime, &parent.data),
+    ) {
         if off < parent.data.len() {
             starts.insert(off);
         }
@@ -1720,11 +1847,18 @@ fn split_name_for_collision(name: &str) -> (&str, &str) {
 }
 
 /// Export an artifact into `dest_dir` with a sanitized, collision-free name.
+/// Refuses to write a 0-byte file for artifacts whose body was dropped by budget limits (N-01).
 pub fn export_artifact(
     artifact: &ExtractedArtifact,
     dest_dir: &Path,
     preserve_name: bool,
 ) -> Result<PathBuf, CoreError> {
+    if artifact.truncated && artifact.data.is_empty() {
+        return Err(CoreError::Malformed(format!(
+            "工件 `{}` 因内存预算未保留正文内容（原大小 {} 字节），拒绝导出 0 字节文件",
+            artifact.filename, artifact.size
+        )));
+    }
     std::fs::create_dir_all(dest_dir)?;
     let base_name = if preserve_name {
         let raw = if artifact.filename.trim().is_empty() {

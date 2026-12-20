@@ -103,6 +103,28 @@ fn is_blank_or_separator_value(value: &str) -> bool {
             .all(|c| c.is_whitespace() || matches!(c, '&' | '/' | ';' | '?' | '=' | ',' | ':'))
 }
 
+fn stream_might_be_http(index: &CaptureIndex, stream: &crate::model::StreamSummary) -> bool {
+    if stream.proto != TransportProto::Tcp {
+        return false;
+    }
+    if stream
+        .app_proto
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("HTTP"))
+    {
+        return true;
+    }
+    if matches!(stream.src_port, 80 | 8080 | 8000) || matches!(stream.dst_port, 80 | 8080 | 8000) {
+        return true;
+    }
+    index.packets_for_stream(stream.id).iter().any(|&idx| {
+        index
+            .packets
+            .get(idx as usize)
+            .is_some_and(|p| (p.proto_flags & proto::HTTP) != 0)
+    })
+}
+
 fn push_flag_matches(
     regex: &Regex,
     text: &str,
@@ -360,7 +382,7 @@ pub fn find_default_clues(
         if out.len() >= max_hits {
             break;
         }
-        if http_stream_ids.contains(&stream.id) {
+        if http_stream_ids.contains(&stream.id) || stream_might_be_http(index, stream) {
             continue;
         }
         let Ok(payload) = index.follow_stream(stream.id, DEFAULT_STREAM_SCAN_BYTES) else {
@@ -449,7 +471,15 @@ pub fn search_clues(
         } else {
             format!("{}?{}", txn.path, txn.query)
         };
-        if push_regex_hits(&regex, &url, "HTTP URL", sid, None, &mut out, max_hits) {
+        if push_regex_hits(
+            &regex,
+            &url,
+            "HTTP URL",
+            sid,
+            txn.request_frame,
+            &mut out,
+            max_hits,
+        ) {
             return Ok(out);
         }
         let req_headers_text: String = txn
@@ -463,7 +493,7 @@ pub fn search_clues(
                 &req_headers_text,
                 "HTTP 请求头",
                 sid,
-                None,
+                txn.request_frame,
                 &mut out,
                 max_hits,
             )
@@ -477,7 +507,7 @@ pub fn search_clues(
                 &text,
                 "HTTP 请求正文",
                 sid,
-                None,
+                txn.request_frame,
                 &mut out,
                 max_hits,
             ) {
@@ -495,7 +525,7 @@ pub fn search_clues(
                 &resp_headers_text,
                 "HTTP 响应头",
                 sid,
-                None,
+                txn.response_frame,
                 &mut out,
                 max_hits,
             )
@@ -509,7 +539,7 @@ pub fn search_clues(
                 &text,
                 "HTTP 响应正文",
                 sid,
-                None,
+                txn.response_frame,
                 &mut out,
                 max_hits,
             ) {
@@ -573,7 +603,7 @@ pub fn search_clues(
                 &text,
                 label,
                 Some(stream.id),
-                None,
+                Some(stream.first_pkt),
                 &mut out,
                 max_hits,
             ) {

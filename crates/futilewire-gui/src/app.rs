@@ -70,6 +70,7 @@ enum WorkerEvent {
     },
     WorkbenchScanDone {
         capture_gen: u64,
+        clues_gen: u64,
         txns: Vec<HttpTransaction>,
         paths: Vec<HttpPathNode>,
         artifacts: Vec<ExtractedArtifact>,
@@ -261,6 +262,7 @@ impl FutilewireApp {
             return;
         };
         let capture_gen = self.capture_gen;
+        let clues_gen = self.clues_gen;
         if self.workbench_scanning_gen == Some(capture_gen) {
             return;
         }
@@ -273,6 +275,7 @@ impl FutilewireApp {
             let clues = find_default_clues(&cap, &txns, 300);
             let _ = tx.send(WorkerEvent::WorkbenchScanDone {
                 capture_gen,
+                clues_gen,
                 txns,
                 paths,
                 artifacts,
@@ -569,6 +572,7 @@ impl FutilewireApp {
                 }
                 WorkerEvent::WorkbenchScanDone {
                     capture_gen,
+                    clues_gen,
                     txns,
                     paths,
                     artifacts,
@@ -583,7 +587,10 @@ impl FutilewireApp {
                     self.http_txns = Arc::new(txns);
                     self.http_paths = paths;
                     self.artifacts = artifacts;
-                    self.clues = clues;
+                    // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
+                    if clues_gen == self.clues_gen {
+                        self.clues = clues;
+                    }
                     ctx.request_repaint();
                 }
                 WorkerEvent::CluesDone {
@@ -1858,15 +1865,20 @@ impl FutilewireApp {
                             row.col(|ui| {
                                 paint_bg(ui, false);
                                 ui.add_space(6.0);
+                                let ts_text = if cap.packet_has_timestamp(pkt_idx as usize) {
+                                    format!("{:.6}", rec.ts_rel_us as f64 / 1_000_000.0)
+                                } else {
+                                    "—".to_string()
+                                };
                                 let resp = ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "{:.6}",
-                                            rec.ts_rel_us as f64 / 1_000_000.0
-                                        ))
-                                        .monospace()
-                                        .size(11.8)
-                                        .color(t.text_primary),
+                                        RichText::new(ts_text).monospace().size(11.8).color(
+                                            if cap.packet_has_timestamp(pkt_idx as usize) {
+                                                t.text_primary
+                                            } else {
+                                                t.text_muted
+                                            },
+                                        ),
                                     )
                                     .truncate()
                                     .sense(egui::Sense::click()),
@@ -1955,7 +1967,9 @@ impl FutilewireApp {
                                 let st = if rec.stream_id == NO_STREAM {
                                     "—".to_string()
                                 } else {
-                                    rec.stream_id.to_string()
+                                    cap.proto_stream_ord_for(rec.stream_id)
+                                        .unwrap_or(rec.stream_id)
+                                        .to_string()
                                 };
                                 let resp = ui.add(
                                     egui::Label::new(

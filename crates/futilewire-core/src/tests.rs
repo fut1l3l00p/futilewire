@@ -143,6 +143,7 @@ fn stream_summary(
 ) -> StreamSummary {
     StreamSummary {
         id,
+        proto_stream_ord: id,
         proto: TransportProto::Tcp,
         src_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::from(src_ip)),
         dst_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::from(dst_ip)),
@@ -561,6 +562,8 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         spoof_reason: None,
         request_frame: None,
         response_frame: None,
+        req_body_truncated: false,
+        resp_body_truncated: false,
     };
     let index = CaptureIndex {
         path: PathBuf::from("nonexistent.pcap"),
@@ -788,6 +791,8 @@ fn http_txn(path: &str, content_type: &str, body: &[u8]) -> HttpTransaction {
         spoof_reason: None,
         request_frame: None,
         response_frame: None,
+        req_body_truncated: false,
+        resp_body_truncated: false,
     }
 }
 
@@ -1396,5 +1401,297 @@ fn http_rfc5987_filename_and_chunked_trailer_work() {
     let txns = extract_http_transactions(&index, 4096);
     assert_eq!(txns.len(), 1);
     assert_eq!(txns[0].resp_filename.as_deref(), Some("测试.txt"));
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn budget_exhausted_artifact_refuses_zero_byte_export() {
+    let mut index = build_index(Vec::new(), Vec::new());
+    index.max_global_bytes = 5;
+    let body = b"<?php echo 1; ?>\n<?php echo 2; ?>";
+    let txn = http_txn("/shell.php", "application/octet-stream", body);
+    let artifacts = extract_artifacts(&index, &[txn], 4096);
+    assert_eq!(artifacts.len(), 1);
+    assert!(artifacts[0].truncated);
+    assert!(artifacts[0].data.is_empty());
+
+    let out_dir = temp_path("n01_export_refuse");
+    let err = export_artifact(&artifacts[0], &out_dir, true).unwrap_err();
+    assert!(err.to_string().contains("0 字节") || err.to_string().contains("未保留"));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn php_file_with_multiple_php_tags_is_not_flagged_embedded_magic() {
+    let index = build_index(Vec::new(), Vec::new());
+    let body = b"<?php echo 1; ?>\n<?php echo 2; ?>";
+    let mut txn = http_txn("/shell.php", "application/x-php", body);
+    txn.resp_filename = Some("shell.php".to_string());
+    let artifacts = extract_artifacts(&index, &[txn], 4096);
+    assert_eq!(artifacts.len(), 1);
+    assert!(
+        !artifacts[0].risks.contains(&ArtifactRisk::EmbeddedMagic),
+        "risks={:?}",
+        artifacts[0].risks
+    );
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn ftp_control_retransmit_does_not_duplicate_or_misbind() {
+    let client = [10, 6, 0, 1];
+    let server = [10, 6, 0, 2];
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                45000,
+                1,
+                b"227 Entering Passive Mode (10,6,0,2,195,80)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 45000, 21, 10, b"RETR a.txt\r\n"),
+        },
+        // Exact TCP retransmission of RETR a.txt (same seq=10, same payload len)
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 15,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(client, server, 45000, 21, 10, b"RETR a.txt\r\n"),
+        },
+        FrameSpec {
+            stream_id: 1,
+            is_b2a: false,
+            ts_rel_us: 20,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50000, 45001, 1, b"DATA-ONE-REAL"),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 30,
+            flags: proto::TCP | proto::FTP,
+            bytes: tcp_frame(
+                server,
+                client,
+                21,
+                45000,
+                50,
+                b"227 Entering Passive Mode (10,6,0,2,195,81)\r\n",
+            ),
+        },
+        FrameSpec {
+            stream_id: 2,
+            is_b2a: false,
+            ts_rel_us: 40,
+            flags: proto::TCP,
+            bytes: tcp_frame(server, client, 50001, 45002, 1, b"DATA-TWO-NEXT"),
+        },
+    ];
+    let streams = vec![
+        stream_summary(0, client, server, 45000, 21, Some("FTP"), 4),
+        stream_summary(1, server, client, 50000, 45001, None, 1),
+        stream_summary(2, server, client, 50001, 45002, None, 1),
+    ];
+    let index = build_index(frames, streams);
+    let artifacts = extract_artifacts(&index, &[], 4096);
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].filename, "a.txt");
+    assert_eq!(artifacts[0].data, b"DATA-ONE-REAL");
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn tcp_midstream_data_then_pure_syn_splits_stream() {
+    let data = build_tcp_frame(
+        [10, 7, 0, 1],
+        [10, 7, 0, 2],
+        50000,
+        80,
+        100,
+        1,
+        0x18,
+        b"old",
+    );
+    let syn = build_tcp_frame([10, 7, 0, 1], [10, 7, 0, 2], 50000, 80, 5000, 0, 0x02, b"");
+    let path = temp_path("n03_midstream_syn.pcap");
+    write_pcap_packets(&path, &[(1_000_000, data), (1_100_000, syn)]);
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+    assert_eq!(index.streams.len(), 2);
+    assert_ne!(index.packets[0].stream_id, index.packets[1].stream_id);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn http_global_budget_sets_body_truncated_flags() {
+    let client = [10, 9, 0, 1];
+    let server = [10, 9, 0, 2];
+    let req = b"GET /blob HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: 20\r\n\r\n12345678901234567890";
+    let frames = vec![
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: false,
+            ts_rel_us: 0,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(client, server, 44000, 80, 1, req),
+        },
+        FrameSpec {
+            stream_id: 0,
+            is_b2a: true,
+            ts_rel_us: 10,
+            flags: proto::TCP | proto::HTTP,
+            bytes: tcp_frame(server, client, 80, 44000, 1, resp),
+        },
+    ];
+    let index = build_index(
+        frames,
+        vec![stream_summary(
+            0,
+            client,
+            server,
+            44000,
+            80,
+            Some("HTTP"),
+            2,
+        )],
+    );
+    let txns = extract_http_transactions_budgeted(&index, 1024, 5);
+    assert_eq!(txns.len(), 1);
+    assert_eq!(txns[0].resp_body.len(), 5);
+    assert!(txns[0].resp_body_truncated);
+    assert!(!txns[0].req_body_truncated);
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn ipv6_endpoint_formats_with_brackets_and_stream_ords_align() {
+    let v6a: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+    let v6b: std::net::IpAddr = "2001:db8::2".parse().unwrap();
+    assert_eq!(
+        CaptureIndex::format_endpoint(v6a, 40000),
+        "[2001:db8::1]:40000"
+    );
+    assert_eq!(CaptureIndex::format_endpoint(v6b, 0), "2001:db8::2");
+
+    let mut tcp0 = stream_summary(0, [10, 0, 0, 1], [10, 0, 0, 2], 1000, 80, None, 1);
+    tcp0.proto_stream_ord = 0;
+    let mut udp0 = stream_summary(1, [10, 0, 0, 1], [10, 0, 0, 3], 2000, 53, None, 1);
+    udp0.proto = TransportProto::Udp;
+    udp0.proto_stream_ord = 0;
+    let mut tcp1 = stream_summary(2, [10, 0, 0, 1], [10, 0, 0, 4], 3000, 443, None, 1);
+    tcp1.proto_stream_ord = 1;
+    let index = build_index(Vec::new(), vec![tcp0, udp0, tcp1]);
+    assert_eq!(index.proto_stream_ord_for(2), Some(1));
+    assert_eq!(index.proto_stream_ord_for(1), Some(0));
+    let _ = std::fs::remove_file(&index.path);
+}
+
+#[test]
+fn btsnoop_datalink_1003_and_1004_parse_as_bluetooth() {
+    for dl in [1003u32, 1004u32] {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"btsnoop\0");
+        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&dl.to_be_bytes());
+        let pkt = [0x01u8, 0x03, 0x0c, 0x00];
+        raw.extend_from_slice(&(pkt.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&(pkt.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&0x01u32.to_be_bytes()); // recv
+        raw.extend_from_slice(&0u32.to_be_bytes());
+        raw.extend_from_slice(&0x00dc_ddb3_0f2f_8000i64.to_be_bytes());
+        raw.extend_from_slice(&pkt);
+        let path = temp_path(&format!("btsnoop_{dl}.log"));
+        std::fs::write(&path, raw).unwrap();
+        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.packets.len(), 1);
+        assert_eq!(index.stats.malformed_count, 0);
+        assert!(index.stats.has_bluetooth);
+        assert_eq!(index.packet_protocol_label(0), "Bluetooth");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn filter_missing_file_returns_io_error_not_syntax() {
+    let frame = build_tcp_frame([10, 1, 0, 1], [10, 1, 0, 2], 1234, 80, 1, 0, 0x18, b"hi");
+    let path = temp_path("n10_missing_file.pcap");
+    write_pcap_packets(&path, &[(1_700_000_000_000_000, frame)]);
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let err = filter_packets(&index, "ip.ttl == 64").unwrap_err();
+    assert!(
+        matches!(err, FilterError::Io(_)),
+        "expected FilterError::Io, got {err:?}"
+    );
+}
+
+#[test]
+fn spb_without_timestamp_does_not_match_time_relative_zero() {
+    let mut ng = Vec::new();
+    let push_block = |buf: &mut Vec<u8>, btype: u32, body: &[u8]| {
+        let total = (12 + body.len()) as u32;
+        buf.extend_from_slice(&btype.to_le_bytes());
+        buf.extend_from_slice(&total.to_le_bytes());
+        buf.extend_from_slice(body);
+        buf.extend_from_slice(&total.to_le_bytes());
+    };
+    let mut shb = Vec::new();
+    shb.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+    shb.extend_from_slice(&1u16.to_le_bytes());
+    shb.extend_from_slice(&0u16.to_le_bytes());
+    shb.extend_from_slice(&(-1i64).to_le_bytes());
+    push_block(&mut ng, 0x0a0d_0d0a, &shb);
+    let mut idb = Vec::new();
+    idb.extend_from_slice(&1u16.to_le_bytes());
+    idb.extend_from_slice(&0u16.to_le_bytes());
+    idb.extend_from_slice(&65535u32.to_le_bytes());
+    push_block(&mut ng, 1, &idb);
+    let frame = build_tcp_frame([10, 2, 0, 1], [10, 2, 0, 2], 1234, 80, 1, 0, 0x02, b"");
+    let pad_len = (4 - (frame.len() % 4)) % 4;
+    let mut spb = Vec::new();
+    spb.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+    spb.extend_from_slice(&frame);
+    spb.resize(spb.len() + pad_len, 0);
+    push_block(&mut ng, 3, &spb);
+
+    let path = temp_path("n12_spb_filter.pcapng");
+    std::fs::write(&path, ng).unwrap();
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+    assert!(!index.packet_has_timestamp(0));
+    assert!(
+        filter_packets(&index, "frame.time_relative == 0")
+            .unwrap()
+            .is_empty()
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn wifi_80211_carrying_tcp_keeps_tcp_label() {
+    let mut index = build_index(Vec::new(), Vec::new());
+    index.packets.push(PacketRecord {
+        file_offset: 0,
+        ts_rel_us: 0,
+        caplen: 0,
+        origlen: 60,
+        stream_id: NO_STREAM,
+        proto_flags: proto::WIRELESS_80211 | proto::IPV4 | proto::TCP,
+        link_type: 127,
+    });
+    assert_eq!(index.packet_protocol_label(0), "TCP");
     let _ = std::fs::remove_file(&index.path);
 }

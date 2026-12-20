@@ -11,6 +11,8 @@ pub enum FilterError {
     UnknownField(String),
     /// The field requires the optional `tshark` backend.
     NeedsTshark(String),
+    /// Reading raw packet bytes from disk failed.
+    Io(String),
 }
 
 impl fmt::Display for FilterError {
@@ -19,6 +21,7 @@ impl fmt::Display for FilterError {
             Self::Syntax(msg) => write!(f, "过滤表达式语法错误：{msg}"),
             Self::UnknownField(field) => write!(f, "未知过滤字段：{field}"),
             Self::NeedsTshark(field) => write!(f, "字段需要 tshark 支持：{field}"),
+            Self::Io(msg) => write!(f, "过滤读取抓包文件失败：{msg}"),
         }
     }
 }

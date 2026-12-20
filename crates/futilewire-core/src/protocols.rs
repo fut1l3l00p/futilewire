@@ -104,7 +104,7 @@ pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
             out.proto_flags |= proto::WIRELESS_80211;
             parse_ieee80211(&mut out, bytes, true);
         }
-        201 | 254 => {
+        195 | 200 | 201 | 254 => {
             out.proto_flags |= proto::BLUETOOTH;
             let mut fields = Vec::new();
             field(&mut fields, "link_type", link_type);

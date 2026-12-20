@@ -1429,7 +1429,6 @@ dependencies = [
  "md-5",
  "regex",
  "serde",
- "serde_json",
  "sha2",
  "tls-parser",
 ]

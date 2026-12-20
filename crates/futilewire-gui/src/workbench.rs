@@ -250,9 +250,14 @@ fn show_artifacts_tab(
                 {
                     let preserve = state.export_preserve_name;
                     let mut ok_cnt = 0usize;
+                    let mut skipped_cnt = 0usize;
                     let mut err_cnt = 0usize;
                     let mut dangerous_cnt = 0usize;
                     for a in artifacts.iter() {
+                        if a.truncated && a.data.is_empty() {
+                            skipped_cnt += 1;
+                            continue;
+                        }
                         if preserve && is_dangerous_extension(&a.filename) {
                             dangerous_cnt += 1;
                         }
@@ -261,13 +266,18 @@ fn show_artifacts_tab(
                             Err(_) => err_cnt += 1,
                         }
                     }
+                    let skip_suffix = if skipped_cnt > 0 {
+                        format!("，跳过 {skipped_cnt} 个预算未保留正文")
+                    } else {
+                        String::new()
+                    };
                     let warn_suffix = if dangerous_cnt > 0 {
                         format!("（提醒：{dangerous_cnt} 个文件保留了潜在危险后缀）")
                     } else {
                         String::new()
                     };
                     state.status_msg = Some((
-                        format!("批量导出完成：成功 {ok_cnt} 个，失败 {err_cnt} 个 → {}{warn_suffix}", dir.display()),
+                        format!("批量导出完成：成功 {ok_cnt} 个{skip_suffix}，失败 {err_cnt} 个 → {}{warn_suffix}", dir.display()),
                         err_cnt > 0 || dangerous_cnt > 0,
                     ));
                 }
@@ -659,10 +669,28 @@ fn show_artifacts_tab(
         if clean_quarantine_clicked {
             let qdir = default_quarantine_dir();
             let mut removed = 0usize;
+            let mut skipped = 0usize;
+            let is_quarantine_managed = |name: &str| -> bool {
+                if let Some(stem) = name.strip_suffix(".bin") {
+                    return stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+                }
+                if let Some((prefix, _pid)) = name.split_once(".tmp.") {
+                    return prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
+                }
+                false
+            };
             if let Ok(entries) = std::fs::read_dir(&qdir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.is_file() {
+                        let managed = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(is_quarantine_managed);
+                        if !managed {
+                            skipped += 1;
+                            continue;
+                        }
                         if let Ok(meta) = std::fs::metadata(&path) {
                             let mut perms = meta.permissions();
                             if perms.readonly() {
@@ -683,8 +711,16 @@ fn show_artifacts_tab(
                     }
                 }
             }
+            let skip_note = if skipped > 0 {
+                format!("，跳过 {skipped} 个非隔离区管理文件")
+            } else {
+                String::new()
+            };
             state.status_msg = Some((
-                format!("已清理隔离区 {removed} 个文件（{}）", qdir.display()),
+                format!(
+                    "已清理隔离区 {removed} 个文件{skip_note}（{}）",
+                    qdir.display()
+                ),
                 false,
             ));
         }

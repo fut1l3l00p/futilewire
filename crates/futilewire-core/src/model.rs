@@ -78,6 +78,8 @@ pub struct CaptureStats {
     pub malformed_count: u64,
     pub truncated_count: u64,
     pub fragment_drops: u64,
+    #[serde(default)]
+    pub frag_cache_dropped: u64,
     pub dsb_count: u64,
     pub has_wireless: bool,
     pub has_bluetooth: bool,
@@ -105,6 +107,8 @@ pub struct PacketMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamSummary {
     pub id: u32,
+    #[serde(default)]
+    pub proto_stream_ord: u32,
     pub proto: TransportProto,
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
@@ -453,6 +457,26 @@ impl CaptureIndex {
         }
     }
 
+    /// Return the per-protocol stream ordinal (`tcp.stream` / `udp.stream`) for a global `stream_id`.
+    pub fn proto_stream_ord_for(&self, stream_id: u32) -> Option<u32> {
+        self.streams
+            .get(stream_id as usize)
+            .filter(|s| s.id == stream_id)
+            .or_else(|| self.streams.iter().find(|s| s.id == stream_id))
+            .map(|s| s.proto_stream_ord)
+    }
+
+    /// Format an `(ip, port)` endpoint using bracketed `[ipv6]:port` notation for IPv6.
+    pub fn format_endpoint(ip: IpAddr, port: u16) -> String {
+        if port == 0 {
+            ip.to_string()
+        } else if ip.is_ipv6() {
+            format!("[{ip}]:{port}")
+        } else {
+            format!("{ip}:{port}")
+        }
+    }
+
     /// Short static protocol label for a packet index.
     pub fn packet_protocol_label(&self, index: usize) -> &'static str {
         let Some(rec) = self.packets.get(index) else {
@@ -473,10 +497,6 @@ impl CaptureIndex {
             "ARP"
         } else if f & proto::ICMP != 0 {
             "ICMP"
-        } else if f & proto::BLUETOOTH != 0 {
-            "Bluetooth"
-        } else if f & proto::WIRELESS_80211 != 0 {
-            "802.11"
         } else if f & proto::TCP != 0 {
             "TCP"
         } else if f & proto::UDP != 0 {
@@ -485,6 +505,10 @@ impl CaptureIndex {
             "IPv6"
         } else if f & proto::IPV4 != 0 {
             "IPv4"
+        } else if f & proto::BLUETOOTH != 0 {
+            "Bluetooth"
+        } else if f & proto::WIRELESS_80211 != 0 {
+            "802.11"
         } else if f & proto::MALFORMED != 0 {
             "Malformed"
         } else if f & proto::TRUNCATED != 0 {
@@ -508,7 +532,10 @@ impl CaptureIndex {
         };
         let label = self.packet_protocol_label(index);
         if rec.stream_id != NO_STREAM {
-            format!("{label} · stream {} · {} bytes", rec.stream_id, rec.origlen)
+            let ord = self
+                .proto_stream_ord_for(rec.stream_id)
+                .unwrap_or(rec.stream_id);
+            format!("{label} · stream {ord} · {} bytes", rec.origlen)
         } else {
             format!("{label} · {} bytes", rec.origlen)
         }
@@ -546,16 +573,8 @@ impl CaptureIndex {
             return ("—".to_string(), "—".to_string());
         };
         let is_b2a = self.packet_is_b2a_fast(index);
-        let a = if s.src_port != 0 {
-            format!("{}:{}", s.src_ip, s.src_port)
-        } else {
-            s.src_ip.to_string()
-        };
-        let b = if s.dst_port != 0 {
-            format!("{}:{}", s.dst_ip, s.dst_port)
-        } else {
-            s.dst_ip.to_string()
-        };
+        let a = Self::format_endpoint(s.src_ip, s.src_port);
+        let b = Self::format_endpoint(s.dst_ip, s.dst_port);
         if is_b2a { (b, a) } else { (a, b) }
     }
 
