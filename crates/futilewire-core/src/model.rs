@@ -82,6 +82,8 @@ pub struct CaptureStats {
     pub has_wireless: bool,
     pub has_bluetooth: bool,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub no_ts_count: u64,
 }
 
 /// Sparse metadata attached to application-relevant packets.
@@ -122,6 +124,7 @@ pub struct StreamSummary {
 pub struct ReassemblyConfig {
     pub max_stream_bytes: usize,
     pub max_global_bytes: usize,
+    pub max_packet_bytes: usize,
     pub max_frag_count: usize,
     pub max_frag_bytes: usize,
     pub frag_timeout_us: i64,
@@ -132,6 +135,7 @@ impl Default for ReassemblyConfig {
         Self {
             max_stream_bytes: 32 * 1024 * 1024,
             max_global_bytes: 512 * 1024 * 1024,
+            max_packet_bytes: 16 * 1024 * 1024,
             max_frag_count: 16,
             max_frag_bytes: 1024 * 1024,
             frag_timeout_us: 30_000_000,
@@ -203,6 +207,15 @@ pub struct CaptureIndex {
     pub meta: HashMap<u32, PacketMeta>,
     pub secrets: Vec<DecryptionSecret>,
     pub stats: CaptureStats,
+    /// Packet indices belonging to each stream, indexed by `stream_id`.
+    pub stream_packets: Vec<Vec<u32>>,
+    /// Packed 1-bit-per-packet timestamp-missing bitset (1 = no timestamp).
+    pub ts_missing: Vec<u8>,
+    /// Completed IPv4 fragment reassembly payloads by completing packet index.
+    pub reassembled_frags: HashMap<u32, (u8, Vec<u8>)>,
+    /// Endpoints for packets without a stream, bounded to 200_000 entries.
+    pub non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
+    pub max_global_bytes: usize,
 }
 
 impl CaptureIndex {
@@ -237,9 +250,18 @@ impl CaptureIndex {
             .get(index)
             .ok_or(CoreError::OutOfBounds(index))?;
         let raw = self.read_packet_bytes(index)?;
-        let parsed = protocols::parse_packet(&raw, rec.link_type);
+        let mut parsed = protocols::parse_packet(&raw, rec.link_type);
+        let mut reassembled_layers = Vec::new();
+        if let Some((proto_num, full)) = self.reassembled_frags.get(&(index as u32)) {
+            let original_layer_count = parsed.layers.len();
+            protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+            reassembled_layers = parsed.layers.drain(original_layer_count..).collect();
+            for layer in &mut reassembled_layers {
+                layer.name = format!("{} [已重组分片]", layer.name);
+            }
+        }
 
-        let mut layers = Vec::with_capacity(parsed.layers.len() + 1);
+        let mut layers = Vec::with_capacity(parsed.layers.len() + reassembled_layers.len() + 1);
 
         let mut frame_fields = vec![
             ("frame.number".to_string(), (index as u64 + 1).to_string()),
@@ -258,6 +280,7 @@ impl CaptureIndex {
             fields: frame_fields,
         });
         layers.extend(parsed.layers.iter().cloned());
+        layers.extend(reassembled_layers);
 
         let summary = {
             let s = self.packet_summary(index);
@@ -294,8 +317,6 @@ impl CaptureIndex {
         let summary = self
             .streams
             .get(stream_id as usize)
-            .filter(|s| s.id == stream_id)
-            .or_else(|| self.streams.iter().find(|s| s.id == stream_id))
             .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
 
         let mut file = std::fs::File::open(&self.path)?;
@@ -303,20 +324,36 @@ impl CaptureIndex {
         match summary.proto {
             TransportProto::Tcp => {
                 let mut assembler = TcpStreamAssembler::new(max_bytes);
-                for (idx, rec) in self.packets.iter().enumerate() {
-                    if rec.stream_id != stream_id {
-                        continue;
-                    }
-                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let parsed = protocols::parse_packet(&bytes, rec.link_type);
-                    let Some(TransportProto::Tcp) = parsed.transport else {
+                for &idx_u32 in self.packets_for_stream(stream_id) {
+                    let idx = idx_u32 as usize;
+                    let Some(rec) = self.packets.get(idx) else {
                         continue;
                     };
+                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
+                    let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    if let Some((proto_num, full)) =
+                        self.reassembled_frags.get(&(idx as u32))
+                    {
+                        protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+                    }
+                    if parsed.transport != Some(TransportProto::Tcp) {
+                        continue;
+                    }
                     if parsed.tcp_seq.is_none() {
                         continue;
                     }
+                    let payload: &[u8] = if let Some((_, full)) =
+                        self.reassembled_frags.get(&(idx as u32))
+                    {
+                        let start = parsed.l4_payload_offset.min(full.len());
+                        let end = start
+                            .saturating_add(parsed.l4_payload_len)
+                            .min(full.len());
+                        &full[start..end]
+                    } else {
+                        parsed.l4_payload(&bytes)
+                    };
                     let is_b2a = packet_is_b2a(summary, &parsed);
-                    let payload = parsed.l4_payload(&bytes);
                     let seq = parsed.tcp_seq.unwrap_or(0);
                     assembler.push(is_b2a, seq, payload);
                 }
@@ -331,16 +368,32 @@ impl CaptureIndex {
                 let mut segments = Vec::new();
                 let mut used = 0usize;
                 let mut truncated = summary.truncated;
-                for (idx, rec) in self.packets.iter().enumerate() {
-                    if rec.stream_id != stream_id {
+                for &idx_u32 in self.packets_for_stream(stream_id) {
+                    let idx = idx_u32 as usize;
+                    let Some(rec) = self.packets.get(idx) else {
                         continue;
-                    }
+                    };
                     let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    if let Some((proto_num, full)) =
+                        self.reassembled_frags.get(&(idx as u32))
+                    {
+                        protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+                    }
                     if parsed.transport != Some(TransportProto::Udp) {
                         continue;
                     }
-                    let payload = parsed.l4_payload(&bytes);
+                    let payload: &[u8] = if let Some((_, full)) =
+                        self.reassembled_frags.get(&(idx as u32))
+                    {
+                        let start = parsed.l4_payload_offset.min(full.len());
+                        let end = start
+                            .saturating_add(parsed.l4_payload_len)
+                            .min(full.len());
+                        &full[start..end]
+                    } else {
+                        parsed.l4_payload(&bytes)
+                    };
                     if payload.is_empty() {
                         continue;
                     }
@@ -374,6 +427,43 @@ impl CaptureIndex {
                     truncated: summary.truncated,
                 })
             }
+        }
+    }
+
+    /// Packet indices belonging to `stream_id` (empty when out of range).
+    pub fn packets_for_stream(&self, stream_id: u32) -> &[u32] {
+        self.stream_packets
+            .get(stream_id as usize)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Whether the packet at `index` carried a timestamp (false for PCAPNG SPB).
+    pub fn packet_has_timestamp(&self, index: usize) -> bool {
+        let byte_idx = index >> 3;
+        let bit = index & 7;
+        match self.ts_missing.get(byte_idx) {
+            Some(b) => (b & (1 << bit)) == 0,
+            None => true,
+        }
+    }
+
+    /// Resolve `(source, destination)` IP addresses with stream and non-stream fallbacks.
+    pub fn packet_endpoints_with_fallback(&self, index: usize) -> Option<(IpAddr, IpAddr)> {
+        let rec = self.packets.get(index)?;
+        if rec.stream_id != NO_STREAM {
+            let s = self
+                .streams
+                .get(rec.stream_id as usize)
+                .filter(|s| s.id == rec.stream_id)
+                .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))?;
+            if self.packet_is_b2a_fast(index) {
+                Some((s.dst_ip, s.src_ip))
+            } else {
+                Some((s.src_ip, s.dst_ip))
+            }
+        } else {
+            self.non_stream_endpoints.get(&(index as u32)).copied()
         }
     }
 
@@ -522,6 +612,7 @@ mod tests {
         let cfg = ReassemblyConfig::default();
         assert_eq!(cfg.max_stream_bytes, 32 * 1024 * 1024);
         assert_eq!(cfg.max_global_bytes, 512 * 1024 * 1024);
+        assert_eq!(cfg.max_packet_bytes, 16 * 1024 * 1024);
         assert_eq!(cfg.max_frag_count, 16);
         assert_eq!(cfg.max_frag_bytes, 1024 * 1024);
         assert_eq!(cfg.frag_timeout_us, 30_000_000);

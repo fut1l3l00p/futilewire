@@ -86,6 +86,7 @@ fn probe_version(path: &Path) -> Result<TsharkVersion, TsharkError> {
 /// Probe tshark in priority order: explicit custom path, `PATH`, then default install dirs.
 pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
     let mut last_error: Option<String> = None;
+    let mut first_too_old: Option<TsharkStatus> = None;
 
     for path in candidate_paths(custom_path) {
         if !path.is_file() {
@@ -95,7 +96,10 @@ pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
         match probe_version(&path) {
             Ok(version) => {
                 if !version.is_supported() {
-                    return TsharkStatus::TooOld { path, version };
+                    if first_too_old.is_none() {
+                        first_too_old = Some(TsharkStatus::TooOld { path, version });
+                    }
+                    continue;
                 }
                 let field_map = fields::load_field_map(&path, &version);
                 return TsharkStatus::Available(TsharkInfo {
@@ -108,6 +112,10 @@ pub(crate) fn detect_tshark(custom_path: Option<&Path>) -> TsharkStatus {
                 last_error = Some(format!("{}：{err}", path.display()));
             }
         }
+    }
+
+    if let Some(too_old) = first_too_old {
+        return too_old;
     }
 
     match last_error {

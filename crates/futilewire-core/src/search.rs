@@ -84,9 +84,14 @@ fn stream_might_be_ftp(index: &CaptureIndex, stream: &crate::model::StreamSummar
         return true;
     }
     index
-        .packets
+        .packets_for_stream(stream.id)
         .iter()
-        .any(|p| p.stream_id == stream.id && (p.proto_flags & proto::FTP) != 0)
+        .any(|&idx| {
+            index
+                .packets
+                .get(idx as usize)
+                .is_some_and(|p| (p.proto_flags & proto::FTP) != 0)
+        })
 }
 
 fn push_flag_matches(

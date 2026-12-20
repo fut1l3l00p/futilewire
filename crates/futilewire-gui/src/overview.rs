@@ -198,11 +198,14 @@ impl OverviewStats {
         const BINS: usize = 60;
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
-        for rec in &index.packets {
-            min_ts = min_ts.min(rec.ts_rel_us);
-            max_ts = max_ts.max(rec.ts_rel_us);
+        for (idx, rec) in index.packets.iter().enumerate() {
+            if index.packet_has_timestamp(idx) {
+                min_ts = min_ts.min(rec.ts_rel_us);
+                max_ts = max_ts.max(rec.ts_rel_us);
+            }
         }
-        let span_us = if total_packets > 0 && max_ts > min_ts {
+        let has_valid_ts = max_ts != i64::MIN && min_ts != i64::MAX;
+        let span_us = if has_valid_ts && max_ts > min_ts {
             max_ts - min_ts
         } else {
             1_000_000
@@ -314,14 +317,16 @@ impl OverviewStats {
             len_counts[bucket].0 += 1;
             len_counts[bucket].1 += b;
 
-            let bin_idx = if total_packets > 0 && max_ts > min_ts {
-                let rel = (rec.ts_rel_us - min_ts) as f64 / span_us as f64;
-                ((rel * BINS as f64) as usize).min(BINS - 1)
-            } else {
-                0
-            };
-            timeline[bin_idx].packets += 1;
-            timeline[bin_idx].bytes += b;
+            if index.packet_has_timestamp(idx) {
+                let bin_idx = if has_valid_ts && max_ts > min_ts {
+                    let rel = (rec.ts_rel_us - min_ts) as f64 / span_us as f64;
+                    ((rel * BINS as f64) as usize).min(BINS - 1)
+                } else {
+                    0
+                };
+                timeline[bin_idx].packets += 1;
+                timeline[bin_idx].bytes += b;
+            }
 
             if rec.stream_id != NO_STREAM
                 && let Some(&pos) = stream_id_to_pos.get(&rec.stream_id)
@@ -344,6 +349,16 @@ impl OverviewStats {
                 dst_acc.rx_pkts += 1;
                 dst_acc.rx_bytes += b;
                 dst_acc.flows.insert(s.id);
+                dst_acc.peers.insert(src);
+            } else if let Some(&(src, dst)) = index.non_stream_endpoints.get(&(idx as u32)) {
+                let src_acc = ep_map.entry(src).or_default();
+                src_acc.tx_pkts += 1;
+                src_acc.tx_bytes += b;
+                src_acc.peers.insert(dst);
+
+                let dst_acc = ep_map.entry(dst).or_default();
+                dst_acc.rx_pkts += 1;
+                dst_acc.rx_bytes += b;
                 dst_acc.peers.insert(src);
             }
         }
@@ -519,7 +534,7 @@ impl OverviewStats {
 
         let max_bin_packets = timeline.iter().map(|b| b.packets).max().unwrap_or(1).max(1);
         let max_bin_bytes = timeline.iter().map(|b| b.bytes).max().unwrap_or(1).max(1);
-        let dur_s = (index.stats.duration_ms as f64 / 1000.0).max(0.001);
+        let dur_s = index.stats.duration_ms as f64 / 1000.0;
 
         Self {
             total_wire_bytes,
@@ -529,8 +544,16 @@ impl OverviewStats {
             } else {
                 0.0
             },
-            pps: total_packets as f64 / dur_s,
-            bps: total_wire_bytes as f64 * 8.0 / dur_s,
+            pps: if dur_s > 0.0 {
+                total_packets as f64 / dur_s
+            } else {
+                0.0
+            },
+            bps: if dur_s > 0.0 {
+                total_wire_bytes as f64 * 8.0 / dur_s
+            } else {
+                0.0
+            },
             unique_ips: endpoints.len(),
             hierarchy,
             endpoints,
@@ -757,7 +780,11 @@ pub fn show_overview_dashboard(
                     t,
                     "数据包与速率",
                     format!("{}", stats.total_packets),
-                    format!("{:.1} 包/s · {}", stats.pps, fmt_bps(stats.bps)),
+                    if cap.stats.duration_ms > 0 {
+                        format!("{:.1} 包/s · {}", stats.pps, fmt_bps(stats.bps))
+                    } else {
+                        "单时刻抓包（速率 —）".to_string()
+                    },
                     t.primary,
                 );
                 kpi_card(
@@ -772,8 +799,20 @@ pub fn show_overview_dashboard(
                     &mut cols[3],
                     t,
                     "持续时长",
-                    format!("{:.2} s", cap.stats.duration_ms as f64 / 1000.0),
-                    format!("线速总字节 {}", fmt_bytes(stats.total_wire_bytes)),
+                    if cap.stats.duration_ms > 0 {
+                        format!("{:.2} s", cap.stats.duration_ms as f64 / 1000.0)
+                    } else {
+                        "—".to_string()
+                    },
+                    if cap.stats.no_ts_count > 0 {
+                        format!(
+                            "总字节 {} · 无时间戳 {}",
+                            fmt_bytes(stats.total_wire_bytes),
+                            cap.stats.no_ts_count
+                        )
+                    } else {
+                        format!("线速总字节 {}", fmt_bytes(stats.total_wire_bytes))
+                    },
                     t.text_primary,
                 );
                 let anom = cap.stats.malformed_count
@@ -1224,8 +1263,13 @@ pub fn show_overview_dashboard(
                                                     .on_hover_text("点击在包列表中过滤该 IP")
                                                     .clicked()
                                                 {
+                                                    let field = if e.ip_str.contains(':') {
+                                                        "ipv6.addr"
+                                                    } else {
+                                                        "ip.addr"
+                                                    };
                                                     action = Some(OverviewAction::ApplyFilter(format!(
-                                                        "ip.addr == {}",
+                                                        "{field} == {}",
                                                         e.ip_str
                                                     )));
                                                 }

@@ -70,8 +70,8 @@
 +-------------------------------------------------------------------+
 |                      底层双引擎解析层                               |
 |  主引擎：纯 Rust (零依赖、高速)   |  增强桥接：可选本机 tshark       |
-|  pcap-parser + 自研 btsnoop      |  版本探测 + -G fields 动态缓存    |
-|  + etherparse + httparse         |  优先 -T fields + 优雅降级        |
+|  自研流式 PCAP/PCAPNG/btsnoop    |  版本探测 + -G fields 动态缓存    |
+|  + L2–L4 解析 + httparse         |  -n/超时保护 + -T fields / -V    |
 |  + tls-parser / x509-parser      |                                 |
 +-------------------------------------------------------------------+
 ```
@@ -101,12 +101,12 @@
 | 领域 | 推荐选型 | 基准版本 | 注意点 |
 |---|---|---|---|
 | 工程组织 | Rust Workspace | `rustc >= 1.95` | 4 个 crate：`core`、`tshark`、`gui`、`cli` |
-| 抓包读取 | `pcap-parser` + 自研 `btsnoop` | `0.17.0` | 原生支持 PCAPNG 与 DSB；不使用停更的 `pcarp` |
-| 协议解析 | `etherparse` / `httparse` / `tls-parser` / `x509-parser` | `0.21.1` / `1.10.1` / `0.12.2` / `0.18.1` | 配合自研有界 IP 分片与 TCP/UDP 流重组 |
+| 抓包读取 | 纯 Rust 流式 PCAP/PCAPNG（含 DSB/SPB）+ `btsnoop` | 内置 | 零第三方读取依赖；单包硬上限 16 MB 防 OOM |
+| 协议解析 | 内置 L2–L4 解析 / `httparse` / `tls-parser` / `x509-parser` | 内置 / `1.10.1` / `0.12.2` / `0.18.1` | 配合有界 IP 分片（缓存重组结果供流追踪/详情）与 TCP 生命周期流重组 |
 | 规则与初筛 | `infer` / `aho-corasick` / `yara-x`（feature） | `0.22.0` / `1.1.5` / `1.25.0` | `yara-x >= 1.19.0`；禁开 `protoc` feature；M3 正式启用 |
 | 解码与压缩 | `base64` / `hex` / `flate2` / `brotli` / `zstd` / `encoding_rs` | `0.23.1` / `0.4.3` / `1.1.11` / `9.1.6` / `0.14.5` / `0.8.44` | 覆盖 `gzip`/`deflate`/`br`/`zstd` 与 GBK 等编码 |
 | 密码与哈希 | `aes` / `des` / `sm4` / `cbc` / `ecb` / `cipher` / `md-5` / `sha1` / `sha2` / `hmac` / `pbkdf2` | `0.9.4` / `0.9.0` / `0.6.0` / `0.2.1` / `0.2.1` / `0.5.2` / `0.11.0` / `0.11.0` / `0.11.3` / `0.13.0` / `0.13.0` | 多层解码、Webshell 与 WPA PMK/MIC 计算 |
-| 桌面 GUI | `eframe` / `egui` / `egui_extras` | `0.38.1` | 主用 `egui-wgpu`，评估无 GPU/远程桌面 `glow` 备选；加载系统中文字体回退 |
+| 桌面 GUI | `eframe` / `egui` / `egui_extras` | `0.38.1` | 默认 `wgpu`，支持 `FUTILEWIRE_RENDERER=glow` 及失败自动回退 OpenGL (`glow`) |
 | 并发与 CLI | `crossbeam-channel` / `rayon` / `clap` / `serde` / `serde_json` / `regex` | `0.5.17` / `1.12.0` / `4.6.10` / `1.0.230` / `1.0.157` / `1.13.2` | 后台线程建索与检测，不阻塞 UI |
 
 ---
@@ -119,10 +119,11 @@
 
 | 参数 | 默认值 | 超限行为 |
 |---|---|---|
+| 单包/块读取硬上限 | `16 MB` | 跳过并累计畸形计数，禁止分配超大 `Vec` |
 | 单条 TCP 流内存重组上限 | `32 MB` | 截断并打 `truncated` 标记；文件类载荷支持流式直落隔离盘 |
-| 全局流重组内存池上限 | `512 MB` | 按 LRU/已关闭流优先驱逐 |
+| 全局流/提取内存池上限 | `512 MB` | 分片缓存（`min(max_global/4, 64 MB)`）、HTTP 事务与制品提取均受控并在超限时标 `truncated` |
 | 单个 IP 分片重组窗口 | `16` 片 / `1 MB` / `30s` | 超限丢弃并累计畸形统计 |
-| 单文件自动提取上限 | `256 MB` | 仅登记元信息并提示手动导出 |
+| 单文件自动提取上限 | GUI `32 MB` / CLI `64 MB`（可配） | 超限截断并显式标记 `truncated = true`；导出默认 `<sha256>.<safe_ext>` |
 | 自动递归解码最大深度 | `8` 层 | 限制膨胀倍率 `<= 100x` 与单步输出 `<= 16 MB` |
 
 - **双层 Wireshark 显示过滤**：纯 Rust 高频字段毫秒级解析（含自动补全）+ 未覆盖字段自动走 `tshark -Y` 兜底。

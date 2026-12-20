@@ -594,6 +594,92 @@ fn tail_has_payload(tail: &[u8]) -> bool {
             .any(|b| *b != 0 && !b.is_ascii_whitespace())
 }
 
+/// Strictly parse GIF87a/GIF89a block structure and return the offset just
+/// past the GIF trailer byte (`0x3B`).
+pub(crate) fn find_gif_trailer_end(data: &[u8]) -> Option<usize> {
+    if data.len() < 13 {
+        return None;
+    }
+    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        return None;
+    }
+    let packed = data[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        let gct_len = 3usize * (1usize << ((packed & 0x07) + 1));
+        pos = pos.checked_add(gct_len)?;
+        if pos > data.len() {
+            return None;
+        }
+    }
+    loop {
+        if pos >= data.len() {
+            return None;
+        }
+        match data[pos] {
+            0x3B => return Some(pos + 1),
+            0x21 => {
+                // Extension: introducer + label + sub-blocks.
+                pos = pos.checked_add(2)?;
+                if pos > data.len() {
+                    return None;
+                }
+                loop {
+                    if pos >= data.len() {
+                        return None;
+                    }
+                    let len = data[pos] as usize;
+                    pos += 1;
+                    if len == 0 {
+                        break;
+                    }
+                    pos = pos.checked_add(len)?;
+                    if pos > data.len() {
+                        return None;
+                    }
+                }
+            }
+            0x2C => {
+                // Image descriptor (9 bytes) + optional local color table +
+                // LZW minimum code size + sub-blocks.
+                pos += 1;
+                if pos.checked_add(9)? > data.len() {
+                    return None;
+                }
+                let img_packed = data[pos + 8];
+                pos += 9;
+                if img_packed & 0x80 != 0 {
+                    let lct_len = 3usize * (1usize << ((img_packed & 0x07) + 1));
+                    pos = pos.checked_add(lct_len)?;
+                    if pos > data.len() {
+                        return None;
+                    }
+                }
+                if pos >= data.len() {
+                    return None;
+                }
+                // LZW minimum code size.
+                pos += 1;
+                loop {
+                    if pos >= data.len() {
+                        return None;
+                    }
+                    let len = data[pos] as usize;
+                    pos += 1;
+                    if len == 0 {
+                        break;
+                    }
+                    pos = pos.checked_add(len)?;
+                    if pos > data.len() {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn image_end_marker_offset(data: &[u8], ext: &str) -> Option<usize> {
     match ext {
         "jpg" | "jpeg" => {
@@ -626,16 +712,7 @@ fn image_end_marker_offset(data: &[u8], ext: &str) -> Option<usize> {
             }
         }
         "gif" => {
-            if data.len() < 6 {
-                return None;
-            }
-            let mut end = None;
-            for (i, b) in data.iter().enumerate().skip(6) {
-                if *b == 0x3B {
-                    end = Some(i + 1);
-                }
-            }
-            let end = end?;
+            let end = find_gif_trailer_end(data)?;
             if tail_has_payload(&data[end..]) {
                 Some(end)
             } else {
@@ -739,7 +816,19 @@ pub fn extract_http_transactions(
     index: &CaptureIndex,
     max_body_bytes: usize,
 ) -> Vec<HttpTransaction> {
+    extract_http_transactions_budgeted(index, max_body_bytes, index.max_global_bytes)
+}
+
+/// Extract HTTP transactions with both a per-body cap and a global cap on
+/// retained body bytes. Once the global budget is exhausted, subsequent body
+/// bytes are dropped instead of being retained in memory.
+pub fn extract_http_transactions_budgeted(
+    index: &CaptureIndex,
+    max_body_bytes: usize,
+    max_global_bytes: usize,
+) -> Vec<HttpTransaction> {
     let mut out = Vec::new();
+    let mut global_body_bytes = 0usize;
     for stream in &index.streams {
         if stream.proto != TransportProto::Tcp {
             continue;
@@ -750,9 +839,11 @@ pub fn extract_http_transactions(
             .is_some_and(|a| a.eq_ignore_ascii_case("HTTP"));
         let http_port = matches!(stream.src_port, 80 | 8080 | 8000)
             || matches!(stream.dst_port, 80 | 8080 | 8000);
-        let has_http_packet = !app_http && !http_port && index.packets.iter().any(|p| {
-            p.stream_id == stream.id && (p.proto_flags & proto::HTTP) != 0
-        });
+        let has_http_packet = !app_http
+            && !http_port
+            && index.packets_for_stream(stream.id).iter().any(|&idx| {
+                (index.packets[idx as usize].proto_flags & proto::HTTP) != 0
+            });
         if !(app_http || http_port || has_http_packet) {
             continue;
         }
@@ -819,8 +910,19 @@ pub fn extract_http_transactions(
             let req_content_type = header_value(&req_headers, "content-type")
                 .unwrap_or("")
                 .to_string();
-            let req_body = req.map(|r| r.body.clone()).unwrap_or_default();
-            let resp_body = resp.map(|r| r.body.clone()).unwrap_or_default();
+            let mut req_body = req.map(|r| r.body.clone()).unwrap_or_default();
+            let mut resp_body = resp.map(|r| r.body.clone()).unwrap_or_default();
+            let remaining = max_global_bytes.saturating_sub(global_body_bytes);
+            if req_body.len() > remaining {
+                req_body.truncate(remaining);
+            }
+            let remaining = remaining.saturating_sub(req_body.len());
+            if resp_body.len() > remaining {
+                resp_body.truncate(remaining);
+            }
+            global_body_bytes = global_body_bytes
+                .saturating_add(req_body.len())
+                .saturating_add(resp_body.len());
             let uploads = parse_multipart(&req_content_type, &req_body);
             let resp_filename = response_filename(&resp_headers);
             let ext = path_extension(&path).unwrap_or_default();

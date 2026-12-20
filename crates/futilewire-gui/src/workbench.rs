@@ -4,7 +4,8 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     ArtifactRisk, ArtifactSource, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    carve_polyglot_children, default_quarantine_dir, export_artifact, write_quarantined_artifact,
+    carve_polyglot_children, default_quarantine_dir, export_artifact, is_dangerous_extension,
+    write_quarantined_artifact,
 };
 
 use crate::hex::show_hex_view;
@@ -51,6 +52,7 @@ pub struct WorkbenchState {
     pub risk_only: bool,
     pub artifact_search: String,
     pub selected_artifact_idx: Option<usize>,
+    pub export_preserve_name: bool,
     pub status_msg: Option<(String, bool)>, // (message, is_error)
 
     pub hide_404: bool,
@@ -71,6 +73,7 @@ impl Default for WorkbenchState {
             risk_only: false,
             artifact_search: String::new(),
             selected_artifact_idx: None,
+            export_preserve_name: false,
             status_msg: None,
             hide_404: false,
             fold_static: false,
@@ -245,17 +248,27 @@ fn show_artifacts_tab(
                     .clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
+                    let preserve = state.export_preserve_name;
                     let mut ok_cnt = 0usize;
                     let mut err_cnt = 0usize;
+                    let mut dangerous_cnt = 0usize;
                     for a in artifacts.iter() {
-                        match export_artifact(a, &dir, true) {
+                        if preserve && is_dangerous_extension(&a.filename) {
+                            dangerous_cnt += 1;
+                        }
+                        match export_artifact(a, &dir, preserve) {
                             Ok(_) => ok_cnt += 1,
                             Err(_) => err_cnt += 1,
                         }
                     }
+                    let warn_suffix = if dangerous_cnt > 0 {
+                        format!("（提醒：{dangerous_cnt} 个文件保留了潜在危险后缀）")
+                    } else {
+                        String::new()
+                    };
                     state.status_msg = Some((
-                        format!("批量导出完成：成功 {ok_cnt} 个，失败 {err_cnt} 个 → {}", dir.display()),
-                        err_cnt > 0,
+                        format!("批量导出完成：成功 {ok_cnt} 个，失败 {err_cnt} 个 → {}{warn_suffix}", dir.display()),
+                        err_cnt > 0 || dangerous_cnt > 0,
                     ));
                 }
 
@@ -272,11 +285,18 @@ fn show_artifacts_tab(
                         .clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
-                    match export_artifact(art, &dir, true) {
+                    let preserve = state.export_preserve_name;
+                    let dangerous = preserve && is_dangerous_extension(&art.filename);
+                    match export_artifact(art, &dir, preserve) {
                         Ok(path) => {
+                            let warn = if dangerous {
+                                "（警告：已按用户选择保留潜在危险后缀）"
+                            } else {
+                                ""
+                            };
                             state.status_msg = Some((
-                                format!("已安全导出：{}", path.display()),
-                                false,
+                                format!("已导出：{}{warn}", path.display()),
+                                dangerous,
                             ));
                         }
                         Err(e) => {
@@ -284,6 +304,9 @@ fn show_artifacts_tab(
                         }
                     }
                 }
+
+                ui.checkbox(&mut state.export_preserve_name, "保留原名")
+                    .on_hover_text("默认导出为 <sha256>.<安全后缀> 防止可执行/脚本落地；勾选后保留原始文件名（危险后缀会提醒）");
             });
         });
     });
@@ -405,8 +428,21 @@ fn show_artifacts_tab(
                             .clicked();
                     });
                     row.col(|ui| {
+                        let size_label = if a.truncated {
+                            format!("{}*", fmt_bytes(a.size))
+                        } else {
+                            fmt_bytes(a.size)
+                        };
                         clicked |= ui
-                            .add(egui::Label::new(RichText::new(fmt_bytes(a.size)).monospace().size(11.2)).sense(egui::Sense::click()))
+                            .add(
+                                egui::Label::new(
+                                    RichText::new(size_label)
+                                        .monospace()
+                                        .size(11.2)
+                                        .color(if a.truncated { t.warn } else { t.text_primary }),
+                                )
+                                .sense(egui::Sense::click()),
+                            )
                             .clicked();
                     });
                     row.col(|ui| {
@@ -449,76 +485,137 @@ fn show_artifacts_tab(
 
     ui.add_space(8.0);
 
-    // Bottom artifact inspector & actions
+    // Bottom artifact inspector & actions (borrow without cloning multi-MB `data` every frame!)
     if let Some(sel) = state.selected_artifact_idx
-        && let Some(art) = artifacts.get(sel).cloned()
+        && sel < artifacts.len()
     {
         let mut carve_clicked = false;
-        card_frame(t).show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(&art.filename).strong().size(13.5).color(t.text_primary));
-                    ui.label(
-                        RichText::new(format!("({})", fmt_bytes(art.size)))
-                            .size(12.0)
-                            .color(t.text_muted),
-                    );
-                    if ui.small_button(format!("追踪流 #{}", art.stream_id)).clicked() {
-                        action = Some(WorkbenchAction::FollowStream(art.stream_id));
-                    }
-                    if ui.small_button("写入只读隔离区").clicked() {
-                        let qdir = default_quarantine_dir();
-                        match write_quarantined_artifact(&art, capture_path, &qdir) {
-                            Ok(p) => {
-                                state.status_msg = Some((
-                                    format!("已隔离落盘（只读 .bin）：{}", p.display()),
-                                    false,
-                                ));
-                            }
-                            Err(e) => {
-                                state.status_msg = Some((format!("隔离失败：{e}"), true));
-                            }
+        let mut quarantine_clicked = false;
+        let mut open_quarantine_clicked = false;
+        let mut clean_quarantine_clicked = false;
+        {
+            let art = &artifacts[sel];
+            card_frame(t).show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&art.filename).strong().size(13.5).color(t.text_primary));
+                        ui.label(
+                            RichText::new(format!("({})", fmt_bytes(art.size)))
+                                .size(12.0)
+                                .color(t.text_muted),
+                        );
+                        if art.truncated {
+                            ui.label(
+                                RichText::new("[已截断]")
+                                    .size(11.5)
+                                    .strong()
+                                    .color(t.warn),
+                            );
                         }
-                    }
-                    if (art.tail_offset.is_some()
-                        || art.risks.contains(&ArtifactRisk::EmbeddedMagic))
-                        && ui.small_button("剥离夹带子文件").clicked()
-                    {
-                        carve_clicked = true;
-                    }
-                });
+                        if ui.small_button(format!("追踪流 #{}", art.stream_id)).clicked() {
+                            action = Some(WorkbenchAction::FollowStream(art.stream_id));
+                        }
+                        if ui.small_button("写入只读隔离区").clicked() {
+                            quarantine_clicked = true;
+                        }
+                        if ui.small_button("打开隔离区").clicked() {
+                            open_quarantine_clicked = true;
+                        }
+                        if ui.small_button("清理隔离区").clicked() {
+                            clean_quarantine_clicked = true;
+                        }
+                        if (art.tail_offset.is_some()
+                            || art.risks.contains(&ArtifactRisk::EmbeddedMagic))
+                            && ui.small_button("剥离夹带子文件").clicked()
+                        {
+                            carve_clicked = true;
+                        }
+                    });
 
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(format!(
-                        "SHA-256: {}   |   MD5: {}   |   香农熵: {:.3}",
-                        art.sha256, art.md5, art.entropy
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(t.text_secondary),
-                );
-                if !art.notes.is_empty() {
+                    ui.add_space(3.0);
                     ui.label(
-                        RichText::new(art.notes.join(" · "))
-                            .size(11.5)
-                            .color(t.warn),
+                        RichText::new(format!(
+                            "SHA-256: {}   |   MD5: {}   |   香农熵: {:.3}",
+                            art.sha256, art.md5, art.entropy
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(t.text_secondary),
                     );
-                }
-                ui.separator();
-                let rem_h = ui.available_height().max(110.0);
-                ui.allocate_ui(vec2(ui.available_width(), rem_h), |ui| {
-                    show_hex_view(ui, &art.data, 32 * 1024, t, "artifact_hex_preview");
+                    if !art.notes.is_empty() {
+                        ui.label(
+                            RichText::new(art.notes.join(" · "))
+                                .size(11.5)
+                                .color(t.warn),
+                        );
+                    }
+                    ui.separator();
+                    let rem_h = ui.available_height().max(110.0);
+                    ui.allocate_ui(vec2(ui.available_width(), rem_h), |ui| {
+                        show_hex_view(ui, &art.data, 32 * 1024, t, "artifact_hex_preview");
+                    });
                 });
             });
-        });
+        }
+
+        if quarantine_clicked {
+            let qdir = default_quarantine_dir();
+            match write_quarantined_artifact(&artifacts[sel], capture_path, &qdir) {
+                Ok(p) => {
+                    state.status_msg = Some((
+                        format!("已隔离落盘（只读 .bin）：{}", p.display()),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    state.status_msg = Some((format!("隔离失败：{e}"), true));
+                }
+            }
+        }
+        if open_quarantine_clicked {
+            let qdir = default_quarantine_dir();
+            let _ = std::fs::create_dir_all(&qdir);
+            #[cfg(windows)]
+            let _ = std::process::Command::new("explorer").arg(&qdir).spawn();
+            #[cfg(target_os = "macos")]
+            let _ = std::process::Command::new("open").arg(&qdir).spawn();
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let _ = std::process::Command::new("xdg-open").arg(&qdir).spawn();
+        }
+        if clean_quarantine_clicked {
+            let qdir = default_quarantine_dir();
+            let mut removed = 0usize;
+            if let Ok(entries) = std::fs::read_dir(&qdir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() {
+                        if let Ok(meta) = std::fs::metadata(&path) {
+                            let mut perms = meta.permissions();
+                            if perms.readonly() {
+                                perms.set_readonly(false);
+                                let _ = std::fs::set_permissions(&path, perms);
+                            }
+                        }
+                        if std::fs::remove_file(&path).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+            state.status_msg = Some((
+                format!("已清理隔离区 {removed} 个文件（{}）", qdir.display()),
+                false,
+            ));
+        }
 
         if carve_clicked {
             let mut existing_hashes: HashSet<String> =
                 artifacts.iter().map(|a| a.sha256.clone()).collect();
             let next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
+            let parent_name = artifacts[sel].filename.clone();
+            let carved = carve_polyglot_children(&artifacts[sel]);
             let mut added = 0usize;
-            for mut child in carve_polyglot_children(&art) {
+            for mut child in carved {
                 if existing_hashes.insert(child.sha256.clone()) {
                     child.id = next_base + added;
                     artifacts.push(child);
@@ -527,7 +624,7 @@ fn show_artifacts_tab(
             }
             state.status_msg = Some((
                 if added > 0 {
-                    format!("已从 {} 剥离出 {added} 个子工件（见「夹带剥离」筛选）", art.filename)
+                    format!("已从 {parent_name} 剥离出 {added} 个子工件（见「夹带剥离」筛选）")
                 } else {
                     "未发现新的可剥离夹带子文件（或已存在）".to_string()
                 },

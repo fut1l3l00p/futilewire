@@ -11,13 +11,27 @@ mod workbench;
 
 use std::path::PathBuf;
 
+fn pick_renderer() -> (eframe::Renderer, bool) {
+    if let Ok(val) = std::env::var("FUTILEWIRE_RENDERER") {
+        let lower = val.trim().to_ascii_lowercase();
+        if lower == "glow" || lower == "gl" || lower == "opengl" {
+            return (eframe::Renderer::Glow, true);
+        }
+        if lower == "wgpu" {
+            return (eframe::Renderer::Wgpu, true);
+        }
+    }
+    (eframe::Renderer::Wgpu, false)
+}
+
 fn main() -> eframe::Result {
     let initial_file = std::env::args().nth(1).map(PathBuf::from);
     let user_prefs = prefs::UserPrefs::load();
     let initial_theme = user_prefs.theme_kind();
+    let (renderer, explicit_renderer) = pick_renderer();
 
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
+        renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("futilewire — 离线流量取证与应急分析")
             .with_inner_size([1280.0, 800.0])
@@ -26,7 +40,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let res = eframe::run_native(
         "futilewire",
         options,
         Box::new(move |cc| {
@@ -39,5 +53,20 @@ fn main() -> eframe::Result {
                 user_prefs,
             )))
         }),
-    )
+    );
+
+    // If default Wgpu initialization fails (e.g. VM/RDP without DX12/Vulkan),
+    // re-launch once in Glow/OpenGL mode so Winit gets a clean EventLoop.
+    if res.is_err() && !explicit_renderer && renderer == eframe::Renderer::Wgpu {
+        if let Ok(exe) = std::env::current_exe() {
+            let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+            let _ = std::process::Command::new(exe)
+                .args(args)
+                .env("FUTILEWIRE_RENDERER", "glow")
+                .spawn();
+            return Ok(());
+        }
+    }
+
+    res
 }

@@ -145,21 +145,32 @@ impl FlowKey {
     }
 }
 
+struct FlowState {
+    stream_id: u32,
+    seen_fin_or_rst: bool,
+    initial_syn_seq: Option<u32>,
+}
+
 struct IndexBuilder<F> {
     config: ReassemblyConfig,
     file_size: u64,
     on_progress: F,
     packets: Vec<PacketRecord>,
     dir_b2a: Vec<u8>,
+    ts_missing: Vec<u8>,
     streams: Vec<StreamSummary>,
+    stream_packets: Vec<Vec<u32>>,
     meta: HashMap<u32, PacketMeta>,
     secrets: Vec<DecryptionSecret>,
     stats: CaptureStats,
     base_ts_us: Option<i64>,
     min_ts_us: Option<i64>,
     max_ts_us: Option<i64>,
-    flows: HashMap<FlowKey, u32>,
+    flows: HashMap<FlowKey, FlowState>,
     fragments: IpFragmentReassembler,
+    reassembled_frags: HashMap<u32, (u8, Vec<u8>)>,
+    frag_cache_bytes: usize,
+    non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
 }
 
 impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
@@ -170,7 +181,9 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             on_progress,
             packets: Vec::new(),
             dir_b2a: Vec::new(),
+            ts_missing: Vec::new(),
             streams: Vec::new(),
+            stream_packets: Vec::new(),
             meta: HashMap::new(),
             secrets: Vec::new(),
             stats: CaptureStats {
@@ -182,6 +195,9 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             max_ts_us: None,
             flows: HashMap::new(),
             fragments: IpFragmentReassembler::with_config(config),
+            reassembled_frags: HashMap::new(),
+            frag_cache_bytes: 0,
+            non_stream_endpoints: HashMap::new(),
         }
     }
 
@@ -201,21 +217,24 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         caplen: u32,
         origlen: u32,
         file_offset: u64,
-        ts_us: i64,
+        ts_us: Option<i64>,
         bytes_read: u64,
     ) {
         let packet_index = self.packets.len();
-        if self.base_ts_us.is_none() {
-            self.base_ts_us = Some(ts_us);
+        let missing_ts = ts_us.is_none();
+        if let Some(ts) = ts_us {
+            if self.base_ts_us.is_none() {
+                self.base_ts_us = Some(ts);
+            }
+            self.min_ts_us = Some(self.min_ts_us.map_or(ts, |v| v.min(ts)));
+            self.max_ts_us = Some(self.max_ts_us.map_or(ts, |v| v.max(ts)));
+            self.fragments.expire(ts);
         }
-        self.min_ts_us = Some(self.min_ts_us.map_or(ts_us, |v| v.min(ts_us)));
-        self.max_ts_us = Some(self.max_ts_us.map_or(ts_us, |v| v.max(ts_us)));
 
         let mut parsed = protocols::parse_packet(bytes, link_type);
         if caplen < origlen {
             parsed.proto_flags |= proto::TRUNCATED;
         }
-        self.fragments.expire(ts_us);
 
         if let Some(frag) = parsed.ipv4_fragment.clone() {
             if let (Some(IpAddr::V4(src)), Some(IpAddr::V4(dst))) =
@@ -225,14 +244,28 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                 if let Some(end) = start.checked_add(frag.payload_len) {
                     if end <= bytes.len() {
                         let key = FragmentKey::new(src, dst, frag.id, frag.protocol);
+                        let now_us =
+                            ts_us.unwrap_or_else(|| self.max_ts_us.unwrap_or(0));
                         match self.fragments.push(
                             key,
                             frag.offset,
                             frag.more_fragments,
                             &bytes[start..end],
-                            ts_us,
+                            now_us,
                         ) {
                             FragmentOutcome::Complete(full) => {
+                                let max_frag_cache_bytes =
+                                    (self.config.max_global_bytes / 4)
+                                        .min(64 * 1024 * 1024);
+                                if self.frag_cache_bytes.saturating_add(full.len())
+                                    <= max_frag_cache_bytes
+                                {
+                                    self.frag_cache_bytes += full.len();
+                                    self.reassembled_frags.insert(
+                                        packet_index as u32,
+                                        (frag.protocol, full.clone()),
+                                    );
+                                }
                                 protocols::reparse_reassembled(
                                     &mut parsed,
                                     frag.protocol,
@@ -246,7 +279,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             }
         }
 
-        let mut flags = parsed.proto_flags;
+        let flags = parsed.proto_flags;
         let mut stream_id = NO_STREAM;
         let mut is_b2a = false;
         let max_stream_bytes = self.config.max_stream_bytes as u64;
@@ -268,9 +301,19 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                     17u8
                 };
                 let key = FlowKey::new(proto_num, src_ip, sp, dst_ip, dp);
-                let id = if let Some(&existing) = self.flows.get(&key) {
-                    existing
-                } else {
+                let is_tcp = transport_kind == Some(TransportProto::Tcp);
+                let tcp_flags = parsed.tcp_flags;
+                let is_pure_syn =
+                    is_tcp && (tcp_flags & 0x02 != 0) && (tcp_flags & 0x10 == 0);
+                let tcp_seq = parsed.tcp_seq.unwrap_or(0);
+                let should_split = self.flows.get(&key).is_some_and(|state| {
+                    is_pure_syn
+                        && (state.seen_fin_or_rst
+                            || state
+                                .initial_syn_seq
+                                .is_some_and(|s| Some(s) != parsed.tcp_seq))
+                });
+                let id = if should_split || !self.flows.contains_key(&key) {
                     let id = self.streams.len() as u32;
                     self.streams.push(StreamSummary {
                         id,
@@ -287,10 +330,35 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                         truncated: false,
                         app_proto: None,
                     });
-                    self.flows.insert(key, id);
+                    self.stream_packets.push(Vec::new());
+                    self.flows.insert(
+                        key,
+                        FlowState {
+                            stream_id: id,
+                            seen_fin_or_rst: false,
+                            initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
+                        },
+                    );
                     id
+                } else {
+                    let state = self
+                        .flows
+                        .get_mut(&key)
+                        .expect("flow exists for existing stream");
+                    if is_pure_syn && state.initial_syn_seq.is_none() {
+                        state.initial_syn_seq = Some(tcp_seq);
+                    }
+                    state.stream_id
                 };
+                if is_tcp && (tcp_flags & 0x01 != 0 || tcp_flags & 0x04 != 0) {
+                    if let Some(state) = self.flows.get_mut(&key) {
+                        state.seen_fin_or_rst = true;
+                    }
+                }
                 stream_id = id;
+                if let Some(list) = self.stream_packets.get_mut(id as usize) {
+                    list.push(packet_index as u32);
+                }
                 let summary = &mut self.streams[id as usize];
                 is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
                 let payload_len = parsed.l4_payload_len as u64;
@@ -313,9 +381,15 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             }
         }
 
-        if flags == 0 {
-            flags = parsed.proto_flags;
+        if stream_id == NO_STREAM {
+            if let (Some(src), Some(dst)) = (parsed.src_ip, parsed.dst_ip) {
+                if self.non_stream_endpoints.len() < 200_000 {
+                    self.non_stream_endpoints
+                        .insert(packet_index as u32, (src, dst));
+                }
+            }
         }
+
         if flags & proto::MALFORMED != 0 {
             self.stats.malformed_count = self.stats.malformed_count.saturating_add(1);
         }
@@ -327,6 +401,9 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         }
         if flags & proto::BLUETOOTH != 0 {
             self.stats.has_bluetooth = true;
+        }
+        if missing_ts {
+            self.stats.no_ts_count = self.stats.no_ts_count.saturating_add(1);
         }
 
         let app_flags = proto::HTTP | proto::DNS | proto::TLS | proto::FTP | proto::SMTP;
@@ -351,10 +428,13 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             self.meta.insert(packet_index as u32, meta);
         }
 
-        let base = self.base_ts_us.unwrap_or(ts_us);
+        let ts_rel_us = match ts_us {
+            Some(ts) => ts.saturating_sub(self.base_ts_us.unwrap_or(ts)),
+            None => 0,
+        };
         let record = PacketRecord {
             file_offset,
-            ts_rel_us: ts_us.saturating_sub(base),
+            ts_rel_us,
             caplen,
             origlen,
             stream_id,
@@ -365,8 +445,14 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         if self.dir_b2a.len() <= byte_idx {
             self.dir_b2a.push(0);
         }
+        if self.ts_missing.len() <= byte_idx {
+            self.ts_missing.push(0);
+        }
         if is_b2a {
             self.dir_b2a[byte_idx] |= 1 << (packet_index & 7);
+        }
+        if missing_ts {
+            self.ts_missing[byte_idx] |= 1 << (packet_index & 7);
         }
         self.packets.push(record);
         self.emit_progress(bytes_read);
@@ -387,6 +473,7 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
         stats.duration_ms = duration_ms;
         stats.fragment_drops = self.fragments.drops();
         stats.dsb_count = self.secrets.len() as u64;
+        let max_global_bytes = self.config.max_global_bytes;
         CaptureIndex {
             path: PathBuf::from(path),
             format,
@@ -397,6 +484,11 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             meta: self.meta,
             secrets: self.secrets,
             stats,
+            stream_packets: self.stream_packets,
+            ts_missing: self.ts_missing,
+            reassembled_frags: self.reassembled_frags,
+            non_stream_endpoints: self.non_stream_endpoints,
+            max_global_bytes,
         }
     }
 }
@@ -506,6 +598,12 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
                 builder.stats.malformed_count.saturating_add(1);
             break;
         }
+        if caplen as u64 > builder.config.max_packet_bytes as u64 {
+            builder.stats.malformed_count =
+                builder.stats.malformed_count.saturating_add(1);
+            tf.discard(caplen as u64)?;
+            continue;
+        }
         let file_offset = tf.pos;
         let data = tf.read_vec(caplen as usize)?;
         if data.len() != caplen as usize {
@@ -523,7 +621,7 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             caplen,
             origlen,
             file_offset,
-            ts_us,
+            Some(ts_us),
             bytes_read,
         );
     }
@@ -693,6 +791,12 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             tf.discard(rem)?;
             break;
         }
+        if body_len > builder.config.max_packet_bytes {
+            builder.stats.malformed_count =
+                builder.stats.malformed_count.saturating_add(1);
+            tf.discard(body_len as u64 + 4)?;
+            continue;
+        }
 
         let (body, trailing) = if matches!(block_type, 1 | 3 | 6 | 10) {
             let body = tf.read_vec(body_len)?;
@@ -746,7 +850,9 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
                     };
-                    if 20usize.saturating_add(caplen as usize) > body.len() {
+                    if caplen as u64 > builder.config.max_packet_bytes as u64
+                        || 20usize.saturating_add(caplen as usize) > body.len()
+                    {
                         builder.stats.malformed_count =
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
@@ -762,7 +868,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         caplen,
                         origlen,
                         file_offset,
-                        ts_us,
+                        Some(ts_us),
                         bytes_read,
                     );
                 }
@@ -786,6 +892,11 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         cap = cap.min(iface.snaplen as usize);
                     }
                     cap = cap.min(avail.len());
+                    if cap > builder.config.max_packet_bytes {
+                        builder.stats.malformed_count =
+                            builder.stats.malformed_count.saturating_add(1);
+                        continue;
+                    }
                     let file_offset = block_start + 8 + 4;
                     let bytes_read = tf.pos;
                     builder.process_packet(
@@ -794,7 +905,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         cap as u32,
                         origlen,
                         file_offset,
-                        0,
+                        None,
                         bytes_read,
                     );
                 }
@@ -808,7 +919,9 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                     }
                     let secret_type = read_u32(&body, 0, le);
                     let secret_len = read_u32(&body, 4, le) as usize;
-                    if 8usize.saturating_add(secret_len) > body.len() {
+                    if secret_len > builder.config.max_packet_bytes
+                        || 8usize.saturating_add(secret_len) > body.len()
+                    {
                         builder.stats.malformed_count =
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
@@ -864,6 +977,12 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
                 builder.stats.malformed_count.saturating_add(1);
             break;
         }
+        if caplen as u64 > builder.config.max_packet_bytes as u64 {
+            builder.stats.malformed_count =
+                builder.stats.malformed_count.saturating_add(1);
+            tf.discard(caplen as u64)?;
+            continue;
+        }
         let file_offset = tf.pos;
         let data = tf.read_vec(caplen as usize)?;
         if data.len() != caplen as usize {
@@ -879,7 +998,7 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             caplen,
             origlen,
             file_offset,
-            ts_us,
+            Some(ts_us),
             bytes_read,
         );
     }
@@ -1734,5 +1853,209 @@ mod tests {
         let temp = TempCapture::new("bad", b"not a capture file at all");
         let err = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap_err();
         assert!(matches!(err, CoreError::UnsupportedFormat(_)));
+    }
+
+    #[test]
+    fn fragmented_tcp_follow_and_detail_use_reassembled_payload() {
+        let payload = b"GET /frag HTTP/1.1\r\nHost: frag.local\r\n\r\n";
+        let mut l4 = Vec::new();
+        l4.extend_from_slice(&50000u16.to_be_bytes());
+        l4.extend_from_slice(&80u16.to_be_bytes());
+        l4.extend_from_slice(&1000u32.to_be_bytes());
+        l4.extend_from_slice(&0u32.to_be_bytes());
+        l4.push(0x50);
+        l4.push(0x18);
+        l4.extend_from_slice(&64240u16.to_be_bytes());
+        l4.extend_from_slice(&[0, 0, 0, 0]);
+        l4.extend_from_slice(payload);
+        let split = 24usize;
+        let frag1 = ipv4_fragment_frame(
+            [10, 8, 0, 1],
+            [10, 8, 0, 2],
+            0x42,
+            6,
+            0,
+            true,
+            &l4[..split],
+        );
+        let frag2 = ipv4_fragment_frame(
+            [10, 8, 0, 1],
+            [10, 8, 0, 2],
+            0x42,
+            6,
+            split,
+            false,
+            &l4[split..],
+        );
+        let pcap = build_pcap(
+            true,
+            false,
+            1,
+            &[
+                (1_000_000, frag1.len() as u32, frag1.clone()),
+                (2_000_000, frag2.len() as u32, frag2.clone()),
+            ],
+        );
+        let temp = TempCapture::new("tcpreasm", &pcap);
+        let index =
+            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.streams.len(), 1);
+        assert_eq!(index.packets[1].stream_id, 0);
+        assert_eq!(index.packets_for_stream(0), &[1]);
+        assert!(index.reassembled_frags.contains_key(&1));
+
+        let followed = index.follow_stream(0, 4096).unwrap();
+        let mut restored = Vec::new();
+        for seg in &followed.segments {
+            restored.extend_from_slice(&seg.data);
+        }
+        assert_eq!(restored, payload);
+
+        let detail = index.read_packet_detail(1).unwrap();
+        assert!(
+            detail.layers.iter().any(|l| l.name.contains("TCP")),
+            "layers={:?}",
+            detail.layers.iter().map(|l| &l.name).collect::<Vec<_>>()
+        );
+        assert!(detail.layers.iter().any(|l| l.name.starts_with("IPv4")));
+        assert!(detail.layers.iter().any(|l| l.name.starts_with("Ethernet")));
+    }
+
+    #[test]
+    fn tcp_flow_splits_on_new_isn_or_after_fin_but_not_syn_retransmit() {
+        let syn = |seq: u32, flags: u8| {
+            ipv4_tcp_frame(
+                b"",
+                [10, 10, 0, 1],
+                [10, 10, 0, 2],
+                5000,
+                80,
+                seq,
+                flags,
+            )
+        };
+        let frames = vec![
+            syn(100, 0x02),
+            syn(100, 0x02),
+            syn(101, 0x11),
+            syn(200, 0x02),
+            syn(300, 0x02),
+        ];
+        let packets: Vec<(i64, u32, Vec<u8>)> = frames
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (1_000_000 + i as i64, f.len() as u32, f.clone()))
+            .collect();
+        let pcap = build_pcap(true, false, 1, &packets);
+        let temp = TempCapture::new("flows", &pcap);
+        let index =
+            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.streams.len(), 3);
+        let ids: Vec<u32> = index.packets.iter().map(|p| p.stream_id).collect();
+        assert_eq!(ids, vec![0, 0, 0, 1, 2]);
+        assert_eq!(index.packets_for_stream(0), &[0, 1, 2]);
+        assert_eq!(index.packets_for_stream(1), &[3]);
+        assert_eq!(index.packets_for_stream(2), &[4]);
+    }
+
+    #[test]
+    fn mixed_spb_and_epb_pcapng_ignores_missing_timestamps() {
+        let dns_payload = dns_query_message("mixed.example");
+        let frame = ipv4_udp_frame(
+            &dns_payload,
+            [10, 11, 0, 1],
+            [10, 11, 0, 2],
+            53000,
+            53,
+        );
+        let base_ticks = 1_700_000_000_000_000u64;
+        let mut ng = Vec::new();
+        ng.extend_from_slice(&pcapng_shb(true));
+        ng.extend_from_slice(&pcapng_idb(true, 1, 65535, None));
+        ng.extend_from_slice(&pcapng_epb(
+            true,
+            0,
+            base_ticks,
+            &frame,
+            frame.len() as u32,
+        ));
+        ng.extend_from_slice(&pcapng_spb(true, frame.len() as u32, &frame));
+        ng.extend_from_slice(&pcapng_epb(
+            true,
+            0,
+            base_ticks + 2_000_000,
+            &frame,
+            frame.len() as u32,
+        ));
+        let temp = TempCapture::new("mixedts", &ng);
+        let index =
+            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.packets.len(), 3);
+        assert_eq!(index.packets[0].ts_rel_us, 0);
+        assert_eq!(index.packets[1].ts_rel_us, 0);
+        assert_eq!(index.packets[2].ts_rel_us, 2_000_000);
+        assert_eq!(index.stats.duration_ms, 2_000);
+        assert_eq!(index.stats.no_ts_count, 1);
+        assert!(index.packet_has_timestamp(0));
+        assert!(!index.packet_has_timestamp(1));
+        assert!(index.packet_has_timestamp(2));
+    }
+
+    #[test]
+    fn filter_fast_path_works_without_capture_file_io() {
+        let http_payload = b"GET /fast HTTP/1.1\r\nHost: fast.local\r\n\r\n";
+        let http_frame = ipv4_tcp_frame(
+            http_payload,
+            [10, 7, 0, 1],
+            [10, 7, 0,2],
+            51000,
+            80,
+            1,
+            0x18,
+        );
+        let dns_payload = dns_query_message("fast.example");
+        let dns_frame =
+            ipv4_udp_frame(&dns_payload, [10, 7, 0, 1], [8, 8, 8, 8], 52000, 53);
+        let icmp_frame =
+            ipv4_icmp_frame(&[8, 0, 0, 0, 0, 1, 0, 1], [10, 7, 0, 9], [10, 7, 0, 10]);
+        let pcap = build_pcap(
+            true,
+            false,
+            1,
+            &[
+                (1_000_000, http_frame.len() as u32, http_frame),
+                (2_000_000, dns_frame.len() as u32, dns_frame),
+                (3_000_000, icmp_frame.len() as u32, icmp_frame),
+            ],
+        );
+        let temp = TempCapture::new("fastpath", &pcap);
+        let index =
+            index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        std::fs::remove_file(temp.path()).unwrap();
+        assert!(!index.path.exists());
+
+        assert_eq!(
+            filter_packets(&index, "http.request.method == \"GET\"").unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, "http.request.uri contains \"/fast\"").unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, "dns.qry.name == \"fast.example\"").unwrap(),
+            vec![1]
+        );
+        assert_eq!(filter_packets(&index, "tcp.port == 80").unwrap(), vec![0]);
+        assert_eq!(filter_packets(&index, "udp.port == 53").unwrap(), vec![1]);
+        assert_eq!(
+            filter_packets(&index, "ip.src == 10.7.0.1").unwrap(),
+            vec![0, 1]
+        );
+        assert_eq!(
+            filter_packets(&index, "ip.src == 10.7.0.9").unwrap(),
+            vec![2]
+        );
+        assert_eq!(filter_packets(&index, "icmp").unwrap(), vec![2]);
     }
 }

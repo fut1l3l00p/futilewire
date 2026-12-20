@@ -11,6 +11,10 @@ pub struct UserPrefs {
     pub packet_split_ratio: f32,
     pub detail_split_ratio: f32,
     pub recent_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub tshark_path: Option<PathBuf>,
+    #[serde(default)]
+    pub export_preserve_name: bool,
 }
 
 impl Default for UserPrefs {
@@ -21,6 +25,8 @@ impl Default for UserPrefs {
             packet_split_ratio: 0.56,
             detail_split_ratio: 0.48,
             recent_files: Vec::new(),
+            tshark_path: None,
+            export_preserve_name: false,
         }
     }
 }

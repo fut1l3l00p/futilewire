@@ -7,8 +7,6 @@ license.workspace = true
 description = "Headless pure-Rust offline packet indexing, reassembly, and filtering core for futilewire"
 
 [dependencies]
-pcap-parser.workspace = true
-etherparse.workspace = true
 httparse.workspace = true
 tls-parser.workspace = true
 infer.workspace = true

@@ -6,8 +6,35 @@ use std::net::IpAddr;
 use regex::Regex;
 
 use crate::error::FilterError;
-use crate::model::{CaptureIndex, NO_STREAM, PacketMeta, PacketRecord, proto};
+use crate::model::{
+    CaptureIndex, NO_STREAM, PacketMeta, PacketRecord, StreamSummary, proto,
+};
 use crate::protocols::{self, ParsedPacket};
+
+const MAX_RAW_CAPLEN: usize = 16 * 1024 * 1024;
+
+fn field_needs_raw(field: FieldId) -> bool {
+    matches!(
+        field,
+        FieldId::TcpFlags
+            | FieldId::TcpFlagsSyn
+            | FieldId::TcpFlagsAck
+            | FieldId::TcpFlagsFin
+            | FieldId::TcpFlagsRst
+    )
+}
+
+fn ast_needs_raw(expr: &Expr) -> bool {
+    match expr {
+        Expr::Or(a, b) | Expr::And(a, b) => ast_needs_raw(a) || ast_needs_raw(b),
+        Expr::Not(a) => ast_needs_raw(a),
+        Expr::Has(field)
+        | Expr::Compare { field, .. }
+        | Expr::Contains { field, .. }
+        | Expr::Matches { field, .. }
+        | Expr::In { field, .. } => field_needs_raw(*field),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldId {
@@ -90,7 +117,11 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
         "ftp" => FieldId::Ftp,
         "smtp" => FieldId::Smtp,
         _ => {
-            if name.contains('.') {
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+            {
                 return Err(FilterError::NeedsTshark(name.to_string()));
             }
             return Err(FilterError::UnknownField(name.to_string()));
@@ -495,60 +526,94 @@ impl Scalar {
 
 struct PacketCtx<'a> {
     record: &'a PacketRecord,
-    parsed: &'a ParsedPacket,
+    parsed: Option<&'a ParsedPacket>,
     meta: Option<&'a PacketMeta>,
     index: usize,
+    endpoints: Option<(IpAddr, IpAddr)>,
+    stream: Option<&'a StreamSummary>,
+    is_b2a: bool,
 }
 
 impl<'a> PacketCtx<'a> {
     fn flags(&self) -> u16 {
-        self.record.proto_flags | self.parsed.proto_flags
+        self.record.proto_flags | self.parsed.map_or(0, |p| p.proto_flags)
+    }
+
+    fn src_ip(&self) -> Option<IpAddr> {
+        self.endpoints.map(|(src, _)| src)
+    }
+
+    fn dst_ip(&self) -> Option<IpAddr> {
+        self.endpoints.map(|(_, dst)| dst)
+    }
+
+    fn src_port(&self) -> Option<u16> {
+        if let Some(stream) = self.stream {
+            Some(if self.is_b2a {
+                stream.dst_port
+            } else {
+                stream.src_port
+            })
+        } else {
+            self.parsed.and_then(|p| p.src_port)
+        }
+    }
+
+    fn dst_port(&self) -> Option<u16> {
+        if let Some(stream) = self.stream {
+            Some(if self.is_b2a {
+                stream.src_port
+            } else {
+                stream.dst_port
+            })
+        } else {
+            self.parsed.and_then(|p| p.dst_port)
+        }
     }
 
     fn http_method(&self) -> Option<&str> {
         self.parsed
-            .http_method
-            .as_deref()
+            .and_then(|p| p.http_method.as_deref())
             .or_else(|| self.meta.and_then(|m| m.http_method.as_deref()))
     }
 
     fn http_uri(&self) -> Option<&str> {
         self.parsed
-            .http_uri
-            .as_deref()
+            .and_then(|p| p.http_uri.as_deref())
             .or_else(|| self.meta.and_then(|m| m.http_uri.as_deref()))
     }
 
     fn http_host(&self) -> Option<&str> {
         self.parsed
-            .http_host
-            .as_deref()
+            .and_then(|p| p.http_host.as_deref())
             .or_else(|| self.meta.and_then(|m| m.http_host.as_deref()))
     }
 
     fn http_status(&self) -> Option<u16> {
         self.parsed
-            .http_status
+            .and_then(|p| p.http_status)
             .or_else(|| self.meta.and_then(|m| m.http_status))
     }
 
     fn dns_qname(&self) -> Option<&str> {
         self.parsed
-            .dns_qname
-            .as_deref()
+            .and_then(|p| p.dns_qname.as_deref())
             .or_else(|| self.meta.and_then(|m| m.dns_qname.as_deref()))
     }
 
     fn tls_sni(&self) -> Option<&str> {
         self.parsed
-            .tls_sni
-            .as_deref()
+            .and_then(|p| p.tls_sni.as_deref())
             .or_else(|| self.meta.and_then(|m| m.tls_sni.as_deref()))
     }
 
     fn tcp_flags(&self) -> Option<u8> {
         if self.flags() & proto::TCP != 0 {
-            Some(self.parsed.tcp_flags)
+            if let Some(p) = self.parsed {
+                Some(p.tcp_flags)
+            } else {
+                self.meta.map(|m| m.tcp_flags)
+            }
         } else {
             None
         }
@@ -566,29 +631,29 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         FieldId::IpAddr => {
             let mut out = Vec::new();
             if let (Some(IpAddr::V4(s)), Some(IpAddr::V4(d))) =
-                (ctx.parsed.src_ip, ctx.parsed.dst_ip)
+                (ctx.src_ip(), ctx.dst_ip())
             {
                 out.push(Scalar::Str(s.to_string()));
                 if d != s {
                     out.push(Scalar::Str(d.to_string()));
                 }
-            } else if let Some(IpAddr::V4(s)) = ctx.parsed.src_ip {
+            } else if let Some(IpAddr::V4(s)) = ctx.src_ip() {
                 out.push(Scalar::Str(s.to_string()));
             }
             out
         }
-        FieldId::IpSrc => match ctx.parsed.src_ip {
+        FieldId::IpSrc => match ctx.src_ip() {
             Some(IpAddr::V4(s)) => vec![Scalar::Str(s.to_string())],
             _ => Vec::new(),
         },
-        FieldId::IpDst => match ctx.parsed.dst_ip {
+        FieldId::IpDst => match ctx.dst_ip() {
             Some(IpAddr::V4(d)) => vec![Scalar::Str(d.to_string())],
             _ => Vec::new(),
         },
         FieldId::Ipv6Addr => {
             let mut out = Vec::new();
             if let (Some(IpAddr::V6(s)), Some(IpAddr::V6(d))) =
-                (ctx.parsed.src_ip, ctx.parsed.dst_ip)
+                (ctx.src_ip(), ctx.dst_ip())
             {
                 out.push(Scalar::Str(s.to_string()));
                 if d != s {
@@ -597,11 +662,11 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
             }
             out
         }
-        FieldId::Ipv6Src => match ctx.parsed.src_ip {
+        FieldId::Ipv6Src => match ctx.src_ip() {
             Some(IpAddr::V6(s)) => vec![Scalar::Str(s.to_string())],
             _ => Vec::new(),
         },
-        FieldId::Ipv6Dst => match ctx.parsed.dst_ip {
+        FieldId::Ipv6Dst => match ctx.dst_ip() {
             Some(IpAddr::V6(d)) => vec![Scalar::Str(d.to_string())],
             _ => Vec::new(),
         },
@@ -615,11 +680,12 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         FieldId::TcpPort => {
             if flags & proto::TCP != 0 {
                 let mut out = Vec::new();
-                if let Some(p) = ctx.parsed.src_port {
+                let src_port = ctx.src_port();
+                if let Some(p) = src_port {
                     out.push(Scalar::Num(p as i128));
                 }
-                if let Some(p) = ctx.parsed.dst_port {
-                    if ctx.parsed.src_port != Some(p) {
+                if let Some(p) = ctx.dst_port() {
+                    if src_port != Some(p) {
                         out.push(Scalar::Num(p as i128));
                     }
                 }
@@ -630,8 +696,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::TcpSrcPort => {
             if flags & proto::TCP != 0 {
-                ctx.parsed
-                    .src_port
+                ctx.src_port()
                     .map(|p| vec![Scalar::Num(p as i128)])
                     .unwrap_or_default()
             } else {
@@ -640,8 +705,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::TcpDstPort => {
             if flags & proto::TCP != 0 {
-                ctx.parsed
-                    .dst_port
+                ctx.dst_port()
                     .map(|p| vec![Scalar::Num(p as i128)])
                     .unwrap_or_default()
             } else {
@@ -685,11 +749,12 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         FieldId::UdpPort => {
             if flags & proto::UDP != 0 {
                 let mut out = Vec::new();
-                if let Some(p) = ctx.parsed.src_port {
+                let src_port = ctx.src_port();
+                if let Some(p) = src_port {
                     out.push(Scalar::Num(p as i128));
                 }
-                if let Some(p) = ctx.parsed.dst_port {
-                    if ctx.parsed.src_port != Some(p) {
+                if let Some(p) = ctx.dst_port() {
+                    if src_port != Some(p) {
                         out.push(Scalar::Num(p as i128));
                     }
                 }
@@ -700,8 +765,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::UdpSrcPort => {
             if flags & proto::UDP != 0 {
-                ctx.parsed
-                    .src_port
+                ctx.src_port()
                     .map(|p| vec![Scalar::Num(p as i128)])
                     .unwrap_or_default()
             } else {
@@ -710,8 +774,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::UdpDstPort => {
             if flags & proto::UDP != 0 {
-                ctx.parsed
-                    .dst_port
+                ctx.dst_port()
                     .map(|p| vec![Scalar::Num(p as i128)])
                     .unwrap_or_default()
             } else {
@@ -951,28 +1014,54 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
         return Ok((0..index.packets.len() as u32).collect());
     }
     let ast = parse_filter(trimmed)?;
+    let needs_raw = ast_needs_raw(&ast);
 
-    let mut file = std::fs::File::open(&index.path).ok();
+    let mut file: Option<std::fs::File> = None;
     let mut out = Vec::new();
     let mut raw = Vec::new();
 
     for (i, record) in index.packets.iter().enumerate() {
-        raw.clear();
-        if let Some(f) = file.as_mut() {
-            if f.seek(SeekFrom::Start(record.file_offset)).is_ok() {
-                raw.resize(record.caplen as usize, 0);
-                if f.read_exact(&mut raw).is_err() {
-                    raw.clear();
+        let meta = index.meta.get(&(i as u32));
+        let mut parsed_storage: Option<ParsedPacket> = None;
+        if needs_raw && meta.is_none() && (record.proto_flags & proto::TCP != 0) {
+            if record.caplen as usize <= MAX_RAW_CAPLEN {
+                if file.is_none() {
+                    file = std::fs::File::open(&index.path).ok();
+                }
+                raw.clear();
+                if let Some(f) = file.as_mut() {
+                    if f.seek(SeekFrom::Start(record.file_offset)).is_ok() {
+                        raw.resize(record.caplen as usize, 0);
+                        if f.read_exact(&mut raw).is_err() {
+                            raw.clear();
+                        }
+                    }
+                }
+                parsed_storage = Some(protocols::parse_packet(&raw, record.link_type));
+            }
+        }
+        let parsed = parsed_storage.as_ref();
+        let mut endpoints = index.packet_endpoints_with_fallback(i);
+        if endpoints.is_none() {
+            if let Some(p) = parsed {
+                if let (Some(src), Some(dst)) = (p.src_ip, p.dst_ip) {
+                    endpoints = Some((src, dst));
                 }
             }
         }
-        let parsed = protocols::parse_packet(&raw, record.link_type);
-        let meta = index.meta.get(&(i as u32));
+        let stream = if record.stream_id != NO_STREAM {
+            index.streams.get(record.stream_id as usize)
+        } else {
+            None
+        };
         let ctx = PacketCtx {
             record,
-            parsed: &parsed,
+            parsed,
             meta,
             index: i,
+            endpoints,
+            stream,
+            is_b2a: index.packet_is_b2a_fast(i),
         };
         if eval(&ast, &ctx) {
             out.push(i as u32);
@@ -1013,7 +1102,17 @@ mod tests {
         let idx = empty_index();
         assert_eq!(
             filter_packets(&idx, "foobar == 1").unwrap_err(),
-            FilterError::UnknownField("foobar".to_string())
+            FilterError::NeedsTshark("foobar".to_string())
+        );
+        for name in ["ssh", "smb2", "quic"] {
+            assert_eq!(
+                filter_packets(&idx, name).unwrap_err(),
+                FilterError::NeedsTshark(name.to_string())
+            );
+        }
+        assert_eq!(
+            filter_packets(&idx, "fo$bar == 1").unwrap_err(),
+            FilterError::UnknownField("fo$bar".to_string())
         );
         assert!(matches!(
             filter_packets(&idx, "tcp && ").unwrap_err(),
@@ -1047,6 +1146,11 @@ mod tests {
             meta: std::collections::HashMap::new(),
             secrets: Vec::new(),
             stats: Default::default(),
+            stream_packets: Vec::new(),
+            ts_missing: Vec::new(),
+            reassembled_frags: std::collections::HashMap::new(),
+            non_stream_endpoints: std::collections::HashMap::new(),
+            max_global_bytes: 512 * 1024 * 1024,
         }
     }
 }

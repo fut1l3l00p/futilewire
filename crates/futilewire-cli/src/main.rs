@@ -64,6 +64,9 @@ enum Commands {
         /// 自动剥离图片尾随/内嵌魔数子文件
         #[arg(long)]
         carve_polyglot: bool,
+        /// 保留原始文件名（默认使用哈希命名；仍会清洗危险字符）
+        #[arg(long)]
+        preserve_name: bool,
         /// 以 JSON 清单格式输出
         #[arg(long)]
         json: bool,
@@ -203,9 +206,12 @@ fn run() -> Result<(), String> {
                             bridge.summary_line()
                         ));
                     }
-                    let matched = bridge
+                    let matched: Vec<u32> = bridge
                         .filter_frame_numbers(&file, &expr)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?
+                        .into_iter()
+                        .filter(|&frame| frame != 0 && frame <= index.packets.len() as u32)
+                        .collect();
                     ("tshark-fallback", matched)
                 }
                 Err(e) => return Err(e.to_string()),
@@ -243,6 +249,7 @@ fn run() -> Result<(), String> {
             file,
             out,
             carve_polyglot,
+            preserve_name,
             json,
         } => {
             if let Some(parent) = file.parent() {
@@ -276,7 +283,16 @@ fn run() -> Result<(), String> {
 
             let mut exported_paths = Vec::new();
             for a in &artifacts {
-                let path = export_artifact(a, &out, true).map_err(|e| e.to_string())?;
+                if preserve_name
+                    && futilewire_core::extract::is_dangerous_extension(&a.filename)
+                {
+                    eprintln!(
+                        "警告：保留的文件名带有危险后缀，请勿直接执行：{}",
+                        a.filename
+                    );
+                }
+                let path =
+                    export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
                 exported_paths.push(path);
             }
 
@@ -289,11 +305,12 @@ fn run() -> Result<(), String> {
                 println!("共提取并导出 {} 个文件至 {}：", artifacts.len(), out.display());
                 for (a, p) in artifacts.iter().zip(exported_paths.iter()) {
                     println!(
-                        "  [#{:<2}] {:?} | 流 #{} | {} 字节 | {} | 风险: {:?} -> {}",
+                        "  [#{:<2}] {:?} | 流 #{} | {} 字节{} | {} | 风险: {:?} -> {}",
                         a.id,
                         a.source,
                         a.stream_id,
                         a.size,
+                        if a.truncated { " [截断]" } else { "" },
                         if a.detected_mime.is_empty() {
                             "unknown"
                         } else {

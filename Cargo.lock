@@ -703,12 +703,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "circular"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0fc239e0f6cb375d2402d48afb92f76f5404fd1df208a41930ec81eda078bea"
-
-[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -986,6 +980,7 @@ dependencies = [
  "egui-winit",
  "egui_glow",
  "egui_system_font_provider",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -1235,15 +1230,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
-name = "etherparse"
-version = "0.21.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c78ea1640fbca18d7d2c7459be6db63705ca8cce8a18be4045f4ad7a1e7c4311"
-dependencies = [
- "arrayvec",
-]
-
-[[package]]
 name = "euclid"
 version = "0.22.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1436,13 +1422,11 @@ dependencies = [
  "aho-corasick",
  "base64",
  "brotli",
- "etherparse",
  "flate2",
  "hex",
  "httparse",
  "infer",
  "md-5",
- "pcap-parser",
  "regex",
  "serde",
  "serde_json",
@@ -1469,7 +1453,6 @@ dependencies = [
 name = "futilewire-tshark"
 version = "0.1.0"
 dependencies = [
- "futilewire-core",
  "serde",
  "serde_json",
 ]
@@ -2775,17 +2758,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4dcf6494b3c3efb17296ea83ed6b0040d857785b2806e66d61ef3f73f5e03ef"
 
 [[package]]
-name = "pcap-parser"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1099a3a64b376c536394622c9e5ea8ecfac3e3e44f88857b1e7da114135d3df4"
-dependencies = [
- "circular",
- "nom 8.0.0",
- "rusticata-macros 5.0.0",
-]
-
-[[package]]
 name = "peniko"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3286,15 +3258,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusticata-macros"
-version = "5.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f40620447734539bcc6c64e9c66fed2410e17b46986733f1090c922d85f7105b"
-dependencies = [
- "nom 8.0.0",
-]
-
-[[package]]
 name = "rustix"
 version = "0.38.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3791,7 +3754,7 @@ dependencies = [
  "num_enum",
  "phf 0.11.3",
  "phf_codegen",
- "rusticata-macros 4.1.0",
+ "rusticata-macros",
 ]
 
 [[package]]

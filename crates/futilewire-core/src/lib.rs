@@ -13,13 +13,13 @@ pub mod search;
 pub use error::{CoreError, FilterError};
 pub use extract::{
     ArtifactRisk, ArtifactSource, ExtractedArtifact, carve_polyglot_children,
-    default_quarantine_dir, export_artifact, extract_artifacts, shannon_entropy,
-    write_quarantined_artifact,
+    default_quarantine_dir, export_artifact, extract_artifacts, is_dangerous_extension,
+    shannon_entropy, write_quarantined_artifact,
 };
 pub use filter::filter_packets;
 pub use http::{
     HttpPathNode, HttpTransaction, MultipartFile, build_http_path_tree, decode_chunked,
-    decompress_body, extract_http_transactions,
+    decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
 };
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,

@@ -1,8 +1,14 @@
+use std::io::Read;
 use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use crate::discovery;
 use crate::fields::{self, FieldMap};
 use crate::{TsharkError, TsharkInfo, TsharkStatus};
+
+const FILTER_TIMEOUT: Duration = Duration::from_secs(30);
+const DETAIL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// High-level tshark discovery and capture interrogation bridge.
 #[derive(Clone, Debug)]
@@ -80,25 +86,77 @@ impl TsharkBridge {
         }
     }
 
-    fn run_on_capture(&self, capture: &Path, extra_args: &[&str]) -> Result<String, TsharkError> {
+    fn run_on_capture(
+        &self,
+        capture: &Path,
+        extra_args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, TsharkError> {
         let info = self.available_info()?;
-        let output = discovery::new_command(&info.path)
+        let mut child = discovery::new_command(&info.path)
+            .arg("-n")
             .arg("-r")
             .arg(capture)
             .args(extra_args)
-            .output()?;
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
 
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut stdout_pipe = child.stdout.take().ok_or_else(|| {
+            TsharkError::ExecutionFailed("无法捕获 tshark 的 stdout 管道".to_string())
+        })?;
+        let mut stderr_pipe = child.stderr.take().ok_or_else(|| {
+            TsharkError::ExecutionFailed("无法捕获 tshark 的 stderr 管道".to_string())
+        })?;
+
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+
+        let start = Instant::now();
+        let exit_status = loop {
+            match child.try_wait()? {
+                Some(status) => break Some(status),
+                None => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_reader.join().unwrap_or_default();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+        let Some(status) = exit_status else {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "tshark 执行超时（{} 秒）",
+                timeout.as_secs()
+            )));
+        };
+
+        if !status.success() {
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = if stderr.trim().is_empty() {
-                format!("tshark 退出状态：{}", output.status)
+                format!("tshark 退出状态：{}", status)
             } else {
-                format!("tshark 退出状态：{}：{}", output.status, stderr.trim())
+                format!("tshark 退出状态：{}：{}", status, stderr.trim())
             };
             return Err(TsharkError::ExecutionFailed(detail));
         }
 
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
     }
 
     /// Run a display filter and return the matching 1-based frame numbers.
@@ -110,6 +168,7 @@ impl TsharkBridge {
         let stdout = self.run_on_capture(
             capture,
             &["-Y", expr, "-T", "fields", "-e", "frame.number"],
+            FILTER_TIMEOUT,
         )?;
 
         let mut frames = Vec::new();
@@ -132,6 +191,6 @@ impl TsharkBridge {
         frame_number: u32,
     ) -> Result<String, TsharkError> {
         let filter = format!("frame.number == {frame_number}");
-        self.run_on_capture(capture, &["-Y", &filter, "-V"])
+        self.run_on_capture(capture, &["-Y", &filter, "-V"], DETAIL_TIMEOUT)
     }
 }

@@ -42,21 +42,56 @@ enum StreamViewMode {
     Hex,
 }
 
+fn split_endpoint_ip(ep: &str) -> (&str, bool) {
+    if let Some(rest) = ep.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return (&rest[..end], true);
+        }
+    }
+    if ep.matches(':').count() >= 2 {
+        return (ep, true);
+    }
+    if let Some((host, _)) = ep.rsplit_once(':') {
+        return (host, false);
+    }
+    (ep, false)
+}
+
 enum WorkerEvent {
-    IndexProgress(IndexProgress),
-    IndexDone(Result<(CaptureIndex, OverviewStats), String>),
+    IndexProgress {
+        capture_gen: u64,
+        progress: IndexProgress,
+    },
+    IndexDone {
+        capture_gen: u64,
+        result: Result<Box<(CaptureIndex, OverviewStats)>, String>,
+    },
     WorkbenchScanDone {
+        capture_gen: u64,
         txns: Vec<HttpTransaction>,
         paths: Vec<HttpPathNode>,
         artifacts: Vec<ExtractedArtifact>,
         clues: Vec<ClueHit>,
     },
-    CluesDone(Result<Vec<ClueHit>, String>),
+    CluesDone {
+        capture_gen: u64,
+        clues_gen: u64,
+        result: Result<Vec<ClueHit>, String>,
+    },
+    RustFilterDone {
+        capture_gen: u64,
+        filter_gen: u64,
+        expr: String,
+        result: Result<Vec<u32>, FilterError>,
+    },
     TsharkFilterDone {
+        capture_gen: u64,
+        filter_gen: u64,
         expr: String,
         result: Result<Vec<u32>, String>,
     },
     TsharkTreeDone {
+        capture_gen: u64,
         frame: u32,
         result: Result<String, String>,
     },
@@ -74,7 +109,13 @@ pub struct FutilewireApp {
 
     tshark: TsharkBridge,
     tshark_detecting: bool,
+    tshark_path_input: String,
     show_tshark_window: bool,
+
+    // Monotonic generation counters to prevent stale async event races (H-01)
+    capture_gen: u64,
+    filter_gen: u64,
+    clues_gen: u64,
 
     // Auto-hide hover sidebar state (smooth animated drawer + optional pin)
     sidebar_pinned: bool,
@@ -102,7 +143,7 @@ pub struct FutilewireApp {
 
     // Selected packet & detail pane
     selected_frame_idx: Option<u32>,
-    selected_detail: Option<PacketDetail>,
+    selected_detail: Option<Arc<PacketDetail>>,
     detail_error: Option<String>,
     tshark_tree_frame: Option<u32>,
     tshark_tree_text: Option<String>,
@@ -116,12 +157,14 @@ pub struct FutilewireApp {
     http_paths: Vec<HttpPathNode>,
     artifacts: Vec<ExtractedArtifact>,
     clues: Vec<ClueHit>,
-    workbench_scanning: bool,
+    workbench_scanning_gen: Option<u64>,
+    clues_searching: bool,
     workbench_ui: WorkbenchState,
 
     // Stream follower state
     stream_id_input: String,
-    active_stream: Option<StreamPayload>,
+    active_stream: Option<Arc<StreamPayload>>,
+    cached_stream_texts: Vec<String>,
     stream_error: Option<String>,
     stream_mode: StreamViewMode,
 }
@@ -134,6 +177,15 @@ impl FutilewireApp {
         prefs: UserPrefs,
     ) -> Self {
         let (tx, rx) = unbounded();
+        let tshark_path_input = prefs
+            .tshark_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let workbench_ui = WorkbenchState {
+            export_preserve_name: prefs.export_preserve_name,
+            ..WorkbenchState::default()
+        };
         let mut app = Self {
             tx,
             rx,
@@ -146,7 +198,11 @@ impl FutilewireApp {
             prefs,
             tshark: TsharkBridge::undetected(),
             tshark_detecting: false,
+            tshark_path_input,
             show_tshark_window: false,
+            capture_gen: 0,
+            filter_gen: 0,
+            clues_gen: 0,
             sidebar_hover_open: false,
             active_tab: ActiveTab::Overview,
             capture: None,
@@ -172,10 +228,12 @@ impl FutilewireApp {
             http_paths: Vec::new(),
             artifacts: Vec::new(),
             clues: Vec::new(),
-            workbench_scanning: false,
-            workbench_ui: WorkbenchState::default(),
+            workbench_scanning_gen: None,
+            clues_searching: false,
+            workbench_ui,
             stream_id_input: String::new(),
             active_stream: None,
+            cached_stream_texts: Vec::new(),
             stream_error: None,
             stream_mode: StreamViewMode::Text,
         };
@@ -200,10 +258,11 @@ impl FutilewireApp {
         let Some(cap) = self.capture.clone() else {
             return;
         };
-        if self.workbench_scanning {
+        let capture_gen = self.capture_gen;
+        if self.workbench_scanning_gen == Some(capture_gen) {
             return;
         }
-        self.workbench_scanning = true;
+        self.workbench_scanning_gen = Some(capture_gen);
         let tx = self.tx.clone();
         thread::spawn(move || {
             let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
@@ -211,6 +270,7 @@ impl FutilewireApp {
             let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
             let clues = find_default_clues(&cap, &txns, 300);
             let _ = tx.send(WorkerEvent::WorkbenchScanDone {
+                capture_gen,
                 txns,
                 paths,
                 artifacts,
@@ -223,12 +283,19 @@ impl FutilewireApp {
         let Some(cap) = self.capture.clone() else {
             return;
         };
+        let capture_gen = self.capture_gen;
+        self.clues_gen = self.clues_gen.wrapping_add(1);
+        let clues_gen = self.clues_gen;
         let txns = self.http_txns.clone();
         let tx = self.tx.clone();
-        self.workbench_scanning = true;
+        self.clues_searching = true;
         thread::spawn(move || {
-            let res = search_clues(&cap, &txns, &pattern, 500).map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::CluesDone(res));
+            let result = search_clues(&cap, &txns, &pattern, 500).map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::CluesDone {
+                capture_gen,
+                clues_gen,
+                result,
+            });
         });
     }
 
@@ -236,12 +303,19 @@ impl FutilewireApp {
         let Some(cap) = self.capture.clone() else {
             return;
         };
+        let capture_gen = self.capture_gen;
+        self.clues_gen = self.clues_gen.wrapping_add(1);
+        let clues_gen = self.clues_gen;
         let txns = self.http_txns.clone();
         let tx = self.tx.clone();
-        self.workbench_scanning = true;
+        self.clues_searching = true;
         thread::spawn(move || {
             let hits = find_default_clues(&cap, &txns, 300);
-            let _ = tx.send(WorkerEvent::CluesDone(Ok(hits)));
+            let _ = tx.send(WorkerEvent::CluesDone {
+                capture_gen,
+                clues_gen,
+                result: Ok(hits),
+            });
         });
     }
 
@@ -250,9 +324,10 @@ impl FutilewireApp {
             return;
         }
         self.tshark_detecting = true;
+        let custom = self.prefs.tshark_path.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let bridge = TsharkBridge::detect(None);
+            let bridge = TsharkBridge::detect(custom.as_deref());
             let _ = tx.send(WorkerEvent::TsharkDetected(bridge));
         });
     }
@@ -268,6 +343,15 @@ impl FutilewireApp {
     }
 
     fn open_capture(&mut self, path: PathBuf) {
+        self.capture_gen = self.capture_gen.wrapping_add(1);
+        let capture_gen = self.capture_gen;
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        self.clues_gen = self.clues_gen.wrapping_add(1);
+        self.workbench_scanning_gen = None;
+        self.clues_searching = false;
+        self.filter_running = false;
+        self.tshark_tree_loading = false;
+
         self.error_banner = None;
         self.loading_path = Some(path.clone());
         self.load_progress = IndexProgress::default();
@@ -277,6 +361,7 @@ impl FutilewireApp {
         self.tshark_tree_frame = None;
         self.tshark_tree_text = None;
         self.active_stream = None;
+        self.cached_stream_texts.clear();
         self.stream_error = None;
         self.filter_error = None;
         self.applied_filter.clear();
@@ -291,15 +376,21 @@ impl FutilewireApp {
                     || progress.bytes_read == progress.total_bytes
                 {
                     last_emit = progress.packets_indexed;
-                    let _ = tx.send(WorkerEvent::IndexProgress(progress));
+                    let _ = tx.send(WorkerEvent::IndexProgress {
+                        capture_gen,
+                        progress,
+                    });
                 }
             })
             .map(|idx| {
                 let stats = OverviewStats::compute(&idx);
-                (idx, stats)
+                Box::new((idx, stats))
             })
             .map_err(|e| e.to_string());
-            let _ = tx.send(WorkerEvent::IndexDone(result));
+            let _ = tx.send(WorkerEvent::IndexDone {
+                capture_gen,
+                result,
+            });
         });
     }
 
@@ -308,46 +399,32 @@ impl FutilewireApp {
             return;
         };
         let expr = self.filter_input.trim().to_string();
+        self.filter_gen = self.filter_gen.wrapping_add(1);
+        let filter_gen = self.filter_gen;
+        let capture_gen = self.capture_gen;
         self.filter_error = None;
-        self.filter_running = false;
 
         if expr.is_empty() {
+            self.filter_running = false;
             self.visible_indices = (0..cap.packets.len() as u32).collect();
             self.applied_filter.clear();
             self.filter_engine = FilterEngine::None;
             return;
         }
 
-        match filter_packets(&cap, &expr) {
-            Ok(matched) => {
-                self.visible_indices = matched;
-                self.applied_filter = expr;
-                self.filter_engine = FilterEngine::RustCore;
-            }
-            Err(FilterError::NeedsTshark(field)) => {
-                if !self.tshark.is_available() {
-                    self.filter_error = Some(format!(
-                        "字段 `{field}` 需要本机 tshark 支持；{}",
-                        self.tshark.summary_line()
-                    ));
-                    return;
-                }
-                self.filter_running = true;
-                self.applied_filter = expr.clone();
-                let bridge = self.tshark.clone();
-                let path = cap.path.clone();
-                let tx = self.tx.clone();
-                thread::spawn(move || {
-                    let result = bridge
-                        .filter_frame_numbers(&path, &expr)
-                        .map_err(|e| e.to_string());
-                    let _ = tx.send(WorkerEvent::TsharkFilterDone { expr, result });
-                });
-            }
-            Err(err) => {
-                self.filter_error = Some(err.to_string());
-            }
-        }
+        // Run Rust core filter off the UI thread so large captures never freeze egui (H-02).
+        self.filter_running = true;
+        self.applied_filter = expr.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = filter_packets(&cap, &expr);
+            let _ = tx.send(WorkerEvent::RustFilterDone {
+                capture_gen,
+                filter_gen,
+                expr,
+                result,
+            });
+        });
     }
 
     fn select_packet(&mut self, pkt_idx: u32) {
@@ -364,7 +441,7 @@ impl FutilewireApp {
 
         match cap.read_packet_detail(pkt_idx as usize) {
             Ok(detail) => {
-                self.selected_detail = Some(detail);
+                self.selected_detail = Some(Arc::new(detail));
                 self.detail_error = None;
             }
             Err(err) => {
@@ -381,6 +458,7 @@ impl FutilewireApp {
         if !self.tshark.is_available() || self.tshark_tree_loading {
             return;
         }
+        let capture_gen = self.capture_gen;
         self.tshark_tree_loading = true;
         self.tshark_tree_frame = Some(frame_number);
         let bridge = self.tshark.clone();
@@ -391,6 +469,7 @@ impl FutilewireApp {
                 .packet_detail_tree(&path, frame_number)
                 .map_err(|e| e.to_string());
             let _ = tx.send(WorkerEvent::TsharkTreeDone {
+                capture_gen,
                 frame: frame_number,
                 result,
             });
@@ -405,11 +484,30 @@ impl FutilewireApp {
         self.active_tab = ActiveTab::Stream;
         match cap.follow_stream(stream_id, 4 * 1024 * 1024) {
             Ok(payload) => {
-                self.active_stream = Some(payload);
+                // Precompute UTF-8 lossy previews once per load instead of per frame (M-08).
+                const MAX_INLINE_TEXT_BYTES: usize = 256 * 1024;
+                self.cached_stream_texts = payload
+                    .segments
+                    .iter()
+                    .map(|seg| {
+                        let shown = seg.data.len().min(MAX_INLINE_TEXT_BYTES);
+                        let mut s = String::from_utf8_lossy(&seg.data[..shown]).into_owned();
+                        if seg.data.len() > MAX_INLINE_TEXT_BYTES {
+                            s.push_str(&format!(
+                                "\n\n...（仅内联显示前 {} KB，共 {} 字节；可切换 Hex 视图查看）",
+                                MAX_INLINE_TEXT_BYTES / 1024,
+                                seg.data.len()
+                            ));
+                        }
+                        s
+                    })
+                    .collect();
+                self.active_stream = Some(Arc::new(payload));
                 self.stream_error = None;
             }
             Err(err) => {
                 self.active_stream = None;
+                self.cached_stream_texts.clear();
                 self.stream_error = Some(err.to_string());
             }
         }
@@ -418,14 +516,27 @@ impl FutilewireApp {
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                WorkerEvent::IndexProgress(p) => {
-                    self.load_progress = p;
+                WorkerEvent::IndexProgress {
+                    capture_gen,
+                    progress,
+                } => {
+                    if capture_gen != self.capture_gen {
+                        continue;
+                    }
+                    self.load_progress = progress;
                     ctx.request_repaint();
                 }
-                WorkerEvent::IndexDone(result) => {
+                WorkerEvent::IndexDone {
+                    capture_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen {
+                        continue;
+                    }
                     self.loading_path = None;
                     match result {
-                        Ok((index, stats)) => {
+                        Ok(boxed) => {
+                            let (index, stats) = *boxed;
                             let cap_path = index.path.clone();
                             self.prefs.push_recent(cap_path);
                             self.prefs.save();
@@ -438,12 +549,14 @@ impl FutilewireApp {
                             self.clues.clear();
                             self.workbench_ui.selected_artifact_idx = None;
                             self.workbench_ui.bookmarks.clear();
+                            self.workbench_scanning_gen = None;
+                            self.clues_searching = false;
                             self.capture = Some(Arc::new(index));
                             if has_packets {
                                 self.select_packet(0);
                             }
                             self.active_tab = ActiveTab::Overview;
-                            // Kick off M1b extraction & clues scan asynchronously.
+                            // Kick off M1b extraction & clues scan unconditionally for this capture_gen.
                             self.spawn_workbench_scan();
                         }
                         Err(msg) => {
@@ -453,21 +566,34 @@ impl FutilewireApp {
                     ctx.request_repaint();
                 }
                 WorkerEvent::WorkbenchScanDone {
+                    capture_gen,
                     txns,
                     paths,
                     artifacts,
                     clues,
                 } => {
-                    self.workbench_scanning = false;
+                    if capture_gen != self.capture_gen {
+                        continue;
+                    }
+                    if self.workbench_scanning_gen == Some(capture_gen) {
+                        self.workbench_scanning_gen = None;
+                    }
                     self.http_txns = Arc::new(txns);
                     self.http_paths = paths;
                     self.artifacts = artifacts;
                     self.clues = clues;
                     ctx.request_repaint();
                 }
-                WorkerEvent::CluesDone(res) => {
-                    self.workbench_scanning = false;
-                    match res {
+                WorkerEvent::CluesDone {
+                    capture_gen,
+                    clues_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || clues_gen != self.clues_gen {
+                        continue;
+                    }
+                    self.clues_searching = false;
+                    match result {
                         Ok(hits) => {
                             self.clues = hits;
                             self.workbench_ui.status_msg = None;
@@ -478,7 +604,68 @@ impl FutilewireApp {
                     }
                     ctx.request_repaint();
                 }
-                WorkerEvent::TsharkFilterDone { expr, result } => {
+                WorkerEvent::RustFilterDone {
+                    capture_gen,
+                    filter_gen,
+                    expr,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || filter_gen != self.filter_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(matched) => {
+                            self.filter_running = false;
+                            self.visible_indices = matched;
+                            self.applied_filter = expr;
+                            self.filter_engine = FilterEngine::RustCore;
+                            self.filter_error = None;
+                        }
+                        Err(FilterError::NeedsTshark(field)) => {
+                            if !self.tshark.is_available() {
+                                self.filter_running = false;
+                                self.filter_error = Some(format!(
+                                    "字段 `{field}` 需要本机 tshark 支持；{}",
+                                    self.tshark.summary_line()
+                                ));
+                                ctx.request_repaint();
+                                continue;
+                            }
+                            if let Some(cap) = self.capture.clone() {
+                                let bridge = self.tshark.clone();
+                                let path = cap.path.clone();
+                                let tx = self.tx.clone();
+                                thread::spawn(move || {
+                                    let res = bridge
+                                        .filter_frame_numbers(&path, &expr)
+                                        .map_err(|e| e.to_string());
+                                    let _ = tx.send(WorkerEvent::TsharkFilterDone {
+                                        capture_gen,
+                                        filter_gen,
+                                        expr,
+                                        result: res,
+                                    });
+                                });
+                            } else {
+                                self.filter_running = false;
+                            }
+                        }
+                        Err(err) => {
+                            self.filter_running = false;
+                            self.filter_error = Some(err.to_string());
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::TsharkFilterDone {
+                    capture_gen,
+                    filter_gen,
+                    expr,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || filter_gen != self.filter_gen {
+                        continue;
+                    }
                     self.filter_running = false;
                     if expr != self.applied_filter {
                         continue;
@@ -504,7 +691,14 @@ impl FutilewireApp {
                     }
                     ctx.request_repaint();
                 }
-                WorkerEvent::TsharkTreeDone { frame, result } => {
+                WorkerEvent::TsharkTreeDone {
+                    capture_gen,
+                    frame,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen {
+                        continue;
+                    }
                     self.tshark_tree_loading = false;
                     if self.tshark_tree_frame == Some(frame) {
                         match result {
@@ -1181,12 +1375,42 @@ impl FutilewireApp {
             .show(ctx, |ui| {
                 ui.label(RichText::new(self.tshark.summary_line()).strong().color(t.text_primary));
                 ui.add_space(6.0);
-                if ui
-                    .add_enabled(!self.tshark_detecting, egui::Button::new("重新探测"))
-                    .clicked()
-                {
-                    self.redetect_tshark();
-                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("自定义路径").size(12.0).color(t.text_secondary));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tshark_path_input)
+                            .hint_text("留空则自动探测 PATH / 默认目录")
+                            .desired_width(290.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if ui.button("浏览...").clicked()
+                        && let Some(p) = rfd::FileDialog::new().pick_file()
+                    {
+                        self.tshark_path_input = p.display().to_string();
+                    }
+                    if ui
+                        .add_enabled(!self.tshark_detecting, egui::Button::new("应用并探测"))
+                        .clicked()
+                    {
+                        let trimmed = self.tshark_path_input.trim();
+                        self.prefs.tshark_path = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(PathBuf::from(trimmed))
+                        };
+                        self.prefs.save();
+                        self.redetect_tshark();
+                    }
+                    if ui
+                        .add_enabled(!self.tshark_detecting, egui::Button::new("重置"))
+                        .clicked()
+                    {
+                        self.tshark_path_input.clear();
+                        self.prefs.tshark_path = None;
+                        self.prefs.save();
+                        self.redetect_tshark();
+                    }
+                });
                 ui.separator();
                 ui.label(
                     RichText::new("通过 `-G fields` 动态验证的跨版本字段映射：")
@@ -1670,8 +1894,10 @@ impl FutilewireApp {
                                 );
                                 row_clicked |= resp.clicked();
                                 row_dbl_clicked |= resp.double_clicked();
-                                let src_ip_only = src.split(':').next().unwrap_or(&src).to_string();
-                                let dst_ip_only = dst.split(':').next().unwrap_or(&dst).to_string();
+                                let (src_ip_only, src_is_v6) = split_endpoint_ip(&src);
+                                let (dst_ip_only, dst_is_v6) = split_endpoint_ip(&dst);
+                                let src_ip_owned = src_ip_only.to_string();
+                                let dst_ip_owned = dst_ip_only.to_string();
                                 let sid_val = rec.stream_id;
                                 resp.context_menu(|ui| {
                                     if sid_val != NO_STREAM && ui.button(format!("追踪流 #{sid_val}")).clicked() {
@@ -1686,13 +1912,21 @@ impl FutilewireApp {
                                         });
                                         ui.close();
                                     }
-                                    if src_ip_only.contains('.') && ui.button(format!("过滤源 IP ({src_ip_only})")).clicked() {
-                                        ctx_filter_expr = Some(format!("ip.src == {src_ip_only}"));
-                                        ui.close();
+                                    if !src_ip_owned.is_empty() && (src_is_v6 || src_ip_owned.contains('.')) {
+                                        let field = if src_is_v6 { "ipv6.src" } else { "ip.src" };
+                                        let label = if src_is_v6 { "过滤源 IPv6" } else { "过滤源 IP" };
+                                        if ui.button(format!("{label} ({src_ip_owned})")).clicked() {
+                                            ctx_filter_expr = Some(format!("{field} == {src_ip_owned}"));
+                                            ui.close();
+                                        }
                                     }
-                                    if dst_ip_only.contains('.') && ui.button(format!("过滤目的 IP ({dst_ip_only})")).clicked() {
-                                        ctx_filter_expr = Some(format!("ip.dst == {dst_ip_only}"));
-                                        ui.close();
+                                    if !dst_ip_owned.is_empty() && (dst_is_v6 || dst_ip_owned.contains('.')) {
+                                        let field = if dst_is_v6 { "ipv6.dst" } else { "ip.dst" };
+                                        let label = if dst_is_v6 { "过滤目的 IPv6" } else { "过滤目的 IP" };
+                                        if ui.button(format!("{label} ({dst_ip_owned})")).clicked() {
+                                            ctx_filter_expr = Some(format!("{field} == {dst_ip_owned}"));
+                                            ui.close();
+                                        }
                                     }
                                     ui.separator();
                                     if ui.button("添加到书签").clicked() {
@@ -2066,8 +2300,12 @@ impl FutilewireApp {
                             ui.add_space(4.0);
                             match self.stream_mode {
                                 StreamViewMode::Text => {
-                                    let text = String::from_utf8_lossy(&seg.data);
-                                    let mut s = text.as_ref();
+                                    let text = self
+                                        .cached_stream_texts
+                                        .get(i)
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    let mut s = text;
                                     ui.add(
                                         egui::TextEdit::multiline(&mut s)
                                             .font(egui::TextStyle::Monospace)
@@ -2097,6 +2335,8 @@ impl FutilewireApp {
             return;
         };
         let t = self.tokens;
+        let scanning = self.workbench_scanning_gen == Some(self.capture_gen) || self.clues_searching;
+        let prev_preserve = self.workbench_ui.export_preserve_name;
         let act = show_workbench(
             ui,
             &t,
@@ -2104,9 +2344,13 @@ impl FutilewireApp {
             &mut self.artifacts,
             &self.http_paths,
             &self.clues,
-            self.workbench_scanning,
+            scanning,
             &mut self.workbench_ui,
         );
+        if self.workbench_ui.export_preserve_name != prev_preserve {
+            self.prefs.export_preserve_name = self.workbench_ui.export_preserve_name;
+            self.prefs.save();
+        }
         if let Some(a) = act {
             match a {
                 WorkbenchAction::FollowStream(sid) => self.open_stream(sid),

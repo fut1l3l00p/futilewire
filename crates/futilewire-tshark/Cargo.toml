@@ -7,6 +7,5 @@ license.workspace = true
 description = "Optional tshark discovery, dynamic -G fields caching, and fallback filter bridge"
 
 [dependencies]
-futilewire-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
