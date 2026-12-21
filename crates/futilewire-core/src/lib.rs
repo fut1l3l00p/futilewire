@@ -12,6 +12,7 @@ pub mod reader;
 pub mod reassembly;
 pub mod search;
 pub mod web_audit;
+pub mod webshell;
 
 pub use ctf::{
     DnsCovertChannel, IcmpCovertResult, MAX_DNS_CONCAT_BYTES, MAX_DNS_ENTRIES,
@@ -54,6 +55,13 @@ pub use search::{
 pub use web_audit::{
     DEFAULT_MAX_SURFACE_BYTES, Severity, WebFinding, WebVulnCategory, audit_http_transactions,
     audit_http_transactions_cancellable, normalize_for_audit,
+};
+pub use webshell::{
+    MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_BODY_BYTES,
+    MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, TunnelFinding,
+    TunnelKind, WebshellConfidence, WebshellFamily, WebshellFinding, WebshellKeyConfig,
+    analyze_proxy_tunnels, analyze_proxy_tunnels_cancellable, analyze_webshells,
+    analyze_webshells_cancellable,
 };
 
 #[cfg(test)]

@@ -1,0 +1,2709 @@
+//! Webshell (Chopper, AntSword, Behinder v2–v4, Godzilla, modified/high-entropy)
+//! and proxy tunnel (`suo5`, `reGeorg`/`Neo-reGeorg`, `SOCKS4/5`, `FRP`, `Chisel`,
+//! Cobalt Strike heuristic) detection and decryption.
+
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use aes::Aes128;
+use cipher::block_padding::Pkcs7;
+use cipher::{BlockModeDecrypt, KeyInit, KeyIvInit};
+use des::Des;
+use md5::{Digest, Md5};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use sm4::Sm4;
+
+use crate::decode::{auto_decode, base64_decode_lenient, url_decode_bytes};
+use crate::extract::shannon_entropy;
+use crate::http::HttpTransaction;
+use crate::model::{CaptureIndex, TransportProto};
+
+pub const MAX_WEBSHELL_FINDINGS: usize = 512;
+pub const MAX_WEBSHELL_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES: usize = 4096;
+pub const MAX_WEBSHELL_KEYS: usize = 64;
+pub const MAX_TUNNEL_FINDINGS: usize = 256;
+pub const MAX_TUNNEL_STREAMS: usize = 4096;
+const MAX_DECRYPT_CIPHERTEXT_BYTES: usize = 128 * 1024;
+const MAX_GZIP_OUTPUT_BYTES: usize = 256 * 1024;
+
+type Aes128EcbDec = ecb::Decryptor<Aes128>;
+type Aes128CbcDec = cbc::Decryptor<Aes128>;
+type Sm4EcbDec = ecb::Decryptor<Sm4>;
+type DesEcbDec = ecb::Decryptor<Des>;
+
+// ---------------------------------------------------------------------------
+// Data models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WebshellFamily {
+    OneLiner,
+    Chopper,
+    AntSword,
+    Behinder,
+    Godzilla,
+    CustomHighEntropy,
+}
+
+impl WebshellFamily {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OneLiner => "一句话木马",
+            Self::Chopper => "菜刀 (Chopper)",
+            Self::AntSword => "蚁剑 (AntSword)",
+            Self::Behinder => "冰蝎 (Behinder)",
+            Self::Godzilla => "哥斯拉 (Godzilla)",
+            Self::CustomHighEntropy => "魔改/高熵 Webshell",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum WebshellConfidence {
+    Medium,
+    High,
+    Confirmed,
+}
+
+impl WebshellConfidence {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::Confirmed => "确认",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebshellKeyConfig {
+    /// User-supplied passwords (hashed via MD5[..16]), raw 8/16-byte ASCII keys, or 16/32-char hex keys.
+    /// Capped at [`MAX_WEBSHELL_KEYS`] entries.
+    pub keys: Vec<String>,
+    /// Try well-known default keys (e.g. `rebeyond` / `e45e329feb5d925b`, `pass`, `key`).
+    pub try_defaults: bool,
+    /// Try XOR-16 fallbacks (Behinder no-openssl PHP/JSP and Godzilla XOR).
+    pub try_xor_fallback: bool,
+}
+
+impl Default for WebshellKeyConfig {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            try_defaults: true,
+            try_xor_fallback: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WebshellFinding {
+    pub stream_id: u32,
+    pub frame_number: Option<u32>,
+    pub host: String,
+    pub method: String,
+    pub path: String,
+    pub status: Option<u16>,
+    pub family: WebshellFamily,
+    pub variant: String,
+    pub confidence: WebshellConfidence,
+    pub cipher: String,
+    pub matched_key: Option<String>,
+    pub indicators: Vec<String>,
+    pub request_preview: String,
+    pub response_preview: String,
+    pub decrypted_request: Option<String>,
+    pub decrypted_response: Option<String>,
+    pub entropy_req: f32,
+    pub entropy_resp: f32,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TunnelKind {
+    Suo5,
+    ReGeorg,
+    Socks4,
+    Socks5,
+    Frp,
+    Chisel,
+    CobaltStrike,
+}
+
+impl TunnelKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Suo5 => "suo5",
+            Self::ReGeorg => "reGeorg / Neo-reGeorg",
+            Self::Socks4 => "SOCKS4",
+            Self::Socks5 => "SOCKS5",
+            Self::Frp => "FRP",
+            Self::Chisel => "Chisel",
+            Self::CobaltStrike => "Cobalt Strike (启发式)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TunnelFinding {
+    pub kind: TunnelKind,
+    pub stream_id: u32,
+    pub frame_number: Option<u32>,
+    pub endpoint: String,
+    pub confidence: WebshellConfidence,
+    pub indicators: Vec<String>,
+    pub sample_preview: String,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: key derivation, previews, crypto, readability
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct DerivedKey {
+    label: String,
+    bytes16: Option<[u8; 16]>,
+    bytes8: Option<[u8; 8]>,
+}
+
+fn build_candidate_keys(cfg: &WebshellKeyConfig) -> Vec<DerivedKey> {
+    let mut out = Vec::new();
+    let mut seen16: HashSet<[u8; 16]> = HashSet::new();
+    let mut seen8: HashSet<[u8; 8]> = HashSet::new();
+
+    let mut add_user_or_default = |raw: &str| {
+        let s = raw.trim();
+        if s.is_empty() {
+            return;
+        }
+        // Raw 8-byte ASCII key (DES-ECB only)
+        if s.len() == 8 && s.is_ascii() {
+            let mut k8 = [0u8; 8];
+            k8.copy_from_slice(s.as_bytes());
+            if seen8.insert(k8) {
+                out.push(DerivedKey {
+                    label: format!("raw8:{s}"),
+                    bytes16: None,
+                    bytes8: Some(k8),
+                });
+            }
+        }
+        // 16-char hex representing raw 8 bytes (DES-ECB only)
+        if s.len() == 16
+            && s.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(decoded) = hex::decode(s)
+            && decoded.len() == 8
+        {
+            let mut k8 = [0u8; 8];
+            k8.copy_from_slice(&decoded);
+            if seen8.insert(k8) {
+                out.push(DerivedKey {
+                    label: format!("hex8:{s}"),
+                    bytes16: None,
+                    bytes8: Some(k8),
+                });
+            }
+        }
+        // Raw 16-byte ASCII key (e.g. "e45e329feb5d925b")
+        if s.len() == 16 && s.is_ascii() {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(s.as_bytes());
+            if seen16.insert(k) {
+                let mut k8 = [0u8; 8];
+                k8.copy_from_slice(&k[..8]);
+                let b8 = seen8.insert(k8).then_some(k8);
+                out.push(DerivedKey {
+                    label: s.to_string(),
+                    bytes16: Some(k),
+                    bytes8: b8,
+                });
+            }
+        }
+        // 32-char hex representing raw 16 bytes
+        if s.len() == 32
+            && s.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(decoded) = hex::decode(s)
+            && decoded.len() == 16
+        {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&decoded);
+            if seen16.insert(k) {
+                let mut k8 = [0u8; 8];
+                k8.copy_from_slice(&k[..8]);
+                let b8 = seen8.insert(k8).then_some(k8);
+                out.push(DerivedKey {
+                    label: format!("hex:{s}"),
+                    bytes16: Some(k),
+                    bytes8: b8,
+                });
+            }
+        }
+        // MD5(password)[0..16] hex string as ASCII bytes (Behinder v3/v4 & Godzilla convention)
+        let digest = Md5::digest(s.as_bytes());
+        let hex_str = hex::encode(digest);
+        let mut k = [0u8; 16];
+        k.copy_from_slice(&hex_str.as_bytes()[..16]);
+        if seen16.insert(k) {
+            let mut k8 = [0u8; 8];
+            k8.copy_from_slice(&k[..8]);
+            let b8 = seen8.insert(k8).then_some(k8);
+            out.push(DerivedKey {
+                label: format!("{s} (md5[..16]={})", &hex_str[..16]),
+                bytes16: Some(k),
+                bytes8: b8,
+            });
+        }
+    };
+
+    for k in cfg.keys.iter().take(MAX_WEBSHELL_KEYS) {
+        add_user_or_default(k);
+    }
+    if cfg.try_defaults {
+        // Common defaults: Behinder ("rebeyond" -> e45e329feb5d925b), Godzilla ("key"/"pass").
+        for def in ["rebeyond", "pass", "key", "password", "123456", "admin"] {
+            add_user_or_default(def);
+        }
+    }
+    out
+}
+
+fn preview_bytes(data: &[u8], max_bytes: usize) -> String {
+    let shown = &data[..data.len().min(max_bytes)];
+    let s = String::from_utf8_lossy(shown);
+    let cleaned = s.replace(['\r', '\n'], " ");
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &cleaned[..end])
+    }
+}
+
+fn preview_str(s: &str, max_bytes: usize) -> String {
+    let cleaned = s.replace(['\r', '\n'], " ");
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let mut end = max_bytes;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &cleaned[..end])
+    }
+}
+
+fn is_readable_payload(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if infer::get(bytes).is_some()
+        || bytes.starts_with(b"\xca\xfe\xba\xbe")
+        || bytes.starts_with(b"\x1f\x8b")
+    {
+        return true;
+    }
+    let sample = &bytes[..bytes.len().min(2048)];
+    let Ok(s) = std::str::from_utf8(sample) else {
+        // Allow partial UTF-8 truncation at end of sample
+        let valid_len = match std::str::from_utf8(sample) {
+            Ok(_) => sample.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        if valid_len < sample.len().saturating_sub(4) || valid_len == 0 {
+            return false;
+        }
+        let s = &sample[..valid_len];
+        let s = std::str::from_utf8(s).unwrap_or("");
+        return is_mostly_printable_str(s);
+    };
+    is_mostly_printable_str(s)
+}
+
+fn is_mostly_printable_str(s: &str) -> bool {
+    let mut total = 0usize;
+    let mut printable = 0usize;
+    for ch in s.chars() {
+        total += 1;
+        if !ch.is_control() || matches!(ch, '\n' | '\r' | '\t') {
+            printable += 1;
+        }
+    }
+    total > 0 && printable * 20 >= total * 17
+}
+
+struct GunzipOutput {
+    bytes: Vec<u8>,
+    corrupt: bool,
+    capped: bool,
+}
+
+fn is_key_echo_or_constant(pt: &[u8], key: &[u8]) -> bool {
+    if pt.is_empty() {
+        return true;
+    }
+    // Single repeated byte (e.g. XOR with constant plaintext or zeroed block)
+    if pt.len() >= 8 && pt.iter().all(|&b| b == pt[0]) {
+        return true;
+    }
+    // Exact key echo / rotated key echo (e.g. XOR-16 against all-zero ciphertext)
+    if !key.is_empty() && pt.len() >= 8 {
+        let match_rot0 = pt.iter().enumerate().all(|(i, &b)| b == key[i % key.len()]);
+        let match_rot1 = pt
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == key[(i + 1) % key.len()]);
+        if match_rot0 || match_rot1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stricter filter reserved strictly for XOR-16 fallbacks (avoids false positives on
+/// low-entropy binary blobs while never discarding legitimate AES/SM4/DES hex hashes).
+fn is_degenerate_xor_plaintext(pt: &[u8], key: &[u8]) -> bool {
+    if is_key_echo_or_constant(pt, key) {
+        return true;
+    }
+    // Pure lowercase hex string with no delimiters/whitespace is often a key echo under XOR
+    if pt.len() >= 16
+        && pt
+            .iter()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    {
+        return true;
+    }
+    // Very low diversity of distinct bytes (e.g. XOR against repeated constant byte like 0x20 / 0x5A)
+    if pt.len() >= 16 {
+        let mut seen = [false; 256];
+        let mut uniq = 0usize;
+        for &b in &pt[..pt.len().min(64)] {
+            if !seen[b as usize] {
+                seen[b as usize] = true;
+                uniq += 1;
+            }
+        }
+        if uniq <= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_strong_webshell_marker(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\xca\xfe\xba\xbe") {
+        return true; // JVM class bytecode (Behinder/AntSword JSP)
+    }
+    if let Some(gz) = try_gunzip_capped(bytes)
+        && !gz.corrupt
+        && (is_readable_payload(&gz.bytes) || gz.bytes.starts_with(b"\xca\xfe\xba\xbe"))
+    {
+        return true;
+    }
+    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
+    let low = sample.to_ascii_lowercase();
+    // Behinder v4 JSON envelope requires both "status" and "msg"
+    if low.contains("\"status\"") && low.contains("\"msg\"") {
+        return true;
+    }
+    const STRONG_MARKERS: &[&str] = &[
+        "assert|",
+        "eval(",
+        "base64_decode",
+        "@error_reporting",
+        "@ini_set",
+        "system(",
+        "shell_exec(",
+        "passthru(",
+        "exec(",
+        "popen(",
+        "proc_open(",
+        "preg_replace",
+        "create_function",
+        "cmd=",
+        "dir=",
+        "action=",
+        "methodname",
+        "classname",
+        "getbasicsinfo",
+        "basicinfo",
+        "drivelist",
+        "currentpath",
+        "osinfo",
+        "phpinfo",
+        "whoami",
+        "uname",
+        "uid=",
+        "gid=",
+        "/bin/",
+        "/etc/",
+        "c:\\",
+        "windows\\",
+        "microsoft windows",
+        "->|",
+        "|<-",
+    ];
+    STRONG_MARKERS.iter().any(|m| low.contains(m))
+}
+
+fn looks_like_webshell_plaintext(bytes: &[u8]) -> bool {
+    if has_strong_webshell_marker(bytes) {
+        return true;
+    }
+    is_readable_payload(bytes)
+}
+
+fn try_gunzip_capped(data: &[u8]) -> Option<GunzipOutput> {
+    if !data.starts_with(b"\x1f\x8b") {
+        return None;
+    }
+    let mut dec = flate2::read::MultiGzDecoder::new(data);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut corrupt = false;
+    let mut capped = false;
+    loop {
+        match dec.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let take = n.min(MAX_GZIP_OUTPUT_BYTES.saturating_sub(out.len()));
+                out.extend_from_slice(&buf[..take]);
+                if take < n || out.len() >= MAX_GZIP_OUTPUT_BYTES {
+                    capped = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                corrupt = true;
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then_some(GunzipOutput {
+        bytes: out,
+        corrupt,
+        capped,
+    })
+}
+
+fn postprocess_decrypted(bytes: Vec<u8>) -> String {
+    if bytes.starts_with(b"\xca\xfe\xba\xbe") {
+        return format!(
+            "[Java Class Bytecode, {} B] {}",
+            bytes.len(),
+            hex::encode(&bytes[..bytes.len().min(64)])
+        );
+    }
+    if let Some(gz) = try_gunzip_capped(&bytes) {
+        let tag = match (gz.corrupt, gz.capped) {
+            (true, _) => "gzip解压/损坏截断",
+            (false, true) => "gzip解压/已达上限",
+            (false, false) => "gzip解压",
+        };
+        return format!(
+            "[{tag}, {} B] {}",
+            gz.bytes.len(),
+            preview_bytes(&gz.bytes, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)
+        );
+    }
+    // Behinder v4 JSON envelope: {"status":"c3VjY2Vzcw==","msg":"..."}
+    if let Ok(text) = std::str::from_utf8(&bytes)
+        && text.trim_start().starts_with('{')
+        && let (Some(st), Some(msg)) = (
+            extract_json_string_field(text, "status"),
+            extract_json_string_field(text, "msg"),
+        )
+    {
+        let st_dec = base64_decode_lenient(st.as_bytes())
+            .ok()
+            .filter(|b| is_readable_payload(b))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| st.to_string());
+        let msg_dec = base64_decode_lenient(msg.as_bytes())
+            .ok()
+            .filter(|b| is_readable_payload(b))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|| msg.to_string());
+        return preview_str(
+            &format!("status={st_dec} msg={msg_dec}"),
+            MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES,
+        );
+    }
+    preview_bytes(&bytes, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)
+}
+
+fn extract_json_string_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = json.get(pos + needle.len()..)?.trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    rest.get(..end)
+}
+
+struct DecryptHit {
+    cipher: &'static str,
+    key_label: String,
+    plaintext: Vec<u8>,
+    strong_marker: bool,
+}
+
+fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Option<DecryptHit> {
+    if ct.is_empty() || ct.len() > MAX_DECRYPT_CIPHERTEXT_BYTES {
+        return None;
+    }
+    for k in keys {
+        if let Some(k16) = k.bytes16 {
+            // AES-128-ECB (Behinder v3/v4 PHP/JSP default)
+            if ct.len().is_multiple_of(16) {
+                let mut buf = ct.to_vec();
+                if let Ok(pt) = Aes128EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
+                    && !is_key_echo_or_constant(pt, &k16)
+                    && looks_like_webshell_plaintext(pt)
+                {
+                    return Some(DecryptHit {
+                        cipher: "AES-128-ECB",
+                        key_label: k.label.clone(),
+                        strong_marker: has_strong_webshell_marker(pt),
+                        plaintext: pt.to_vec(),
+                    });
+                }
+                // AES-128-CBC with zero IV (Behinder v3/v4 variant)
+                let zero_iv = [0u8; 16];
+                let mut buf = ct.to_vec();
+                if let Ok(pt) = Aes128CbcDec::new(&k16.into(), &zero_iv.into())
+                    .decrypt_padded::<Pkcs7>(&mut buf)
+                    && !is_key_echo_or_constant(pt, &k16)
+                    && looks_like_webshell_plaintext(pt)
+                {
+                    return Some(DecryptHit {
+                        cipher: "AES-128-CBC(zero-iv)",
+                        key_label: k.label.clone(),
+                        strong_marker: has_strong_webshell_marker(pt),
+                        plaintext: pt.to_vec(),
+                    });
+                }
+                // AES-128-CBC with IV == key (Godzilla default)
+                let mut buf = ct.to_vec();
+                if let Ok(pt) =
+                    Aes128CbcDec::new(&k16.into(), &k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
+                    && !is_key_echo_or_constant(pt, &k16)
+                    && looks_like_webshell_plaintext(pt)
+                {
+                    return Some(DecryptHit {
+                        cipher: "AES-128-CBC(iv=key)",
+                        key_label: k.label.clone(),
+                        strong_marker: has_strong_webshell_marker(pt),
+                        plaintext: pt.to_vec(),
+                    });
+                }
+                // SM4-ECB (Behinder custom / domestic cipher Webshells)
+                let mut buf = ct.to_vec();
+                if let Ok(pt) = Sm4EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
+                    && !is_key_echo_or_constant(pt, &k16)
+                    && looks_like_webshell_plaintext(pt)
+                {
+                    return Some(DecryptHit {
+                        cipher: "SM4-ECB",
+                        key_label: k.label.clone(),
+                        strong_marker: has_strong_webshell_marker(pt),
+                        plaintext: pt.to_vec(),
+                    });
+                }
+            }
+        }
+        // DES-ECB (legacy / custom ASPX/Java Webshells)
+        if let Some(k8) = k.bytes8
+            && ct.len().is_multiple_of(8)
+        {
+            let mut buf = ct.to_vec();
+            if let Ok(pt) = DesEcbDec::new(&k8.into()).decrypt_padded::<Pkcs7>(&mut buf)
+                && !is_key_echo_or_constant(pt, &k8)
+                && looks_like_webshell_plaintext(pt)
+            {
+                return Some(DecryptHit {
+                    cipher: "DES-ECB",
+                    key_label: k.label.clone(),
+                    strong_marker: has_strong_webshell_marker(pt),
+                    plaintext: pt.to_vec(),
+                });
+            }
+        }
+        // XOR-16 fallbacks require strong Webshell markers and non-degenerate output to prevent key-echo FPs.
+        if try_xor
+            && ct.len() >= 8
+            && let Some(k16) = k.bytes16
+        {
+            let x1: Vec<u8> = ct
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ k16[(i + 1) & 15])
+                .collect();
+            if !is_degenerate_xor_plaintext(&x1, &k16) && has_strong_webshell_marker(&x1) {
+                return Some(DecryptHit {
+                    cipher: "XOR-16(i+1)",
+                    key_label: k.label.clone(),
+                    strong_marker: true,
+                    plaintext: x1,
+                });
+            }
+            let x0: Vec<u8> = ct
+                .iter()
+                .enumerate()
+                .map(|(i, b)| b ^ k16[i & 15])
+                .collect();
+            if !is_degenerate_xor_plaintext(&x0, &k16) && has_strong_webshell_marker(&x0) {
+                return Some(DecryptHit {
+                    cipher: "XOR-16(i)",
+                    key_label: k.label.clone(),
+                    strong_marker: true,
+                    plaintext: x0,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Extract `<hex_prefix><payload><hex_suffix>` envelopes used by Godzilla (16+16) & AntSword (6..16).
+///
+/// Strictly validates byte slices before constructing `&str` so arbitrary UTF-8 responses
+/// can never panic on multi-byte character boundaries.
+fn extract_hex_envelope(body: &[u8]) -> Option<(&str, &[u8], &str)> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 32 {
+        return None;
+    }
+    // 1. Exact Godzilla 16-hex prefix + payload + 16-hex suffix
+    if bytes.len() >= 40
+        && bytes[..16].iter().all(|b| b.is_ascii_hexdigit())
+        && bytes[bytes.len() - 16..]
+            .iter()
+            .all(|b| b.is_ascii_hexdigit())
+    {
+        let mid = &bytes[16..bytes.len() - 16];
+        let valid_mid = mid
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
+        let valid_eq = match mid.iter().position(|&b| b == b'=') {
+            None => true,
+            Some(pos) => mid[pos..].iter().all(|&b| b == b'='),
+        };
+        if valid_mid && valid_eq && mid.len() >= 8 {
+            let prefix = std::str::from_utf8(&bytes[..16]).ok()?;
+            let suffix = std::str::from_utf8(&bytes[bytes.len() - 16..]).ok()?;
+            return Some((prefix, mid, suffix));
+        }
+    }
+    // 2. Variable-length AntSword hex delimiters (6..=16): greedy prefix, greedy suffix, non-greedy mid.
+    let lead_hex = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let trail_hex = bytes
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if lead_hex < 6 || trail_hex < 6 {
+        return None;
+    }
+    let p_len = lead_hex.min(16);
+    let s_len = trail_hex.min(16);
+    if p_len + s_len + 12 > bytes.len() {
+        return None;
+    }
+    let mid = &bytes[p_len..bytes.len() - s_len];
+    if !mid
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    if let Some(pos) = mid.iter().position(|&b| b == b'=')
+        && mid[pos..].iter().any(|&b| b != b'=')
+    {
+        return None;
+    }
+    let prefix = std::str::from_utf8(&bytes[..p_len]).ok()?;
+    let suffix = std::str::from_utf8(&bytes[bytes.len() - s_len..]).ok()?;
+    Some((prefix, mid, suffix))
+}
+
+/// Check if a body is cleanly decodable Base64 (optional URL-decoding first).
+fn try_extract_base64_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let trimmed = std::str::from_utf8(raw).ok()?.trim();
+    if trimmed.len() < 16 {
+        return None;
+    }
+    let candidate = if trimmed.contains('%') {
+        String::from_utf8(url_decode_bytes(trimmed.as_bytes())).ok()?
+    } else {
+        trimmed.to_string()
+    };
+    let clean: String = candidate
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if clean.len() < 16
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
+    {
+        return None;
+    }
+    base64_decode_lenient(clean.as_bytes()).ok()
+}
+
+fn has_script_extension(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    [
+        ".php", ".php5", ".phtml", ".jsp", ".jspx", ".aspx", ".ashx", ".asp", ".do", ".action",
+    ]
+    .iter()
+    .any(|ext| p.ends_with(ext))
+}
+
+fn is_normal_json_or_multipart(txn: &HttpTransaction, body: &[u8]) -> bool {
+    let ct = txn.req_content_type.to_ascii_lowercase();
+    if ct.contains("multipart/form-data")
+        || ct.starts_with("image/")
+        || ct.starts_with("video/")
+        || ct.starts_with("audio/")
+    {
+        return true;
+    }
+    if ct.contains("application/json") {
+        let s = std::str::from_utf8(body).unwrap_or("").trim_start();
+        if s.starts_with('{') || s.starts_with('[') {
+            return true;
+        }
+    }
+    // Skip known benign binary file formats (e.g. direct media/archive upload).
+    if infer::get(body).is_some_and(|k| {
+        let m = k.mime_type();
+        m.starts_with("image/")
+            || m.starts_with("video/")
+            || m.starts_with("audio/")
+            || m == "application/pdf"
+            || m == "application/zip"
+    }) {
+        return true;
+    }
+    false
+}
+
+fn is_likely_benign_form_or_compressed_json(req_lossy: &str, dec_bytes: Option<&[u8]>) -> bool {
+    let low = req_lossy.to_ascii_lowercase();
+    const FORM_MARKERS: &[&str] = &[
+        "password=",
+        "username=",
+        "pwd=",
+        "redirect_to=",
+        "wp-submit=",
+        "csrf",
+        "email=",
+    ];
+    if req_lossy.contains('&')
+        && req_lossy.contains('=')
+        && FORM_MARKERS.iter().any(|m| low.contains(m))
+    {
+        return true;
+    }
+    if let Some(b) = dec_bytes {
+        let trimmed = String::from_utf8_lossy(b);
+        let t = trimmed.trim_start();
+        if t.starts_with('{') || t.starts_with('[') {
+            return true;
+        }
+    }
+    false
+}
+
+fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+// ---------------------------------------------------------------------------
+// Core Webshell analyzer
+// ---------------------------------------------------------------------------
+
+fn tx_body_hash(req: &[u8], resp: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    req.len().hash(&mut h);
+    req[..req.len().min(4096)].hash(&mut h);
+    resp.len().hash(&mut h);
+    resp[..resp.len().min(4096)].hash(&mut h);
+    h.finish()
+}
+
+/// Detect and attempt decryption of Webshell traffic across HTTP transactions.
+pub fn analyze_webshells(
+    txns: &[HttpTransaction],
+    key_cfg: &WebshellKeyConfig,
+) -> Vec<WebshellFinding> {
+    analyze_webshells_cancellable(txns, key_cfg, None)
+}
+
+/// Cancellable variant of [`analyze_webshells`].
+pub fn analyze_webshells_cancellable(
+    txns: &[HttpTransaction],
+    key_cfg: &WebshellKeyConfig,
+    cancel: Option<&AtomicBool>,
+) -> Vec<WebshellFinding> {
+    let keys = build_candidate_keys(key_cfg);
+    let mut path_post_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    for t in txns {
+        if t.method.eq_ignore_ascii_case("POST") {
+            *path_post_counts
+                .entry((t.host.as_str(), t.path.as_str()))
+                .or_default() += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    // Deduplicate only exact same transaction replays; keep distinct keep-alive commands on the same stream.
+    let mut seen: HashSet<(u32, String, WebshellFamily, Option<u32>, u64)> = HashSet::new();
+
+    for txn in txns {
+        if out.len() >= MAX_WEBSHELL_FINDINGS {
+            break;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        if !txn.method.eq_ignore_ascii_case("POST") && !txn.method.eq_ignore_ascii_case("PUT") {
+            continue;
+        }
+        let req_len = txn.req_body.len().min(MAX_WEBSHELL_BODY_BYTES);
+        let resp_len = txn.resp_body.len().min(MAX_WEBSHELL_BODY_BYTES);
+        let req = &txn.req_body[..req_len];
+        let resp = &txn.resp_body[..resp_len];
+        let truncated = txn.req_body.len() > req_len || txn.resp_body.len() > resp_len;
+        if req.is_empty() && resp.is_empty() {
+            continue;
+        }
+        let req_entropy = shannon_entropy(req);
+        let resp_entropy = shannon_entropy(resp);
+        let req_lossy = String::from_utf8_lossy(req);
+        let resp_lossy = String::from_utf8_lossy(resp);
+        let post_count = path_post_counts
+            .get(&(txn.host.as_str(), txn.path.as_str()))
+            .copied()
+            .unwrap_or(1);
+
+        let frame_number = txn.request_frame.map(|f| f.saturating_add(1));
+        let body_digest = tx_body_hash(req, resp);
+
+        // 1. Chopper (菜刀) / Dropper / One-liner
+        if let Some(mut f) = detect_chopper_or_oneliner(
+            txn,
+            resp,
+            &req_lossy,
+            &resp_lossy,
+            req_entropy,
+            resp_entropy,
+            truncated,
+        ) {
+            f.frame_number = frame_number;
+            if seen.insert((
+                txn.stream_id,
+                txn.path.clone(),
+                f.family,
+                txn.request_frame,
+                body_digest,
+            )) {
+                out.push(f);
+            }
+            continue;
+        }
+
+        // 2. AntSword (蚁剑) & Modified nested PHP wrappers
+        if let Some(mut f) = detect_antsword_or_modified(
+            txn,
+            req,
+            resp,
+            &req_lossy,
+            &resp_lossy,
+            req_entropy,
+            resp_entropy,
+            truncated,
+        ) {
+            f.frame_number = frame_number;
+            if seen.insert((
+                txn.stream_id,
+                txn.path.clone(),
+                f.family,
+                txn.request_frame,
+                body_digest,
+            )) {
+                out.push(f);
+            }
+            continue;
+        }
+
+        // 3. Godzilla (哥斯拉) — 16-hex envelope or keyed decrypt
+        if let Some(mut f) = detect_godzilla(
+            txn,
+            req,
+            resp,
+            &keys,
+            key_cfg.try_xor_fallback,
+            req_entropy,
+            resp_entropy,
+            truncated,
+        ) {
+            f.frame_number = frame_number;
+            if seen.insert((
+                txn.stream_id,
+                txn.path.clone(),
+                f.family,
+                txn.request_frame,
+                body_digest,
+            )) {
+                out.push(f);
+            }
+            continue;
+        }
+
+        // 4. Behinder (冰蝎 v2/v3/v4) — AES/SM4/DES/XOR Base64 or v2 octet-stream
+        if let Some(mut f) = detect_behinder(
+            txn,
+            req,
+            resp,
+            &keys,
+            key_cfg.try_xor_fallback,
+            req_entropy,
+            resp_entropy,
+            truncated,
+        ) {
+            f.frame_number = frame_number;
+            if seen.insert((
+                txn.stream_id,
+                txn.path.clone(),
+                f.family,
+                txn.request_frame,
+                body_digest,
+            )) {
+                out.push(f);
+            }
+            continue;
+        }
+
+        // 5. Modified / High-Entropy unknown Webshell (strictly guarded against JSON/multipart/media/login FPs)
+        let path_low = txn.path.to_ascii_lowercase();
+        if !is_normal_json_or_multipart(txn, req)
+            && !is_likely_benign_form_or_compressed_json(&req_lossy, None)
+            && (has_script_extension(&txn.path) || post_count >= 2)
+            && (req_entropy >= 5.0
+                || (req_entropy >= 4.4
+                    && req.len() >= 120
+                    && try_extract_base64_body(req).is_some()))
+            && !path_low.contains("/login")
+            && !path_low.contains("/wp-login")
+            && !path_low.contains("/media/upload")
+        {
+            let auto_req = auto_decode(req, &crate::decode::DecodeLimits::default());
+            if is_likely_benign_form_or_compressed_json(&req_lossy, Some(&auto_req.final_bytes)) {
+                continue;
+            }
+            // Skip raw gzip/zlib-compressed payloads that decoded cleanly without script markers.
+            let is_gzip_telemetry = req.starts_with(b"\x1f\x8b")
+                && !auto_req.steps.is_empty()
+                && !looks_like_webshell_plaintext(&auto_req.final_bytes);
+            if is_gzip_telemetry {
+                continue;
+            }
+            let mut indicators = vec![format!(
+                "高熵 POST 请求 (熵={req_entropy:.2}, {} B)",
+                req.len()
+            )];
+            if post_count >= 2 {
+                indicators.push(format!("同路径重复 POST {post_count} 次"));
+            }
+            if has_script_extension(&txn.path) {
+                indicators.push("目标为动态脚本路径".to_string());
+            }
+            let dec_req =
+                if !auto_req.steps.is_empty() && is_readable_payload(&auto_req.final_bytes) {
+                    indicators.push(format!("自动解码成功 ({} 步)", auto_req.steps.len()));
+                    Some(preview_bytes(
+                        &auto_req.final_bytes,
+                        MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES,
+                    ))
+                } else {
+                    None
+                };
+            let f = WebshellFinding {
+                stream_id: txn.stream_id,
+                frame_number,
+                host: txn.host.clone(),
+                method: txn.method.clone(),
+                path: txn.path.clone(),
+                status: txn.status,
+                family: WebshellFamily::CustomHighEntropy,
+                variant: "未知高熵/疑似魔改 Webshell".to_string(),
+                confidence: WebshellConfidence::Medium,
+                cipher: "unknown".to_string(),
+                matched_key: None,
+                indicators,
+                request_preview: preview_bytes(req, 320),
+                response_preview: preview_bytes(resp, 320),
+                decrypted_request: dec_req,
+                decrypted_response: None,
+                entropy_req: req_entropy,
+                entropy_resp: resp_entropy,
+                truncated,
+            };
+            if seen.insert((
+                txn.stream_id,
+                txn.path.clone(),
+                f.family,
+                txn.request_frame,
+                body_digest,
+            )) {
+                out.push(f);
+            }
+        }
+    }
+
+    out
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_chopper_or_oneliner(
+    txn: &HttpTransaction,
+    resp_raw: &[u8],
+    req_lossy: &str,
+    resp_lossy: &str,
+    req_entropy: f32,
+    resp_entropy: f32,
+    truncated: bool,
+) -> Option<WebshellFinding> {
+    let req_dec_bytes = url_decode_bytes(req_lossy.as_bytes());
+    let req_dec = String::from_utf8_lossy(&req_dec_bytes);
+    // Strip control bytes like \x01 inserted by Chopper/菜刀 to evade WAF (`@eval\x01(base64_decode(...))`).
+    let req_clean: String = req_dec.chars().filter(|c| !c.is_control()).collect();
+    let low = req_clean.to_ascii_lowercase();
+
+    // Require ordered `->|` followed by `|<-` in raw response bytes.
+    let resp_delim_slice = find_bytes(resp_raw, b"->|").and_then(|s| {
+        let after = &resp_raw[s + 3..];
+        find_bytes(after, b"|<-").map(|e| &after[..e])
+    });
+    let has_chopper_resp = resp_delim_slice.is_some();
+    let resp_starts_with_delim = resp_raw
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .is_some_and(|i| resp_raw[i..].starts_with(b"->|"))
+        && resp_raw
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .is_some_and(|i| resp_raw[..=i].ends_with(b"|<-"));
+
+    let has_eval_b64 = low.contains("eval(base64_decode(")
+        || low.contains("assert(base64_decode(")
+        || (low.contains("@eval(") && low.contains("$_post"));
+    let has_dropper = low.contains("file_put_contents(") && low.contains("base64_decode(");
+    let has_x_at_y = resp_lossy.contains("X@Y");
+    let has_ctrl_x01 = req_dec.bytes().any(|b| b == 0x01);
+
+    // Decode first large Base64 parameter (e.g. `action=...`, `z0=...`, or `base64_decode("...")`)
+    let mut dec_req_parts = Vec::new();
+    let mut has_chopper_param_payload = false;
+    for pair in req_dec.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            let k_low = k.to_ascii_lowercase();
+            let is_chopper_name = matches!(k_low.as_str(), "z0" | "z1" | "z2" | "action");
+            if !k.eq_ignore_ascii_case("a")
+                && v.len() >= 16
+                && let Ok(bytes) = base64_decode_lenient(v.as_bytes())
+                && is_readable_payload(&bytes)
+            {
+                if is_chopper_name && has_strong_webshell_marker(&bytes) {
+                    has_chopper_param_payload = true;
+                }
+                dec_req_parts.push(format!("{k}={}", preview_bytes(&bytes, 1024)));
+            }
+        }
+    }
+    let has_req_chopper_hint = has_eval_b64 || has_ctrl_x01 || has_chopper_param_payload;
+
+    // Standalone `X@Y` or benign `action=<base64("admin_login")>` + `X@Y` must NOT trigger Confirmed Chopper.
+    let chopper_confirmed = (has_eval_b64 && low.contains("$_post["))
+        || (has_chopper_resp && has_req_chopper_hint)
+        || (has_x_at_y && has_req_chopper_hint);
+    let chopper_medium = has_chopper_resp && resp_starts_with_delim;
+
+    if !chopper_confirmed && !chopper_medium && !has_eval_b64 && !has_dropper {
+        return None;
+    }
+
+    // Do not steal modified AntSword `eval(base64_decode(strrev(urldecode(...))))` from detector 2.
+    if low.contains("strrev(") && low.contains("urldecode(") {
+        return None;
+    }
+
+    let mut indicators = Vec::new();
+    let (family, variant, confidence) = if chopper_confirmed {
+        if has_chopper_resp {
+            indicators.push("响应命中菜刀分隔符 `->|...|<-`".to_string());
+        }
+        if has_x_at_y {
+            indicators.push("响应命中菜刀标记 `X@Y`（已结合请求特征）".to_string());
+        }
+        if has_eval_b64 {
+            indicators.push("请求包含 `eval/assert(base64_decode($_POST[...]))`".to_string());
+        }
+        if has_ctrl_x01 {
+            indicators.push("检测到 `\\x01` 控制字节混淆".to_string());
+        }
+        (
+            WebshellFamily::Chopper,
+            "Chopper 菜刀 PHP Webshell".to_string(),
+            WebshellConfidence::Confirmed,
+        )
+    } else if chopper_medium {
+        indicators.push("响应起止命中 `->|...|<-`（未见请求侧强特征，列为候选）".to_string());
+        (
+            WebshellFamily::Chopper,
+            "疑似 Chopper 菜刀响应".to_string(),
+            WebshellConfidence::Medium,
+        )
+    } else if has_dropper {
+        indicators
+            .push("请求包含 `file_put_contents(..., base64_decode(...))` 落马行为".to_string());
+        (
+            WebshellFamily::OneLiner,
+            "一句话木马投递 (Dropper)".to_string(),
+            WebshellConfidence::Confirmed,
+        )
+    } else {
+        indicators.push("请求包含 PHP `eval`/`assert` 执行特征".to_string());
+        (
+            WebshellFamily::OneLiner,
+            "PHP 一句话木马".to_string(),
+            WebshellConfidence::High,
+        )
+    };
+
+    if dec_req_parts.is_empty()
+        && has_dropper
+        && let Some(start) = req_dec.find("base64_decode(\"")
+    {
+        let rest = &req_dec[start + 15..];
+        if let Some(end) = rest.find('"')
+            && let Ok(bytes) = base64_decode_lenient(&rest.as_bytes()[..end])
+        {
+            dec_req_parts.push(preview_bytes(&bytes, 2048));
+        }
+    }
+
+    // Slice raw response bytes (not UTF-8 lossy text) so binary payloads (e.g. RAR/ZIP) keep authentic bytes.
+    let dec_resp = resp_delim_slice.map(|raw_mid| {
+        if let Some(kind) = infer::get(raw_mid) {
+            format!(
+                "[二进制载荷, {} B, {}] {}",
+                raw_mid.len(),
+                kind.mime_type(),
+                hex::encode(&raw_mid[..raw_mid.len().min(32)])
+            )
+        } else {
+            preview_bytes(raw_mid, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)
+        }
+    });
+
+    Some(WebshellFinding {
+        stream_id: txn.stream_id,
+        frame_number: None,
+        host: txn.host.clone(),
+        method: txn.method.clone(),
+        path: txn.path.clone(),
+        status: txn.status,
+        family,
+        variant,
+        confidence,
+        cipher: if dec_req_parts.is_empty() {
+            "plaintext".to_string()
+        } else {
+            "url+base64".to_string()
+        },
+        matched_key: None,
+        indicators,
+        request_preview: preview_str(&req_clean, 320),
+        response_preview: preview_str(resp_lossy, 320),
+        decrypted_request: (!dec_req_parts.is_empty()).then(|| dec_req_parts.join(" | ")),
+        decrypted_response: dec_resp,
+        entropy_req: req_entropy,
+        entropy_resp: resp_entropy,
+        truncated,
+    })
+}
+
+fn try_decode_antsword_nested_wrapper(req_dec: &str) -> Option<(String, String)> {
+    // Matches `eval(base64_decode(strrev(urldecode('...'))))` (classic modified AntSword PHP wrapper).
+    static WRAP_RE: OnceLock<Regex> = OnceLock::new();
+    let re = WRAP_RE.get_or_init(|| {
+        Regex::new(r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*urldecode\s*\(\s*['"]([^'"]+)['"]"#).unwrap()
+    });
+    if let Some(cap) = re.captures(req_dec) {
+        let inner = cap.get(1)?.as_str();
+        let u = url_decode_bytes(inner.as_bytes());
+        let rev: Vec<u8> = u.into_iter().rev().collect();
+        if let Ok(pt) = base64_decode_lenient(&rev)
+            && is_readable_payload(&pt)
+        {
+            return Some((
+                "urldecode->strrev->base64".to_string(),
+                preview_bytes(&pt, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES),
+            ));
+        }
+    }
+    // Also handle `eval(base64_decode(strrev('...')))` without urldecode
+    static WRAP_RE2: OnceLock<Regex> = OnceLock::new();
+    let re2 = WRAP_RE2.get_or_init(|| {
+        Regex::new(r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*['"]([^'"]+)['"]"#)
+            .unwrap()
+    });
+    if let Some(cap) = re2.captures(req_dec) {
+        let inner = cap.get(1)?.as_str();
+        let rev: Vec<u8> = inner.bytes().rev().collect();
+        if let Ok(pt) = base64_decode_lenient(&rev)
+            && is_readable_payload(&pt)
+        {
+            return Some((
+                "strrev->base64".to_string(),
+                preview_bytes(&pt, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES),
+            ));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_antsword_or_modified(
+    txn: &HttpTransaction,
+    _req: &[u8],
+    resp: &[u8],
+    req_lossy: &str,
+    resp_lossy: &str,
+    req_entropy: f32,
+    resp_entropy: f32,
+    truncated: bool,
+) -> Option<WebshellFinding> {
+    let req_dec_bytes = url_decode_bytes(req_lossy.as_bytes());
+    let req_dec = String::from_utf8_lossy(&req_dec_bytes);
+    let low = req_dec.to_ascii_lowercase();
+
+    // Case A: Modified wrapper `eval(base64_decode(strrev(urldecode('...'))))`
+    if let Some((chain, pt)) = try_decode_antsword_nested_wrapper(&req_dec) {
+        let mut indicators = vec![format!("命中魔改嵌套执行链 `{chain}`")];
+        let mut dec_resp = None;
+        if let Some((p, mid, s)) = extract_hex_envelope(resp) {
+            indicators.push(format!(
+                "响应命中十六进制包裹边界 ({}B + B64 + {}B)",
+                p.len(),
+                s.len()
+            ));
+            if let Ok(b) = base64_decode_lenient(mid)
+                && is_readable_payload(&b)
+            {
+                dec_resp = Some(preview_bytes(&b, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES));
+            }
+        }
+        return Some(WebshellFinding {
+            stream_id: txn.stream_id,
+            frame_number: None,
+            host: txn.host.clone(),
+            method: txn.method.clone(),
+            path: txn.path.clone(),
+            status: txn.status,
+            family: WebshellFamily::CustomHighEntropy,
+            variant: format!("魔改蚁剑/PHP Webshell ({chain})"),
+            confidence: WebshellConfidence::Confirmed,
+            cipher: chain,
+            matched_key: None,
+            indicators,
+            request_preview: preview_str(&req_dec, 320),
+            response_preview: preview_str(resp_lossy, 320),
+            decrypted_request: Some(pt),
+            decrypted_response: dec_resp,
+            entropy_req: req_entropy,
+            entropy_resp: resp_entropy,
+            truncated,
+        });
+    }
+
+    // Case B: Plain URL-encoded AntSword PHP (`@ini_set("display_errors","0");@set_time_limit`)
+    let is_plain_antsword = low.contains("@ini_set(\"display_errors\"")
+        || low.contains("@ini_set('display_errors'")
+        || (low.contains("set_time_limit(0)")
+            && (low.contains("asenc") || low.contains("echo(") || low.contains("@ob_start")));
+    if is_plain_antsword {
+        let mut indicators =
+            vec!["请求命中蚁剑默认 PHP 特征 (`@ini_set`/`@set_time_limit`)".to_string()];
+        let dec_resp = extract_hex_envelope(resp).and_then(|(p, mid, s)| {
+            indicators.push(format!(
+                "响应命中随机十六进制边界 ({}B/{}B)",
+                p.len(),
+                s.len()
+            ));
+            base64_decode_lenient(mid)
+                .ok()
+                .filter(|b| is_readable_payload(b))
+                .map(|b| preview_bytes(&b, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES))
+        });
+        return Some(WebshellFinding {
+            stream_id: txn.stream_id,
+            frame_number: None,
+            host: txn.host.clone(),
+            method: txn.method.clone(),
+            path: txn.path.clone(),
+            status: txn.status,
+            family: WebshellFamily::AntSword,
+            variant: "AntSword 蚁剑 PHP (URL编码)".to_string(),
+            confidence: WebshellConfidence::Confirmed,
+            cipher: "url-encode".to_string(),
+            matched_key: None,
+            indicators,
+            request_preview: preview_str(&req_dec, 320),
+            response_preview: preview_str(resp_lossy, 320),
+            decrypted_request: Some(preview_str(&req_dec, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)),
+            decrypted_response: dec_resp,
+            entropy_req: req_entropy,
+            entropy_resp: resp_entropy,
+            truncated,
+        });
+    }
+
+    // Case C: AntSword Base64 / Random-prefix(0..=4) + Base64 in form parameter
+    // (covers both PHP `QGluaV9zZXQo...` and JSP `6WeXY2Nn...` -> JVM `0xCAFEBABE`).
+    for pair in req_dec.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let v_trim = v.trim();
+        if v_trim.len() < 24 {
+            continue;
+        }
+        for skip in 0..=4usize {
+            if skip >= v_trim.len() {
+                break;
+            }
+            let Ok(bytes) = base64_decode_lenient(&v_trim.as_bytes()[skip..]) else {
+                continue;
+            };
+            let is_jvm = bytes.starts_with(b"\xca\xfe\xba\xbe");
+            let dec_low =
+                String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
+            let is_php_as = dec_low.contains("@ini_set(\"display_errors\"")
+                || dec_low.contains("@ini_set('display_errors'")
+                || dec_low.contains("set_time_limit(0)")
+                || dec_low.contains("asenc(");
+            if !is_jvm && !is_php_as {
+                continue;
+            }
+            let mut indicators = vec![format!(
+                "参数 `{k}` 命中偏移 {skip} 字节的 Base64 AntSword 载荷"
+            )];
+            if is_jvm {
+                indicators.push("解码出 JVM Class 字节码魔数 (`0xCAFEBABE`)".to_string());
+            } else {
+                indicators.push("解码出 AntSword PHP 初始化脚本".to_string());
+            }
+            let dec_resp = extract_hex_envelope(resp).and_then(|(p, mid, s)| {
+                indicators.push(format!("响应命中十六进制边界 ({}B/{}B)", p.len(), s.len()));
+                base64_decode_lenient(mid)
+                    .ok()
+                    .filter(|b| is_readable_payload(b))
+                    .map(|b| preview_bytes(&b, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES))
+            });
+            return Some(WebshellFinding {
+                stream_id: txn.stream_id,
+                frame_number: None,
+                host: txn.host.clone(),
+                method: txn.method.clone(),
+                path: txn.path.clone(),
+                status: txn.status,
+                family: WebshellFamily::AntSword,
+                variant: if is_jvm {
+                    format!("AntSword 蚁剑 JSP (prefix={skip}+Base64)")
+                } else {
+                    format!("AntSword 蚁剑 PHP (prefix={skip}+Base64)")
+                },
+                confidence: WebshellConfidence::Confirmed,
+                cipher: if skip > 0 {
+                    format!("prefix({skip})+base64")
+                } else {
+                    "base64".to_string()
+                },
+                matched_key: None,
+                indicators,
+                request_preview: preview_str(&req_dec, 320),
+                response_preview: preview_str(resp_lossy, 320),
+                decrypted_request: Some(postprocess_decrypted(bytes)),
+                decrypted_response: dec_resp,
+                entropy_req: req_entropy,
+                entropy_resp: resp_entropy,
+                truncated,
+            });
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_godzilla(
+    txn: &HttpTransaction,
+    req: &[u8],
+    resp: &[u8],
+    keys: &[DerivedKey],
+    try_xor: bool,
+    req_entropy: f32,
+    resp_entropy: f32,
+    truncated: bool,
+) -> Option<WebshellFinding> {
+    let (prefix, mid, suffix) = extract_hex_envelope(resp)?;
+    // Godzilla strictly uses 16+16 hex chars (`md5(pass+key)[0..16]` and `[16..32]`).
+    if prefix.len() != 16 || suffix.len() != 16 {
+        return None;
+    }
+    let mut indicators = vec![format!("响应命中哥斯拉 16-hex 包络 ({prefix}...{suffix})")];
+    let resp_ct = base64_decode_lenient(mid).ok();
+    let req_ct = try_extract_base64_body(req).or_else(|| {
+        // Preserve literal `+` in non-URL-encoded Base64 before falling back to form `k=v` decoding.
+        let req_raw_s = std::str::from_utf8(req).ok()?;
+        let (_, v) = req_raw_s.split_once('=')?;
+        try_extract_base64_body(v.as_bytes()).or_else(|| {
+            let dec = url_decode_bytes(v.as_bytes());
+            try_extract_base64_body(&dec)
+        })
+    });
+
+    let mut matched_cipher = "unknown".to_string();
+    let mut matched_key = None;
+    let mut strong_marker = false;
+    let mut dec_req = None;
+    let mut dec_resp = None;
+
+    if let Some(ref ct) = resp_ct
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor)
+    {
+        matched_cipher = hit.cipher.to_string();
+        matched_key = Some(hit.key_label);
+        strong_marker |= hit.strong_marker;
+        dec_resp = Some(postprocess_decrypted(hit.plaintext));
+        indicators.push(format!("响应使用 {matched_cipher} 成功解密"));
+    }
+    if let Some(ref ct) = req_ct
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor)
+    {
+        let c = hit.cipher;
+        if matched_key.is_none() {
+            matched_cipher = c.to_string();
+            matched_key = Some(hit.key_label);
+        }
+        strong_marker |= hit.strong_marker;
+        dec_req = Some(postprocess_decrypted(hit.plaintext));
+        indicators.push(format!("请求使用 {c} 成功解密"));
+    }
+
+    let cookie_ends_semi =
+        header_val(&txn.req_headers, "Cookie").is_some_and(|c| c.trim_end().ends_with(';'));
+    let script_path = has_script_extension(&txn.path);
+    let has_godzilla_req_shape = req_ct.is_some() || cookie_ends_semi;
+
+    // If neither decrypted with known keys, check if inner response is plain Base64 (modified AntSword/Godzilla hybrid).
+    if dec_resp.is_none()
+        && let Some(ref b) = resp_ct
+        && is_readable_payload(b)
+    {
+        let inner_has_marker = has_strong_webshell_marker(b);
+        if !inner_has_marker && !(script_path && has_godzilla_req_shape) {
+            // Avoid High/Medium FP on ordinary `16hex + base64(plain text) + 16hex` signed tokens.
+            return None;
+        }
+        matched_cipher = "base64-envelope".to_string();
+        dec_resp = Some(preview_bytes(b, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES));
+        if inner_has_marker {
+            strong_marker = true;
+            indicators.push("包络内 Base64 解码命中 Webshell 语义特征".to_string());
+        } else {
+            indicators.push("未匹配密钥，包络内为可读 Base64 文本（列为候选）".to_string());
+        }
+    }
+
+    // Without key decryption, require a script path or Godzilla-style request shape to reduce random token FPs.
+    if matched_key.is_none() && !strong_marker && !(script_path || has_godzilla_req_shape) {
+        return None;
+    }
+
+    let confidence = if matched_key.is_some() && strong_marker {
+        WebshellConfidence::Confirmed
+    } else if matched_key.is_some() {
+        WebshellConfidence::High
+    } else {
+        WebshellConfidence::Medium
+    };
+
+    Some(WebshellFinding {
+        stream_id: txn.stream_id,
+        frame_number: None,
+        host: txn.host.clone(),
+        method: txn.method.clone(),
+        path: txn.path.clone(),
+        status: txn.status,
+        family: WebshellFamily::Godzilla,
+        variant: "Godzilla 哥斯拉 Webshell (16-hex 包络)".to_string(),
+        confidence,
+        cipher: matched_cipher,
+        matched_key,
+        indicators,
+        request_preview: preview_bytes(req, 320),
+        response_preview: preview_bytes(resp, 320),
+        decrypted_request: dec_req,
+        decrypted_response: dec_resp,
+        entropy_req: req_entropy,
+        entropy_resp: resp_entropy,
+        truncated,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_behinder(
+    txn: &HttpTransaction,
+    req: &[u8],
+    resp: &[u8],
+    keys: &[DerivedKey],
+    try_xor: bool,
+    req_entropy: f32,
+    resp_entropy: f32,
+    truncated: bool,
+) -> Option<WebshellFinding> {
+    let req_ct = try_extract_base64_body(req);
+    let resp_ct = try_extract_base64_body(resp);
+    let ct_header = txn.req_content_type.to_ascii_lowercase();
+    let is_v2_like = ct_header.contains("application/octet-stream")
+        && header_val(&txn.req_headers, "Accept")
+            .is_some_and(|a| a.contains("image/gif, image/jpeg, *; q=.2"));
+
+    // Fast path: raw Base64 ciphertext successfully decrypts with Behinder AES/SM4/DES/XOR key.
+    let mut dec_req_hit = req_ct
+        .as_deref()
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor));
+    let mut dec_resp_hit = resp_ct
+        .as_deref()
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor));
+
+    // Behinder v2 raw binary octet-stream ciphertext (without Base64)
+    if dec_req_hit.is_none() && is_v2_like && !req.is_empty() {
+        dec_req_hit = try_decrypt_ciphertext(req, keys, try_xor);
+    }
+    if dec_resp_hit.is_none() && is_v2_like && !resp.is_empty() {
+        dec_resp_hit = try_decrypt_ciphertext(resp, keys, try_xor);
+    }
+
+    if dec_req_hit.is_none() && dec_resp_hit.is_none() && !is_v2_like {
+        return None;
+    }
+
+    let mut indicators = Vec::new();
+    let mut cipher = "unknown".to_string();
+    let mut matched_key = None;
+    let mut strong_marker = false;
+    let mut dec_req = None;
+    let mut dec_resp = None;
+
+    if let Some(hit) = dec_req_hit {
+        indicators.push(format!("请求体使用 {} 成功解密", hit.cipher));
+        cipher = hit.cipher.to_string();
+        matched_key = Some(hit.key_label);
+        strong_marker |= hit.strong_marker;
+        dec_req = Some(postprocess_decrypted(hit.plaintext));
+    }
+    if let Some(hit) = dec_resp_hit {
+        indicators.push(format!("响应体使用 {} 成功解密", hit.cipher));
+        if matched_key.is_none() {
+            cipher = hit.cipher.to_string();
+            matched_key = Some(hit.key_label);
+        }
+        strong_marker |= hit.strong_marker;
+        dec_resp = Some(postprocess_decrypted(hit.plaintext));
+    }
+    if is_v2_like {
+        if matched_key.is_none() {
+            indicators
+                .push("命中冰蝎 v2 默认 Accept/Content-Type 头（未解密，列为候选）".to_string());
+        } else {
+            indicators.push("命中冰蝎 v2 默认 Accept/Content-Type 特征".to_string());
+        }
+    }
+
+    let variant = if is_v2_like {
+        "Behinder 冰蝎 v2".to_string()
+    } else if dec_resp
+        .as_deref()
+        .is_some_and(|s| s.starts_with("status="))
+    {
+        "Behinder 冰蝎 v4 (JSON信封)".to_string()
+    } else {
+        format!("Behinder 冰蝎 v3/v4 ({cipher})")
+    };
+
+    let confidence = if matched_key.is_some() && strong_marker {
+        WebshellConfidence::Confirmed
+    } else if matched_key.is_some() {
+        WebshellConfidence::High
+    } else {
+        WebshellConfidence::Medium
+    };
+
+    Some(WebshellFinding {
+        stream_id: txn.stream_id,
+        frame_number: None,
+        host: txn.host.clone(),
+        method: txn.method.clone(),
+        path: txn.path.clone(),
+        status: txn.status,
+        family: WebshellFamily::Behinder,
+        variant,
+        confidence,
+        cipher,
+        matched_key,
+        indicators,
+        request_preview: preview_bytes(req, 320),
+        response_preview: preview_bytes(resp, 320),
+        decrypted_request: dec_req,
+        decrypted_response: dec_resp,
+        entropy_req: req_entropy,
+        entropy_resp: resp_entropy,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Proxy tunnel detector (HTTP + raw TCP streams)
+// ---------------------------------------------------------------------------
+
+fn cs_checksum8(path: &str) -> Option<u8> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.len() != 4 || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let sum: u32 = trimmed.bytes().map(|b| b as u32).sum();
+    Some((sum % 256) as u8)
+}
+
+/// Detect HTTP and raw-TCP proxy tunnels (`suo5`, `reGeorg`/`Neo-reGeorg`, `SOCKS4/5`,
+/// `FRP`, `Chisel`, and heuristic `Cobalt Strike` beacons/stagers).
+pub fn analyze_proxy_tunnels(index: &CaptureIndex, txns: &[HttpTransaction]) -> Vec<TunnelFinding> {
+    analyze_proxy_tunnels_cancellable(index, txns, None)
+}
+
+/// Cancellable variant of [`analyze_proxy_tunnels`].
+pub fn analyze_proxy_tunnels_cancellable(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    cancel: Option<&AtomicBool>,
+) -> Vec<TunnelFinding> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(TunnelKind, u32)> = HashSet::new();
+
+    // 1. HTTP-based tunnels (suo5, reGeorg/Neo-reGeorg, Chisel, Cobalt Strike heuristic)
+    let mut suo5_counts: HashMap<(&str, &str), usize> = HashMap::new();
+    for txn in txns {
+        if out.len() >= MAX_TUNNEL_FINDINGS {
+            break;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return out;
+        }
+        let frame_number = txn.request_frame.map(|f| f.saturating_add(1));
+        let endpoint = format!("{}{}", txn.host, txn.path);
+        let req_ct = txn.req_content_type.to_ascii_lowercase();
+        let resp_ct = txn.content_type.to_ascii_lowercase();
+        let x_accel = header_val(&txn.resp_headers, "X-Accel-Buffering")
+            .is_some_and(|v| v.eq_ignore_ascii_case("no"));
+        let resp_lossy = String::from_utf8_lossy(&txn.resp_body[..txn.resp_body.len().min(512)]);
+
+        // suo5: require multi-signal correlation (avoid FP on benign Nginx `X-Accel-Buffering: no` uploads or plain binary APIs)
+        if txn.method.eq_ignore_ascii_case("POST") && req_ct.contains("application/octet-stream") {
+            let cnt = suo5_counts
+                .entry((txn.host.as_str(), txn.path.as_str()))
+                .or_default();
+            *cnt += 1;
+            let path_low = txn.path.to_ascii_lowercase();
+            // Match `suo5` strictly in the Referer path (ignore query strings like `?q=suo5`).
+            let has_suo5_referer = header_val(&txn.req_headers, "Referer").is_some_and(|r| {
+                let before_q = r.split('?').next().unwrap_or(r).to_ascii_lowercase();
+                before_q.contains("/suo5")
+            });
+            let has_suo5_path = path_low.contains("suo5");
+            let resp_is_octet = resp_ct.contains("application/octet-stream");
+            let resp_is_chunked = header_val(&txn.resp_headers, "Transfer-Encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+            let is_duplex_chunked = resp_is_chunked && resp_is_octet;
+
+            let suo5_hit = has_suo5_referer
+                || (x_accel
+                    && (has_suo5_path || is_duplex_chunked || (resp_is_octet && *cnt >= 3)));
+            if suo5_hit && seen.insert((TunnelKind::Suo5, txn.stream_id)) {
+                let mut indicators = vec!["POST application/octet-stream 二进制隧道".to_string()];
+                if has_suo5_referer {
+                    indicators.push("请求头 Referer 路径包含 `/suo5`".to_string());
+                }
+                if has_suo5_path {
+                    indicators.push("请求路径包含 `suo5`".to_string());
+                }
+                if x_accel {
+                    indicators
+                        .push("响应头 `X-Accel-Buffering: no`（suo5 全双工特征）".to_string());
+                }
+                if is_duplex_chunked {
+                    indicators.push(
+                        "响应为 `application/octet-stream` + Chunked 全双工流式传输".to_string(),
+                    );
+                }
+                if *cnt >= 3 && resp_is_octet {
+                    indicators.push(format!("同路径高频双向二进制轮询 ({} 次)", *cnt));
+                }
+                let conf =
+                    if has_suo5_referer || has_suo5_path || (x_accel && resp_is_octet && *cnt >= 3)
+                    {
+                        WebshellConfidence::High
+                    } else {
+                        WebshellConfidence::Medium
+                    };
+                out.push(TunnelFinding {
+                    kind: TunnelKind::Suo5,
+                    stream_id: txn.stream_id,
+                    frame_number,
+                    endpoint,
+                    confidence: conf,
+                    indicators,
+                    sample_preview: hex::encode(&txn.req_body[..txn.req_body.len().min(32)]),
+                });
+                continue;
+            }
+        }
+
+        // reGeorg / Neo-reGeorg: require banner or multi-signal correlation (avoid FP on generic `cmd=connect` APIs)
+        let q_low = txn.query.to_ascii_lowercase();
+        let path_low = txn.path.to_ascii_lowercase();
+        let x_cmd = header_val(&txn.req_headers, "X-CMD");
+        let x_status = header_val(&txn.resp_headers, "X-STATUS");
+        let x_target = header_val(&txn.req_headers, "X-TARGET");
+        let is_regeorg_q = q_low.contains("cmd=connect")
+            || q_low.contains("cmd=forward")
+            || q_low.contains("cmd=read")
+            || q_low.contains("cmd=disconnect");
+        let is_regeorg_x_cmd = x_cmd.is_some_and(|v| {
+            matches!(
+                v.to_ascii_uppercase().as_str(),
+                "CONNECT" | "READ" | "FORWARD" | "DISCONNECT"
+            )
+        });
+        let is_regeorg_x_status = x_status.is_some_and(|v| {
+            matches!(v.to_ascii_uppercase().as_str(), "OK" | "FAIL")
+                && header_val(&txn.resp_headers, "X-ERROR").is_some()
+        });
+        let is_tunnel_path = path_low.contains("regeorg")
+            || path_low.contains("neo-regeorg")
+            || path_low.contains("tunnel.")
+            || path_low.contains("georg");
+        let is_octet = req_ct.contains("octet-stream") || resp_ct.contains("octet-stream");
+        let is_regeorg_banner = resp_lossy.contains("Georg says, 'All seems fine'");
+
+        let regeorg_confirmed = is_regeorg_banner
+            || (is_regeorg_x_cmd
+                && (is_regeorg_x_status || x_target.is_some() || is_octet || is_tunnel_path));
+        let regeorg_high = is_regeorg_x_status && (is_regeorg_q || is_tunnel_path || is_octet);
+        let regeorg_medium = is_regeorg_q && is_tunnel_path;
+
+        if (regeorg_confirmed || regeorg_high || regeorg_medium)
+            && seen.insert((TunnelKind::ReGeorg, txn.stream_id))
+        {
+            let mut indicators = Vec::new();
+            if is_regeorg_q {
+                indicators.push(format!(
+                    "Query 参数命中 reGeorg 控制指令：{}",
+                    preview_str(&txn.query, 80)
+                ));
+            }
+            if let Some(c) = x_cmd {
+                indicators.push(format!("请求头 `X-CMD: {c}`"));
+            }
+            if is_regeorg_x_status {
+                indicators.push("响应头命中 `X-STATUS` + `X-ERROR`".to_string());
+            }
+            if is_tunnel_path {
+                indicators.push("路径命中典型隧道脚本名".to_string());
+            }
+            if is_regeorg_banner {
+                indicators.push("响应命中 `Georg says, 'All seems fine'`".to_string());
+            }
+            let conf = if regeorg_confirmed {
+                WebshellConfidence::Confirmed
+            } else if regeorg_high {
+                WebshellConfidence::High
+            } else {
+                WebshellConfidence::Medium
+            };
+            out.push(TunnelFinding {
+                kind: TunnelKind::ReGeorg,
+                stream_id: txn.stream_id,
+                frame_number,
+                endpoint,
+                confidence: conf,
+                indicators,
+                sample_preview: preview_str(&resp_lossy, 160),
+            });
+            continue;
+        }
+
+        // Chisel (WebSocket protocol `chisel-v3`)
+        let ws_proto = header_val(&txn.req_headers, "Sec-WebSocket-Protocol");
+        if ws_proto.is_some_and(|v| v.to_ascii_lowercase().contains("chisel"))
+            && seen.insert((TunnelKind::Chisel, txn.stream_id))
+        {
+            out.push(TunnelFinding {
+                kind: TunnelKind::Chisel,
+                stream_id: txn.stream_id,
+                frame_number,
+                endpoint,
+                confidence: WebshellConfidence::Confirmed,
+                indicators: vec![format!(
+                    "`Sec-WebSocket-Protocol: {}`",
+                    ws_proto.unwrap_or("")
+                )],
+                sample_preview: "Chisel SSH-over-WebSocket 隧道握手".to_string(),
+            });
+            continue;
+        }
+
+        // Cobalt Strike heuristic (checksum8 stager URI or classic beacon Cookie + binary response)
+        if txn.method.eq_ignore_ascii_case("GET") {
+            let c8 = cs_checksum8(&txn.path);
+            let is_cs_stager = matches!(c8, Some(92 | 93))
+                && (txn.resp_body.len() >= 1024 || resp_ct.contains("application/octet-stream"));
+            let cookie_b64 = header_val(&txn.req_headers, "Cookie").is_some_and(|c| {
+                c.len() >= 120
+                    && c.contains('=')
+                    && c.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            });
+            let is_cs_uri = matches!(
+                txn.path.to_ascii_lowercase().as_str(),
+                "/pixel.gif" | "/ga.js" | "/__utm.gif" | "/dpixel" | "/updates.rss" | "/submit.php"
+            );
+            let is_cs_beacon =
+                cookie_b64 && is_cs_uri && resp_ct.contains("application/octet-stream");
+            if (is_cs_stager || is_cs_beacon)
+                && seen.insert((TunnelKind::CobaltStrike, txn.stream_id))
+            {
+                let mut indicators = Vec::new();
+                if is_cs_stager {
+                    indicators.push(format!(
+                        "4 字符 URI 命中 Cobalt Strike checksum8 ({}) 且返回 {} B 二进制载荷",
+                        c8.unwrap_or(0),
+                        txn.resp_body.len()
+                    ));
+                }
+                if is_cs_beacon {
+                    indicators
+                        .push("典型 CS Beacon URI + 超长 Cookie + octet-stream 响应".to_string());
+                }
+                out.push(TunnelFinding {
+                    kind: TunnelKind::CobaltStrike,
+                    stream_id: txn.stream_id,
+                    frame_number,
+                    endpoint,
+                    confidence: WebshellConfidence::Medium,
+                    indicators,
+                    sample_preview: preview_str(&txn.path, 80),
+                });
+            }
+        }
+    }
+
+    // 2. Raw TCP tunnels (SOCKS4 / SOCKS5 / FRP JSON control)
+    for (ord, stream) in index.streams.iter().enumerate().take(MAX_TUNNEL_STREAMS) {
+        if out.len() >= MAX_TUNNEL_FINDINGS {
+            break;
+        }
+        if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return out;
+        }
+        if stream.proto != TransportProto::Tcp
+            || stream.bytes_a2b.saturating_add(stream.bytes_b2a) < 4
+        {
+            continue;
+        }
+        let Ok(payload) = index.follow_stream(stream.id, 4096) else {
+            continue;
+        };
+        let a2b: Vec<u8> = payload
+            .segments
+            .iter()
+            .filter(|s| !s.is_b2a)
+            .flat_map(|s| s.data.iter().copied())
+            .take(512)
+            .collect();
+        let b2a: Vec<u8> = payload
+            .segments
+            .iter()
+            .filter(|s| s.is_b2a)
+            .flat_map(|s| s.data.iter().copied())
+            .take(512)
+            .collect();
+        let endpoint = format!(
+            "{}:{} <-> {}:{}",
+            stream.src_ip, stream.src_port, stream.dst_ip, stream.dst_port
+        );
+        let frame_number = stream.first_pkt.saturating_add(1);
+
+        // SOCKS5: client [0x05, nmethods(1..=16), methods...], server [0x05, method]
+        if a2b.len() >= 3 && b2a.len() >= 2 && a2b[0] == 0x05 && b2a[0] == 0x05 {
+            let n = a2b[1] as usize;
+            if (1..=16).contains(&n)
+                && a2b.len() >= 2 + n
+                && matches!(b2a[1], 0x00 | 0x02 | 0xFF)
+                && a2b[2..2 + n].contains(&b2a[1])
+                && seen.insert((TunnelKind::Socks5, stream.id))
+            {
+                out.push(TunnelFinding {
+                    kind: TunnelKind::Socks5,
+                    stream_id: stream.id,
+                    frame_number: Some(frame_number),
+                    endpoint,
+                    confidence: WebshellConfidence::High,
+                    indicators: vec![format!(
+                        "SOCKS5 握手：方法数={n}，服务端选定=0x{:02x}",
+                        b2a[1]
+                    )],
+                    sample_preview: hex::encode(&a2b[..a2b.len().min(16)]),
+                });
+                continue;
+            }
+        }
+
+        // SOCKS4 / 4a: client [0x04, 0x01|0x02, port(2B), ip(4B), ...0x00], server [0x00, 0x5A..=0x5D]
+        if a2b.len() >= 9
+            && b2a.len() >= 8
+            && a2b[0] == 0x04
+            && matches!(a2b[1], 0x01 | 0x02)
+            && b2a[0] == 0x00
+            && matches!(b2a[1], 0x5A..=0x5D)
+            && seen.insert((TunnelKind::Socks4, stream.id))
+        {
+            let port = u16::from_be_bytes([a2b[2], a2b[3]]);
+            out.push(TunnelFinding {
+                kind: TunnelKind::Socks4,
+                stream_id: stream.id,
+                frame_number: Some(frame_number),
+                endpoint,
+                confidence: WebshellConfidence::High,
+                indicators: vec![format!(
+                    "SOCKS4 握手：cmd={} dst={}.{}.{}.{}:{port} reply=0x{:02x}",
+                    a2b[1], a2b[4], a2b[5], a2b[6], a2b[7], b2a[1]
+                )],
+                sample_preview: hex::encode(&a2b[..a2b.len().min(16)]),
+            });
+            continue;
+        }
+
+        // FRP JSON control framing
+        let a2b_txt = String::from_utf8_lossy(&a2b);
+        if (a2b_txt.contains("\"privilege_key\"")
+            || a2b_txt.contains("\"run_id\"")
+            || (a2b_txt.contains("\"proxy_name\"") && a2b_txt.contains("\"proxy_type\"")))
+            && seen.insert((TunnelKind::Frp, stream.id))
+        {
+            out.push(TunnelFinding {
+                kind: TunnelKind::Frp,
+                stream_id: stream.id,
+                frame_number: Some(frame_number),
+                endpoint,
+                confidence: WebshellConfidence::High,
+                indicators: vec![
+                    "命中 FRP JSON 控制报文特征 (`privilege_key`/`run_id`/`proxy_name`)"
+                        .to_string(),
+                ],
+                sample_preview: preview_str(&a2b_txt, 160),
+            });
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReassemblyConfig;
+    use crate::reader::index_capture;
+    use base64::Engine as _;
+    use cipher::BlockModeEncrypt;
+    use std::io::Write as _;
+
+    type Aes128EcbEnc = ecb::Encryptor<Aes128>;
+    type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+    type Sm4EcbEnc = ecb::Encryptor<Sm4>;
+    type DesEcbEnc = ecb::Encryptor<Des>;
+
+    fn mk_post(stream_id: u32, path: &str, req: &[u8], resp: &[u8]) -> HttpTransaction {
+        HttpTransaction {
+            stream_id,
+            host: "10.0.0.1".to_string(),
+            method: "POST".to_string(),
+            path: path.to_string(),
+            req_content_type: "application/x-www-form-urlencoded".to_string(),
+            content_type: "text/html".to_string(),
+            status: Some(200),
+            req_body: req.to_vec(),
+            resp_body: resp.to_vec(),
+            request_frame: Some(0),
+            ..Default::default()
+        }
+    }
+
+    fn pad_encrypt_ecb_aes(key: &[u8; 16], pt: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; pt.len() + 16];
+        buf[..pt.len()].copy_from_slice(pt);
+        Aes128EcbEnc::new(&(*key).into())
+            .encrypt_padded::<Pkcs7>(&mut buf, pt.len())
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn detects_chopper_with_ctrl_obfuscation_and_delimiter() {
+        let action = base64::engine::general_purpose::STANDARD.encode("system('whoami');");
+        let req = format!("a=@eval\x01(base64_decode($_POST[action]));&action={action}");
+        let resp = b"->|/var/www/html\troot|<-";
+        let findings = analyze_webshells(
+            &[mk_post(1, "/shell.php", req.as_bytes(), resp)],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].family, WebshellFamily::Chopper);
+        assert_eq!(findings[0].confidence, WebshellConfidence::Confirmed);
+        assert!(
+            findings[0]
+                .decrypted_request
+                .as_deref()
+                .unwrap()
+                .contains("whoami")
+        );
+        assert_eq!(
+            findings[0].decrypted_response.as_deref(),
+            Some("/var/www/html\troot")
+        );
+    }
+
+    #[test]
+    fn detects_antsword_plain_jsp_prefix_and_modified_strrev_wrapper() {
+        // 1. Plain URL-encoded PHP
+        let req1 = b"pwd=%40ini_set(%22display_errors%22%2C%20%220%22)%3B%40set_time_limit(0)%3B";
+        let f1 = analyze_webshells(
+            &[mk_post(1, "/a.php", req1, b"")],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(f1[0].family, WebshellFamily::AntSword);
+
+        // 2. JSP 2-char random prefix + Base64 JVM magic (0xCAFEBABE...)
+        let jvm = b"\xca\xfe\xba\xbe\x00\x00\x00\x34ant_payload_bytes_here";
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jvm);
+        let req2 = format!("randkey=Xy{b64}");
+        let resp2 = format!(
+            "19a48e302{}3f95de30e9",
+            base64::engine::general_purpose::STANDARD.encode("/usr/local/tomcat\troot")
+        );
+        let f2 = analyze_webshells(
+            &[mk_post(2, "/yesec.jsp", req2.as_bytes(), resp2.as_bytes())],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(f2[0].family, WebshellFamily::AntSword);
+        assert!(
+            f2[0]
+                .decrypted_response
+                .as_deref()
+                .unwrap()
+                .contains("tomcat")
+        );
+
+        // 3. Modified wrapper: eval(base64_decode(strrev(urldecode('...'))))
+        let inner_b64 = base64::engine::general_purpose::STANDARD
+            .encode("@ini_set('display_errors','0');echo('ok');");
+        let rev: String = inner_b64.chars().rev().collect();
+        let req3 = format!(
+            "ctfsogood=eval%28base64_decode%28strrev%28urldecode%28%27{rev}%27%29%29%29%29"
+        );
+        let f3 = analyze_webshells(
+            &[mk_post(3, "/aaa.php", req3.as_bytes(), b"")],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(f3[0].family, WebshellFamily::CustomHighEntropy);
+        assert!(
+            f3[0]
+                .decrypted_request
+                .as_deref()
+                .unwrap()
+                .contains("display_errors")
+        );
+    }
+
+    #[test]
+    fn decrypts_behinder_aes_sm4_des_and_xor16() {
+        let key16 = *b"e45e329feb5d925b"; // md5("rebeyond")[..16]
+        let pt = b"assert|eval(base64_decode('ZWNobyAxOw=='));";
+
+        // AES-128-ECB (default Behinder v3 key)
+        let ct_aes = pad_encrypt_ecb_aes(&key16, pt);
+        let b64_aes = base64::engine::general_purpose::STANDARD.encode(&ct_aes);
+        let resp_v4 = pad_encrypt_ecb_aes(&key16, br#"{"status":"c3VjY2Vzcw==","msg":"b2s="}"#);
+        let b64_resp = base64::engine::general_purpose::STANDARD.encode(&resp_v4);
+        let f = analyze_webshells(
+            &[mk_post(
+                1,
+                "/1.php",
+                b64_aes.as_bytes(),
+                b64_resp.as_bytes(),
+            )],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(f[0].family, WebshellFamily::Behinder);
+        assert_eq!(f[0].cipher, "AES-128-ECB");
+        assert!(
+            f[0].decrypted_request
+                .as_deref()
+                .unwrap()
+                .contains("assert|")
+        );
+        assert_eq!(
+            f[0].decrypted_response.as_deref(),
+            Some("status=success msg=ok")
+        );
+
+        // SM4-ECB with custom key
+        let sm4_key = *b"0123456789abcdef";
+        let mut sbuf = vec![0u8; pt.len() + 16];
+        sbuf[..pt.len()].copy_from_slice(pt);
+        let ct_sm4 = Sm4EcbEnc::new(&sm4_key.into())
+            .encrypt_padded::<Pkcs7>(&mut sbuf, pt.len())
+            .unwrap();
+        let b64_sm4 = base64::engine::general_purpose::STANDARD.encode(ct_sm4);
+        let cfg = WebshellKeyConfig {
+            keys: vec!["0123456789abcdef".to_string()],
+            try_defaults: false,
+            try_xor_fallback: false,
+        };
+        let fs = analyze_webshells(&[mk_post(2, "/s.php", b64_sm4.as_bytes(), b"")], &cfg);
+        assert_eq!(fs[0].cipher, "SM4-ECB");
+
+        // DES-ECB with custom key (first 8 bytes)
+        let mut dbuf = vec![0u8; pt.len() + 8];
+        dbuf[..pt.len()].copy_from_slice(pt);
+        let ct_des = DesEcbEnc::new(&(*b"01234567").into())
+            .encrypt_padded::<Pkcs7>(&mut dbuf, pt.len())
+            .unwrap();
+        let b64_des = base64::engine::general_purpose::STANDARD.encode(ct_des);
+        let fd = analyze_webshells(&[mk_post(3, "/d.aspx", b64_des.as_bytes(), b"")], &cfg);
+        assert_eq!(fd[0].cipher, "DES-ECB");
+
+        // XOR-16 (Behinder PHP no-openssl: key[(i+1)&15])
+        let xored: Vec<u8> = pt
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ key16[(i + 1) & 15])
+            .collect();
+        let b64_xor = base64::engine::general_purpose::STANDARD.encode(&xored);
+        let fx = analyze_webshells(
+            &[mk_post(4, "/x.php", b64_xor.as_bytes(), b"")],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(fx[0].family, WebshellFamily::Behinder);
+        assert_eq!(fx[0].cipher, "XOR-16(i+1)");
+    }
+
+    #[test]
+    fn decrypts_godzilla_envelope_with_aes_cbc_and_gzip() {
+        let key16 = *b"3c6e0b8a9c15224a"; // md5("key")[..16]
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"uid=0(root) gid=0(root)").unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let mut buf = vec![0u8; gz_bytes.len() + 16];
+        buf[..gz_bytes.len()].copy_from_slice(&gz_bytes);
+        let ct = Aes128CbcEnc::new(&key16.into(), &key16.into())
+            .encrypt_padded::<Pkcs7>(&mut buf, gz_bytes.len())
+            .unwrap();
+        let resp = format!(
+            "0123456789abcdef{}fedcba9876543210",
+            base64::engine::general_purpose::STANDARD.encode(ct)
+        );
+        let cfg = WebshellKeyConfig {
+            keys: vec!["3c6e0b8a9c15224a".to_string()],
+            try_defaults: false,
+            try_xor_fallback: true,
+        };
+        let f = analyze_webshells(&[mk_post(1, "/g.php", b"pass=AAAA", resp.as_bytes())], &cfg);
+        assert_eq!(f[0].family, WebshellFamily::Godzilla);
+        assert_eq!(f[0].confidence, WebshellConfidence::Confirmed);
+        assert!(
+            f[0].decrypted_response
+                .as_deref()
+                .unwrap()
+                .contains("uid=0(root)")
+        );
+    }
+
+    #[test]
+    fn benign_json_and_login_posts_do_not_false_positive() {
+        let mut json_txn = mk_post(
+            1,
+            "/api/telemetry",
+            br#"{"device":"tbox","rssi":-65,"ok":true}"#,
+            br#"{"ok":true}"#,
+        );
+        json_txn.req_content_type = "application/json".to_string();
+        let login = mk_post(
+            2,
+            "/login.php",
+            b"username=admin&password=very_secret_password_12345",
+            b"ok",
+        );
+        let wp_login = mk_post(
+            3,
+            "/wp/wp-login.php",
+            b"log=admin&pwd=123456&redirect_to=http%3A%2F%2Fexample.com%2Fwp%2FFOZNUHPI%2F",
+            b"ok",
+        );
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"{"dataUpdates":[{"windowGlass":{"fl":1,"fr":0}}]}"#)
+            .unwrap();
+        let gz_json = mk_post(4, "/api/v1/vehicle-state", &gz.finish().unwrap(), b"ok");
+        let findings = analyze_webshells(
+            &[json_txn, login, wp_login, gz_json],
+            &WebshellKeyConfig::default(),
+        );
+        assert!(findings.is_empty(), "unexpected FP: {findings:?}");
+    }
+
+    #[test]
+    fn detects_http_and_raw_tcp_tunnels_and_honors_cancel() {
+        let mut suo5 = mk_post(1, "/suo5.jsp", &[0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4], b"");
+        suo5.req_content_type = "application/octet-stream".to_string();
+        suo5.resp_headers
+            .push(("X-Accel-Buffering".to_string(), "no".to_string()));
+
+        let mut regeorg = mk_post(2, "/tunnel.php", b"", b"Georg says, 'All seems fine'");
+        regeorg.query = "cmd=connect&target=127.0.0.1&port=22".to_string();
+
+        let mut chisel = HttpTransaction {
+            stream_id: 3,
+            host: "10.0.0.2".to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            req_headers: vec![(
+                "Sec-WebSocket-Protocol".to_string(),
+                "chisel-v3".to_string(),
+            )],
+            ..Default::default()
+        };
+        chisel.request_frame = Some(1);
+
+        // Build a synthetic PCAP (DLT_RAW=101) with a real IPv4/TCP SOCKS5 handshake.
+        let make_ipv4_tcp_raw =
+            |src: [u8; 4], dst: [u8; 4], sport: u16, dport: u16, seq: u32, payload: &[u8]| {
+                let total_len = (20 + 20 + payload.len()) as u16;
+                let mut p = Vec::with_capacity(total_len as usize);
+                p.extend_from_slice(&[0x45, 0x00]);
+                p.extend_from_slice(&total_len.to_be_bytes());
+                p.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 64, 6, 0x00, 0x00]);
+                p.extend_from_slice(&src);
+                p.extend_from_slice(&dst);
+                p.extend_from_slice(&sport.to_be_bytes());
+                p.extend_from_slice(&dport.to_be_bytes());
+                p.extend_from_slice(&seq.to_be_bytes());
+                p.extend_from_slice(&0u32.to_be_bytes());
+                p.extend_from_slice(&[0x50, 0x18, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00]);
+                p.extend_from_slice(payload);
+                p
+            };
+        let p1 = make_ipv4_tcp_raw(
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50000,
+            1080,
+            1,
+            b"\x05\x02\x00\x02",
+        );
+        let p2 = make_ipv4_tcp_raw([10, 0, 0, 2], [10, 0, 0, 1], 1080, 50000, 1, b"\x05\x00");
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&101u32.to_le_bytes()); // LINKTYPE_RAW
+        for (sec, pkt) in [(1u32, &p1), (2u32, &p2)] {
+            pcap.extend_from_slice(&sec.to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(pkt);
+        }
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("fw_ws_socks_{}_{seq}.pcap", std::process::id()));
+        std::fs::write(&path, &pcap).unwrap();
+        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+
+        let txns = vec![suo5, regeorg, chisel];
+        let found = analyze_proxy_tunnels(&index, &txns);
+        let _ = std::fs::remove_file(&path);
+        assert!(found.iter().any(|t| t.kind == TunnelKind::Suo5));
+        assert!(found.iter().any(|t| t.kind == TunnelKind::ReGeorg));
+        assert!(found.iter().any(|t| t.kind == TunnelKind::Chisel));
+        assert!(
+            found.iter().any(|t| t.kind == TunnelKind::Socks5),
+            "got {found:?}"
+        );
+
+        let cancel = AtomicBool::new(true);
+        assert!(
+            analyze_webshells_cancellable(&txns, &WebshellKeyConfig::default(), Some(&cancel))
+                .is_empty()
+        );
+        assert!(analyze_proxy_tunnels_cancellable(&index, &txns, Some(&cancel)).is_empty());
+    }
+
+    #[test]
+    fn utf8_multibyte_response_does_not_panic_in_hex_envelope() {
+        let cn = "中".repeat(20);
+        let hex_plus_cn = format!("0123456789abcdef{}", "文".repeat(10));
+        let emoji = "😀".repeat(16);
+        let mut bad_utf8 = b"0123456789abcdef".to_vec();
+        bad_utf8.extend_from_slice(&[0xe4, 0xb8]); // truncated UTF-8
+
+        assert!(extract_hex_envelope(cn.as_bytes()).is_none());
+        assert!(extract_hex_envelope(hex_plus_cn.as_bytes()).is_none());
+        assert!(extract_hex_envelope(emoji.as_bytes()).is_none());
+        assert!(extract_hex_envelope(&bad_utf8).is_none());
+
+        let txns = vec![
+            mk_post(1, "/a.php", b"x=1", cn.as_bytes()),
+            mk_post(2, "/b.php", b"x=1", hex_plus_cn.as_bytes()),
+            mk_post(3, "/c.php", b"x=1", emoji.as_bytes()),
+            mk_post(4, "/d.php", b"x=1", &bad_utf8),
+        ];
+        let _ = analyze_webshells(&txns, &WebshellKeyConfig::default());
+    }
+
+    #[test]
+    fn chopper_ignores_standalone_x_at_y_and_preserves_raw_binary_resp() {
+        let benign = mk_post(
+            1,
+            "/api/feedback.php",
+            b"name=alice&comment=great+service",
+            b"Thanks, contact X@Y for follow-up.",
+        );
+        let benign_delim = mk_post(2, "/api/log.php", b"msg=hello", b"log entry ->|ok|<- end");
+        let reversed_delim = mk_post(3, "/api/rev.php", b"msg=hello", b"|<- backwards ->|");
+        assert!(
+            analyze_webshells(
+                &[benign, benign_delim, reversed_delim],
+                &WebshellKeyConfig::default()
+            )
+            .is_empty()
+        );
+
+        // Real Chopper with binary RAR bytes (>0x7F) must NOT turn into UTF-8 replacement `efbfbd`.
+        let action = base64::engine::general_purpose::STANDARD.encode("system('id');");
+        let req = format!("a=@eval\x01(base64_decode($_POST[action]));&action={action}");
+        let mut resp = b"->|Rar!\x1a\x07\x01\x00\x33\x99\xaa\xbb\xcc\x0a\x01|<-".to_vec();
+        let f = analyze_webshells(
+            &[mk_post(4, "/shell.php", req.as_bytes(), &resp)],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(f.len(), 1);
+        let dec = f[0].decrypted_response.as_deref().unwrap();
+        assert!(dec.contains("application/vnd.rar"), "got {dec}");
+        assert!(dec.contains("99aabbcc"), "lost raw binary bytes: {dec}");
+        assert!(!dec.contains("efbfbd"), "replacement char leaked: {dec}");
+        resp.clear();
+    }
+
+    #[test]
+    fn xor16_rejects_all_zero_and_degenerate_payloads() {
+        let zeros = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 32]);
+        let spaces = base64::engine::general_purpose::STANDARD.encode(vec![0x20u8; 32]);
+        let const5a = base64::engine::general_purpose::STANDARD.encode(vec![0x5Au8; 32]);
+        let txns = vec![
+            mk_post(1, "/api/upload.php", zeros.as_bytes(), b""),
+            mk_post(2, "/api/upload2.php", spaces.as_bytes(), b""),
+            mk_post(3, "/api/upload3.php", const5a.as_bytes(), b""),
+        ];
+        let findings = analyze_webshells(&txns, &WebshellKeyConfig::default());
+        assert!(findings.is_empty(), "unexpected FP: {findings:?}");
+    }
+
+    #[test]
+    fn tunnels_ignore_benign_octet_stream_and_generic_cmd_connect() {
+        let mut upload = mk_post(1, "/upload.php", &[0x01, 0x02, 0x03, 0x04], b"ok");
+        upload.req_content_type = "application/octet-stream".to_string();
+        upload
+            .resp_headers
+            .push(("X-Accel-Buffering".to_string(), "no".to_string()));
+
+        let mut dev_api = HttpTransaction {
+            stream_id: 2,
+            host: "192.168.1.1".to_string(),
+            method: "GET".to_string(),
+            path: "/api/device".to_string(),
+            query: "cmd=connect&target=10.0.0.5&port=22".to_string(),
+            ..Default::default()
+        };
+        dev_api.request_frame = Some(1);
+
+        let mut bins = Vec::new();
+        for sid in 3..=5u32 {
+            let mut b = mk_post(sid, "/api/binary", &[1, 2, 3, 4], &[5, 6, 7, 8]);
+            b.req_content_type = "application/octet-stream".to_string();
+            b.content_type = "application/octet-stream".to_string();
+            bins.push(b);
+        }
+
+        let mut all = vec![upload, dev_api];
+        all.extend(bins);
+
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("fw_ws_empty_{}_{seq}.pcap", std::process::id()));
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&101u32.to_le_bytes());
+        std::fs::write(&path, &pcap).unwrap();
+        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let found = analyze_proxy_tunnels(&index, &all);
+        assert!(found.is_empty(), "unexpected tunnel FP: {found:?}");
+    }
+
+    #[test]
+    fn godzilla_and_behinder_v2_shape_heuristics_calibrated() {
+        // 16-hex + b64(normal text) + 16-hex on non-script path should NOT fire.
+        let token_resp = format!(
+            "0123456789abcdef{}fedcba9876543210",
+            base64::engine::general_purpose::STANDARD
+                .encode("hello world, this is a normal signed payload")
+        );
+        let f_tok = analyze_webshells(
+            &[mk_post(1, "/api/token", b"id=1", token_resp.as_bytes())],
+            &WebshellKeyConfig::default(),
+        );
+        assert!(f_tok.is_empty(), "unexpected Godzilla FP: {f_tok:?}");
+
+        // Behinder v2 headers only (undecryptable binary) -> Medium candidate, not High/Confirmed.
+        let mut v2 = mk_post(2, "/upload.bin", &[0x80u8; 32], b"");
+        v2.req_content_type = "application/octet-stream".to_string();
+        v2.req_headers.push((
+            "Accept".to_string(),
+            "image/gif, image/jpeg, *; q=.2".to_string(),
+        ));
+        let f_v2 = analyze_webshells(&[v2], &WebshellKeyConfig::default());
+        assert_eq!(f_v2.len(), 1);
+        assert_eq!(f_v2[0].family, WebshellFamily::Behinder);
+        assert_eq!(f_v2[0].confidence, WebshellConfidence::Medium);
+    }
+
+    #[test]
+    fn keepalive_multiple_commands_on_same_stream_are_preserved() {
+        let a1 = base64::engine::general_purpose::STANDARD.encode("system('id');");
+        let a2 = base64::engine::general_purpose::STANDARD.encode("system('whoami');");
+        let mut t1 = mk_post(
+            1,
+            "/shell.php",
+            format!("a=@eval(base64_decode($_POST[action]));&action={a1}").as_bytes(),
+            b"->|uid=0(root)|<-",
+        );
+        t1.request_frame = Some(10);
+        let mut t2 = mk_post(
+            1,
+            "/shell.php",
+            format!("a=@eval(base64_decode($_POST[action]));&action={a2}").as_bytes(),
+            b"->|root|<-",
+        );
+        t2.request_frame = Some(20);
+        let f = analyze_webshells(&[t1, t2], &WebshellKeyConfig::default());
+        assert_eq!(f.len(), 2, "expected both keep-alive commands, got {f:?}");
+        assert!(f[0].decrypted_request.as_deref().unwrap().contains("id"));
+        assert!(
+            f[1].decrypted_request
+                .as_deref()
+                .unwrap()
+                .contains("whoami")
+        );
+    }
+
+    #[test]
+    fn des_raw_8byte_and_16hex_keys_and_gunzip_corrupt_flag() {
+        let pt = b"assert|system('whoami');";
+        let mut dbuf = vec![0u8; pt.len() + 8];
+        dbuf[..pt.len()].copy_from_slice(pt);
+        let ct = DesEcbEnc::new(&(*b"01234567").into())
+            .encrypt_padded::<Pkcs7>(&mut dbuf, pt.len())
+            .unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(ct);
+
+        let cfg_raw8 = WebshellKeyConfig {
+            keys: vec!["01234567".to_string()],
+            try_defaults: false,
+            try_xor_fallback: false,
+        };
+        let f1 = analyze_webshells(&[mk_post(1, "/d.aspx", b64.as_bytes(), b"")], &cfg_raw8);
+        assert_eq!(f1.len(), 1);
+        assert_eq!(f1[0].cipher, "DES-ECB");
+        assert_eq!(f1[0].matched_key.as_deref(), Some("raw8:01234567"));
+
+        let cfg_hex8 = WebshellKeyConfig {
+            keys: vec!["3031323334353637".to_string()],
+            try_defaults: false,
+            try_xor_fallback: false,
+        };
+        let f2 = analyze_webshells(&[mk_post(2, "/d2.aspx", b64.as_bytes(), b"")], &cfg_hex8);
+        assert_eq!(f2.len(), 1);
+        assert_eq!(f2[0].cipher, "DES-ECB");
+        assert_eq!(f2[0].matched_key.as_deref(), Some("hex8:3031323334353637"));
+
+        // Excess keys capped cleanly
+        let many_keys = (0..100).map(|i| format!("k{i}")).collect();
+        let cfg_many = WebshellKeyConfig {
+            keys: many_keys,
+            try_defaults: false,
+            try_xor_fallback: false,
+        };
+        assert_eq!(build_candidate_keys(&cfg_many).len(), MAX_WEBSHELL_KEYS);
+
+        // Truncated gzip stream marked corrupt
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"hello world from gzip payload!").unwrap();
+        let mut gz_bytes = gz.finish().unwrap();
+        gz_bytes.truncate(gz_bytes.len().saturating_sub(5));
+        if let Some(res) = try_gunzip_capped(&gz_bytes) {
+            assert!(res.corrupt);
+        }
+    }
+
+    #[test]
+    fn m9_hex_hash_plaintext_and_residual_fp_regressions() {
+        // M9-01: Legitimate hex-only plaintext (e.g. MD5 hash) encrypted via AES must NOT be discarded.
+        let godzilla_key = *b"3c6e0b8a9c15224a"; // md5("key")[..16]
+        let hash_pt = b"deadbeefdeadbeefdeadbeefdeadbeef";
+        let mut gbuf = vec![0u8; hash_pt.len() + 16];
+        gbuf[..hash_pt.len()].copy_from_slice(hash_pt);
+        let gct = Aes128CbcEnc::new(&godzilla_key.into(), &godzilla_key.into())
+            .encrypt_padded::<Pkcs7>(&mut gbuf, hash_pt.len())
+            .unwrap();
+        let g_resp = format!(
+            "0123456789abcdef{}fedcba9876543210",
+            base64::engine::general_purpose::STANDARD.encode(gct)
+        );
+        let fg = analyze_webshells(
+            &[mk_post(1, "/g.php", b"pass=AAAA", g_resp.as_bytes())],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(fg.len(), 1);
+        assert_eq!(fg[0].family, WebshellFamily::Godzilla);
+        assert_eq!(fg[0].cipher, "AES-128-CBC(iv=key)");
+        assert_eq!(
+            fg[0].decrypted_response.as_deref(),
+            Some("deadbeefdeadbeefdeadbeefdeadbeef")
+        );
+
+        let behinder_key = *b"e45e329feb5d925b"; // md5("rebeyond")[..16]
+        let bct = pad_encrypt_ecb_aes(&behinder_key, hash_pt);
+        let b_req = base64::engine::general_purpose::STANDARD.encode(bct);
+        let fb = analyze_webshells(
+            &[mk_post(2, "/shell.php", b_req.as_bytes(), b"")],
+            &WebshellKeyConfig::default(),
+        );
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].family, WebshellFamily::Behinder);
+        assert_eq!(fb[0].cipher, "AES-128-ECB");
+        assert_eq!(
+            fb[0].decrypted_request.as_deref(),
+            Some("deadbeefdeadbeefdeadbeefdeadbeef")
+        );
+
+        // M9-02: Benign `action=<base64("admin_login")>` + `X@Y` must NOT trigger Chopper.
+        let benign_action = base64::engine::general_purpose::STANDARD.encode("admin_login");
+        let benign_chop = mk_post(
+            3,
+            "/api/form.php",
+            format!("action={benign_action}&user=alice").as_bytes(),
+            b"Contact X@Y support.",
+        );
+        assert!(analyze_webshells(&[benign_chop], &WebshellKeyConfig::default()).is_empty());
+
+        // M9-03: Benign chunked upload + X-Accel (resp not octet-stream) & search Referer `?q=suo5`
+        let mut chunked_up = mk_post(4, "/upload/file", &[1, 2, 3, 4], b"ok");
+        chunked_up.req_content_type = "application/octet-stream".to_string();
+        chunked_up
+            .req_headers
+            .push(("Transfer-Encoding".to_string(), "chunked".to_string()));
+        chunked_up
+            .resp_headers
+            .push(("X-Accel-Buffering".to_string(), "no".to_string()));
+
+        let mut search_ref = mk_post(5, "/upload/file", &[1, 2, 3, 4], b"ok");
+        search_ref.req_content_type = "application/octet-stream".to_string();
+        search_ref.req_headers.push((
+            "Referer".to_string(),
+            "https://intranet.example/search?q=suo5".to_string(),
+        ));
+
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("fw_ws_m9_{}_{seq}.pcap", std::process::id()));
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&101u32.to_le_bytes());
+        std::fs::write(&path, &pcap).unwrap();
+        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let tf = analyze_proxy_tunnels(&index, &[chunked_up, search_ref]);
+        assert!(tf.is_empty(), "unexpected suo5 FP: {tf:?}");
+    }
+}

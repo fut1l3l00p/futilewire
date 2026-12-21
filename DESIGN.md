@@ -197,6 +197,6 @@ futilewire/
 | **M1a** | Workspace 骨架（4 crate 双二进制）、紧凑索引 + 稀疏元数据、有界 IP/TCP/UDP 重组、`pcap-parser` + 轻量 `btsnoop` 读取、三栏 GUI（中文字体）、基础过滤、`tshark` 动态 `-G fields` 探测 | 流畅打开并过滤数百 MB–数 GB 样本且内存有界；无 `tshark` 零报错降级；4.x/5.x 字段探测准确 |
 | **M1b** | HTTP 路径树（藏 404）、防伪装静态资源折叠、书签/批注、全局线索检索、HTTP/FTP/SMTP 文件提取 + `infer`/`aho-corasick` 图种初筛与只读隔离 | 隐藏全 404 且豁免伪装静态资源；准确检出伪造后缀与 JPG/PNG 夹带 ZIP/PHP 并安全隔离（不写入原包目录） |
 | **M2a** | `zstd`/`encoding_rs`、自动递归 + 手动解码链（后台异步 + 限额控制）、Web 全位置剥壳归一化 + 10 类告警矩阵、SQL 盲注、DNS/ICMP 隐蔽信道、USB HID 分端点键鼠还原与抽稀轨迹画布 | 已完成并通过多轮审计修复与自动化回归测试（`decode` / `web-audit` / `ctf` CLI 与桌面工作台） |
-| **M2b** | Webshell / 代理隧道识别解密（菜刀/蚁剑/冰蝎 v2–v4/哥斯拉/魔改高熵/`suo5`/`reGeorg`/FRP/SOCKS/Chisel/Cobalt Strike） | 主流 Webshell 与代理隧道样本可准确识别与解密 |
+| **M2b** | Webshell / 代理隧道识别解密（菜刀/蚁剑/冰蝎 v2–v4/哥斯拉/魔改高熵/`suo5`/`reGeorg`/FRP/SOCKS/Chisel/Cobalt Strike） | 已完成核心模块、CLI `webshell` 与 GUI 子标签页，完成第九次审计修复、回归测试及本地菜刀/蚁剑/冰蝎/魔改样本实测 |
 | **M3** | 端点风险仪表盘、改进版心跳周期（相对抖动率 + 脉冲图）、扫描与异常外联、攻击线（双向跳转 + MD/JSON 导出）、启用 `yara-x` feature | 混合背景流量中失陷主机与慢周期/抖动 C2 靠前；攻击线可跳回原会话；`yara-x` 无 `protoc` 编译通过并命中规则 |
 | **M4** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌）、蓝牙（BLE ATT / OBEX / RFCOMM / 广播 / `btsnoop`）、`futilewire-cli` 4 子命令、双平台发布构建与回归测试 | 无线样本准确导出 `.hc22000` 并解密回灌；BLE/OBEX 正常；双二进制便携可用且无 `tshark` 优雅降级 |

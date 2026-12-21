@@ -3,8 +3,9 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    CaptureIndex, DnsCovertChannel, IcmpCovertResult, Severity, SqlBlindResult, UsbHidResult,
-    WebFinding, WebVulnCategory,
+    CaptureIndex, DnsCovertChannel, IcmpCovertResult, MAX_TUNNEL_FINDINGS, MAX_WEBSHELL_FINDINGS,
+    MAX_WEBSHELL_KEYS, Severity, SqlBlindResult, TunnelFinding, UsbHidResult, WebFinding,
+    WebVulnCategory, WebshellConfidence, WebshellFinding,
 };
 
 use crate::theme::ThemeTokens;
@@ -12,6 +13,7 @@ use crate::theme::ThemeTokens;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AnalysisSubTab {
     WebAudit,
+    Webshell,
     SqlBlind,
     Covert,
     UsbHid,
@@ -21,6 +23,10 @@ pub enum AnalysisAction {
     FollowStream(u32),
     JumpPacket(u32),
     Rescan,
+    RescanWebshell {
+        keys: Vec<String>,
+        try_defaults: bool,
+    },
     SendToDecode(String),
 }
 
@@ -33,6 +39,9 @@ pub struct AnalysisUiState {
     pub category_filter: Option<WebVulnCategory>,
     pub search_text: String,
     pub selected_finding_idx: Option<usize>,
+    pub webshell_keys_input: String,
+    pub webshell_no_defaults: bool,
+    pub selected_webshell_idx: Option<usize>,
     pub mouse_zoom: f32,
     pub mouse_only_left_click: bool,
     pub mouse_endpoint_filter: Option<u16>,
@@ -53,6 +62,9 @@ impl Default for AnalysisUiState {
             category_filter: None,
             search_text: String::new(),
             selected_finding_idx: None,
+            webshell_keys_input: String::new(),
+            webshell_no_defaults: false,
+            selected_webshell_idx: None,
             mouse_zoom: 1.0,
             mouse_only_left_click: false,
             mouse_endpoint_filter: None,
@@ -101,11 +113,15 @@ pub fn show_analysis_view(
     t: &ThemeTokens,
     cap: &CaptureIndex,
     web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    tunnel_findings: &[TunnelFinding],
     sql_blinds: &[SqlBlindResult],
     dns_coverts: &[DnsCovertChannel],
     icmp_coverts: &[IcmpCovertResult],
     usb_hid: &UsbHidResult,
     scanning: bool,
+    webshell_rescanning: bool,
+    webshell_status_msg: Option<&(String, bool)>,
     state: &mut AnalysisUiState,
 ) -> Option<AnalysisAction> {
     let mut action = None;
@@ -116,6 +132,15 @@ pub fn show_analysis_view(
                 &mut state.sub_tab,
                 AnalysisSubTab::WebAudit,
                 format!("Web 攻击告警 ({})", web_findings.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                AnalysisSubTab::Webshell,
+                format!(
+                    "Webshell 与隧道 ({}/{})",
+                    webshell_findings.len(),
+                    tunnel_findings.len()
+                ),
             );
             ui.selectable_value(
                 &mut state.sub_tab,
@@ -153,6 +178,19 @@ pub fn show_analysis_view(
         AnalysisSubTab::WebAudit => {
             action = show_web_audit_tab(ui, t, cap, web_findings, state).or(action);
         }
+        AnalysisSubTab::Webshell => {
+            action = show_webshell_tab(
+                ui,
+                t,
+                cap,
+                webshell_findings,
+                tunnel_findings,
+                webshell_rescanning,
+                webshell_status_msg,
+                state,
+            )
+            .or(action);
+        }
         AnalysisSubTab::SqlBlind => {
             action = show_sql_blind_tab(ui, t, sql_blinds).or(action);
         }
@@ -163,6 +201,288 @@ pub fn show_analysis_view(
             show_usb_hid_tab(ui, t, usb_hid, state);
         }
     }
+
+    action
+}
+
+fn confidence_color(t: &ThemeTokens, c: WebshellConfidence) -> Color32 {
+    match c {
+        WebshellConfidence::Confirmed => t.err,
+        WebshellConfidence::High => t.warn,
+        WebshellConfidence::Medium => t.primary,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_webshell_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    cap: &CaptureIndex,
+    webshells: &[WebshellFinding],
+    tunnels: &[TunnelFinding],
+    rescanning: bool,
+    status_msg: Option<&(String, bool)>,
+    state: &mut AnalysisUiState,
+) -> Option<AnalysisAction> {
+    let mut action = None;
+
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("自定义密钥/密码：")
+                    .size(11.5)
+                    .color(t.text_secondary),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.webshell_keys_input)
+                    .desired_width(260.0)
+                    .hint_text("逗号分隔：密码 / 8或16B ASCII / 16或32-hex"),
+            );
+            ui.checkbox(&mut state.webshell_no_defaults, "仅自定义密钥");
+            if rescanning {
+                ui.spinner();
+                ui.label(RichText::new("解密中...").small().color(t.warn));
+            } else if ui.small_button("重新解密").clicked() {
+                let keys = state
+                    .webshell_keys_input
+                    .split([',', ';', ' '])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                action = Some(AnalysisAction::RescanWebshell {
+                    keys,
+                    try_defaults: !state.webshell_no_defaults,
+                });
+            }
+            if let Some((msg, is_err)) = status_msg {
+                ui.label(
+                    RichText::new(msg)
+                        .size(10.8)
+                        .color(if *is_err { t.err } else { t.ok }),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "最多 {MAX_WEBSHELL_KEYS} 个密钥；默认尝试 rebeyond/pass/key 及 AES/SM4/DES/XOR-16"
+                    ))
+                    .size(10.8)
+                    .color(t.text_muted),
+                );
+            }
+        });
+    });
+
+    ui.add_space(8.0);
+
+    ScrollArea::vertical()
+        .id_salt("webshell_tab_scroll")
+        .show(ui, |ui| {
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("Webshell 识别与解密 ({})", webshells.len()))
+                        .strong()
+                        .size(13.0)
+                        .color(t.text_primary),
+                );
+                if webshells.len() >= MAX_WEBSHELL_FINDINGS {
+                    ui.label(
+                        RichText::new(format!(
+                            "提示：已达核心扫描上限 {MAX_WEBSHELL_FINDINGS} 条，后续事务未继续扫描。"
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                if webshells.len() > MAX_COVERT_RENDER_ROWS {
+                    ui.label(
+                        RichText::new(format!(
+                            "界面仅渲染前 {MAX_COVERT_RENDER_ROWS} / {} 条，完整结果请使用 CLI `webshell`。",
+                            webshells.len()
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                if webshells.is_empty() {
+                    ui.label(
+                        RichText::new("未发现菜刀/蚁剑/冰蝎/哥斯拉/魔改 Webshell 流量特征。")
+                            .color(t.text_muted),
+                    );
+                } else {
+                    for (idx, w) in webshells.iter().take(MAX_COVERT_RENDER_ROWS).enumerate() {
+                        let selected = state.selected_webshell_idx == Some(idx);
+                        let header_color = confidence_color(t, w.confidence);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(format!("[{}] {}", w.confidence.label(), w.variant))
+                                        .strong()
+                                        .color(header_color),
+                                )
+                                .clicked()
+                            {
+                                state.selected_webshell_idx = if selected { None } else { Some(idx) };
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "流 #{} · {} {}{} · 加密 {} · 熵 {:.2}/{:.2}",
+                                    format_stream_ord(cap, w.stream_id),
+                                    w.method,
+                                    w.host,
+                                    w.path,
+                                    w.cipher,
+                                    w.entropy_req,
+                                    w.entropy_resp
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(t.text_secondary),
+                            );
+                            if w.truncated {
+                                ui.label(RichText::new("截断").small().color(t.warn));
+                            }
+                            if let Some(ref k) = w.matched_key {
+                                ui.label(
+                                    RichText::new(format!("密钥: {k}"))
+                                        .monospace()
+                                        .size(10.8)
+                                        .color(t.ok),
+                                );
+                            }
+                            if ui.small_button("追踪流").clicked() {
+                                action = Some(AnalysisAction::FollowStream(w.stream_id));
+                            }
+                            if let Some(f) = w.frame_number
+                                && ui.small_button(format!("跳至包 #{f}")).clicked()
+                            {
+                                action = Some(AnalysisAction::JumpPacket(f.saturating_sub(1)));
+                            }
+                            if ui.small_button("请求→解码台").clicked() {
+                                let payload = w
+                                    .decrypted_request
+                                    .clone()
+                                    .unwrap_or_else(|| w.request_preview.clone());
+                                action = Some(AnalysisAction::SendToDecode(payload));
+                            }
+                            if (w.decrypted_response.is_some() || !w.response_preview.is_empty())
+                                && ui.small_button("响应→解码台").clicked()
+                            {
+                                let payload = w
+                                    .decrypted_response
+                                    .clone()
+                                    .unwrap_or_else(|| w.response_preview.clone());
+                                action = Some(AnalysisAction::SendToDecode(payload));
+                            }
+                        });
+                        if !w.indicators.is_empty() {
+                            ui.label(
+                                RichText::new(format!("证据：{}", w.indicators.join("；")))
+                                    .size(10.8)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        if selected || webshells.len() <= 8 {
+                            if let Some(ref dr) = w.decrypted_request {
+                                ui.label(
+                                    RichText::new(format!("解密请求：{dr}"))
+                                        .monospace()
+                                        .size(10.8)
+                                        .color(t.text_primary),
+                                );
+                            }
+                            if let Some(ref ds) = w.decrypted_response {
+                                ui.label(
+                                    RichText::new(format!("解密响应：{ds}"))
+                                        .monospace()
+                                        .size(10.8)
+                                        .color(t.ok),
+                                );
+                            }
+                        }
+                        ui.separator();
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("代理隧道识别 ({})", tunnels.len()))
+                        .strong()
+                        .size(13.0)
+                        .color(t.text_primary),
+                );
+                if tunnels.len() >= MAX_TUNNEL_FINDINGS {
+                    ui.label(
+                        RichText::new(format!(
+                            "提示：代理隧道命中已达上限 {MAX_TUNNEL_FINDINGS} 条。"
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                if tunnels.len() > MAX_COVERT_RENDER_ROWS {
+                    ui.label(
+                        RichText::new(format!(
+                            "界面仅渲染前 {MAX_COVERT_RENDER_ROWS} / {} 条。",
+                            tunnels.len()
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                if tunnels.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "未发现 suo5 / reGeorg / Neo-reGeorg / SOCKS / FRP / Chisel / CS 特征。",
+                        )
+                        .color(t.text_muted),
+                    );
+                } else {
+                    for tn in tunnels.iter().take(MAX_COVERT_RENDER_ROWS) {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {}",
+                                    tn.confidence.label(),
+                                    tn.kind.label()
+                                ))
+                                .strong()
+                                .color(confidence_color(t, tn.confidence)),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "流 #{} · {}",
+                                    format_stream_ord(cap, tn.stream_id),
+                                    tn.endpoint
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(t.text_secondary),
+                            );
+                            if ui.small_button("追踪流").clicked() {
+                                action = Some(AnalysisAction::FollowStream(tn.stream_id));
+                            }
+                            if let Some(f) = tn.frame_number
+                                && ui.small_button(format!("跳至包 #{f}")).clicked()
+                            {
+                                action = Some(AnalysisAction::JumpPacket(f.saturating_sub(1)));
+                            }
+                        });
+                        if !tn.indicators.is_empty() {
+                            ui.label(
+                                RichText::new(format!("证据：{}", tn.indicators.join("；")))
+                                    .size(10.8)
+                                    .color(t.text_muted),
+                            );
+                        }
+                        ui.separator();
+                    }
+                }
+            });
+        });
 
     action
 }

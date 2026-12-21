@@ -47,6 +47,7 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe decode [input] [--chain url,b64,gzip] [--auto] [--max-depth 8] [--max-ratio 100] [--json]
 .\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 500] [--json]
 .\target\release\futilewire-cli.exe ctf <path-to-capture.pcap> --mode sqli|icmp|dns|usb [--full] [-o <out-bin> [--index N]] [--json]
+.\target\release\futilewire-cli.exe webshell <path-to-capture.pcap> [--key <pass-or-hex>]... [--no-defaults] [--tunnels-only] [--limit 200] [--json]
 ```
 
 ## 安全默认值
@@ -59,6 +60,7 @@ cargo test --workspace
 
 - **M1a / M1b（已完成并完成审计修复）**：紧凑流式索引、有界分片/TCP 生命周期流重组、双层 Wireshark 过滤（零 I/O 快路径 + 裸协议名 `tshark` 兜底）、HTTP/FTP/SMTP 文件提取与图种/夹带初筛、HTTP 路径树、全局线索检索（`--decoded` 支持 URL/Base64/Hex，覆盖 HTTP URL/头/正文与非 HTTP 流有界正文）、书签与三主题桌面 GUI；CLI `storyline` 当前为预览摘要占位（总览统计 + 默认线索）。
 - **M2a（已完成并完成第七次审计修复）**：`zstd`/`encoding_rs` 支撑、多层解码工作台（17 种算子、6 组预设、自动递归与手动链、后台异步执行与限额控制、单步有界输出分配与跨抓包取消失效）、Web 全位置剥壳归一化与 10 类告警矩阵（含 `--`/`#` 注释剥离与 PostgreSQL `#>`/`#>>`/`#-`/按位异或保留、单层路径穿越、HTML 注释敏感线索与精准 multipart 去重）、CTF 专项（SQL 布尔/时间盲注、DNS 仅查询隐蔽信道与备选解码、ICMP 分向/多主机分离隐蔽信道与预算耗尽空候选过滤、USB HID 分端点键鼠还原与多端点交错抽稀轨迹画布）。
-- **M2b → M4（规划中）**：Webshell 与代理隧道识别解密（菜刀/蚁剑/冰蝎/哥斯拉/魔改/`suo5`/`reGeorg`/CS）/ 心跳周期 / 完整因果攻击线 / `yara-x` / WiFi & 蓝牙专项。
+- **M2b（已完成并完成第九次审计修复与本地样本实测）**：纯 Rust 密码学依赖（`aes` / `des` / `sm4` / `ecb` / `cbc` / `cipher`），覆盖一句话/Dropper、菜刀（含 `\x01` 混淆、有序 `->|...|<-` 原始字节二进制/文本分隔与请求侧联合判定）、蚁剑（URL 编码/随机前缀 Base64 JSP `0xCAFEBABE`/字节安全十六进制包裹响应）、冰蝎（v2 候选头、v3/v4 AES-ECB/CBC/SM4-ECB/DES-ECB/强特征 XOR-16 及 JSON 信封解包；AES/SM4/DES 保留合法纯十六进制哈希明文）、哥斯拉（16-hex 包络 + AES-CBC/ECB/XOR-16 + gzip 截断标记 + JSON 特征）、魔改高熵 Webshell（含 `eval(base64_decode(strrev(urldecode(...))))` 自动脱壳），以及多信号代理隧道识别（`suo5`、`reGeorg`/`Neo-reGeorg`、`SOCKS4/5`、`FRP`、`Chisel`、`Cobalt Strike` 启发式）；支持 keep-alive 多命令保留、8/16 字节原始密钥与 16/32-hex 密钥（上限 64 个）；GUI `Webshell 与隧道` 子页支持“仅自定义密钥”、代际/取消重解密、扫描异常捕获、侧栏徽标汇总、200 行渲染限流与请求/响应一键送入解码台。
+- **M3 → M4（规划中）**：端点风险仪表盘、改进版心跳周期、完整因果攻击线 / `yara-x` / WiFi & 蓝牙专项。
 
 完整设计与阶段规划见 [DESIGN.md](DESIGN.md)。

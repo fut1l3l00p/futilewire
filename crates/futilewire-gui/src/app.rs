@@ -11,12 +11,14 @@ use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact, FilterError,
     HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, NO_STREAM, PacketDetail,
-    ReassemblyConfig, SqlBlindResult, StreamPayload, UsbHidResult, WebFinding,
-    analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable, analyze_sql_blind_cancellable,
-    analyze_usb_hid_cancellable, audit_http_transactions_cancellable, auto_decode_cancellable,
-    build_http_path_tree, decode_stream_segments_cancellable, extract_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues_cancellable, index_capture,
-    proto, run_decode_chain_cancellable, search_clues_cancellable,
+    ReassemblyConfig, SqlBlindResult, StreamPayload, TunnelFinding, UsbHidResult, WebFinding,
+    WebshellFinding, WebshellKeyConfig, analyze_dns_covert_cancellable,
+    analyze_icmp_covert_cancellable, analyze_proxy_tunnels_cancellable,
+    analyze_sql_blind_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
+    audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
+    decode_stream_segments_cancellable, extract_artifacts, extract_http_transactions,
+    filter_packets, find_default_clues_cancellable, index_capture, proto,
+    run_decode_chain_cancellable, search_clues_cancellable,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
@@ -86,10 +88,22 @@ enum WorkerEvent {
         artifacts: Vec<ExtractedArtifact>,
         clues: Vec<ClueHit>,
         web_findings: Vec<WebFinding>,
+        webshell_findings: Vec<WebshellFinding>,
+        tunnel_findings: Vec<TunnelFinding>,
         sql_blinds: Vec<SqlBlindResult>,
         dns_coverts: Vec<DnsCovertChannel>,
         icmp_coverts: Vec<IcmpCovertResult>,
         usb_hid: Box<UsbHidResult>,
+    },
+    WorkbenchScanFailed {
+        capture_gen: u64,
+        scan_gen: u64,
+        message: String,
+    },
+    WebshellRescanDone {
+        capture_gen: u64,
+        rescan_gen: u64,
+        result: Result<Vec<WebshellFinding>, String>,
     },
     CluesDone {
         capture_gen: u64,
@@ -154,6 +168,10 @@ pub struct FutilewireApp {
     clues_gen: u64,
     decode_gen: u64,
     decode_cancel: Option<Arc<AtomicBool>>,
+    webshell_rescan_gen: u64,
+    webshell_rescan_cancel: Option<Arc<AtomicBool>>,
+    webshell_rescanning: bool,
+    webshell_status_msg: Option<(String, bool)>,
 
     // Auto-hide hover sidebar state (smooth animated drawer + optional pin)
     sidebar_pinned: bool,
@@ -196,6 +214,8 @@ pub struct FutilewireApp {
     artifacts: Vec<ExtractedArtifact>,
     clues: Vec<ClueHit>,
     web_findings: Vec<WebFinding>,
+    webshell_findings: Vec<WebshellFinding>,
+    tunnel_findings: Vec<TunnelFinding>,
     sql_blinds: Vec<SqlBlindResult>,
     dns_coverts: Vec<DnsCovertChannel>,
     icmp_coverts: Vec<IcmpCovertResult>,
@@ -255,6 +275,10 @@ impl FutilewireApp {
             clues_gen: 0,
             decode_gen: 0,
             decode_cancel: None,
+            webshell_rescan_gen: 0,
+            webshell_rescan_cancel: None,
+            webshell_rescanning: false,
+            webshell_status_msg: None,
             sidebar_hover_open: false,
             active_tab: ActiveTab::Overview,
             capture: None,
@@ -281,6 +305,8 @@ impl FutilewireApp {
             artifacts: Vec::new(),
             clues: Vec::new(),
             web_findings: Vec::new(),
+            webshell_findings: Vec::new(),
+            tunnel_findings: Vec::new(),
             sql_blinds: Vec::new(),
             dns_coverts: Vec::new(),
             icmp_coverts: Vec::new(),
@@ -336,10 +362,16 @@ impl FutilewireApp {
         if let Some(flag) = self.clues_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        if let Some(flag) = self.webshell_rescan_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.workbench_scanning_gen = None;
         self.clues_searching = false;
         self.clues_gen = self.clues_gen.wrapping_add(1);
+        self.webshell_rescanning = false;
+        self.webshell_rescan_gen = self.webshell_rescan_gen.wrapping_add(1);
+        self.webshell_status_msg = None;
     }
 
     fn spawn_workbench_scan(&mut self) {
@@ -361,86 +393,157 @@ impl FutilewireApp {
         self.workbench_scanning_gen = Some(capture_gen);
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let paths = build_http_path_tree(&txns);
-            let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let clues = find_default_clues_cancellable(&cap, &txns, 300, Some(&cancel));
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let (web_findings, sql_blinds) = if txns.is_empty() {
-                (Vec::new(), Vec::new())
-            } else {
-                let wf = audit_http_transactions_cancellable(&txns, 500, Some(&cancel));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
                 if cancel.load(Ordering::Relaxed) {
-                    return;
+                    return None;
                 }
-                let sb = analyze_sql_blind_cancellable(&cap, &txns, Some(&cancel));
-                (wf, sb)
-            };
+                let paths = build_http_path_tree(&txns);
+                let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let clues = find_default_clues_cancellable(&cap, &txns, 300, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (web_findings, sql_blinds) = if txns.is_empty() {
+                    (Vec::new(), Vec::new())
+                } else {
+                    let wf = audit_http_transactions_cancellable(&txns, 500, Some(&cancel));
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let sb = analyze_sql_blind_cancellable(&cap, &txns, Some(&cancel));
+                    (wf, sb)
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let webshell_findings = if txns.is_empty() {
+                    Vec::new()
+                } else {
+                    analyze_webshells_cancellable(
+                        &txns,
+                        &WebshellKeyConfig::default(),
+                        Some(&cancel),
+                    )
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let tunnel_findings = analyze_proxy_tunnels_cancellable(&cap, &txns, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut has_dns = false;
+                let mut has_icmp = false;
+                let mut has_usb = false;
+                for rec in &cap.packets {
+                    if rec.proto_flags & proto::DNS != 0 {
+                        has_dns = true;
+                    }
+                    if rec.proto_flags & proto::ICMP != 0 {
+                        has_icmp = true;
+                    }
+                    if matches!(rec.link_type, 189 | 220 | 249) {
+                        has_usb = true;
+                    }
+                    if has_dns && has_icmp && has_usb {
+                        break;
+                    }
+                }
+                let dns_coverts = if has_dns {
+                    analyze_dns_covert_cancellable(&cap, Some(&cancel))
+                } else {
+                    Vec::new()
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let icmp_coverts = if has_icmp {
+                    analyze_icmp_covert_cancellable(&cap, Some(&cancel))
+                } else {
+                    Vec::new()
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let usb_hid = if has_usb {
+                    analyze_usb_hid_cancellable(&cap, Some(&cancel))
+                } else {
+                    UsbHidResult::default()
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                Some(WorkerEvent::WorkbenchScanDone {
+                    capture_gen,
+                    scan_gen,
+                    clues_gen,
+                    txns,
+                    paths,
+                    artifacts,
+                    clues,
+                    web_findings,
+                    webshell_findings,
+                    tunnel_findings,
+                    sql_blinds,
+                    dns_coverts,
+                    icmp_coverts,
+                    usb_hid: Box::new(usb_hid),
+                })
+            }));
+            match outcome {
+                Ok(Some(ev)) => {
+                    let _ = tx.send(ev);
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = tx.send(WorkerEvent::WorkbenchScanFailed {
+                        capture_gen,
+                        scan_gen,
+                        message: "后台自动扫描发生内部异常，请重新尝试或反馈样本特征".to_string(),
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_webshell_rescan(&mut self, keys: Vec<String>, try_defaults: bool) {
+        if self.capture.is_none() || self.http_txns.is_empty() {
+            self.webshell_status_msg = Some(("当前抓包无 HTTP 事务，无法重解密".to_string(), true));
+            return;
+        }
+        if let Some(prev) = self.webshell_rescan_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.webshell_rescan_cancel = Some(cancel.clone());
+        self.webshell_rescan_gen = self.webshell_rescan_gen.wrapping_add(1);
+        let rescan_gen = self.webshell_rescan_gen;
+        let capture_gen = self.capture_gen;
+        let txns = self.http_txns.clone();
+        let tx = self.tx.clone();
+        self.webshell_rescanning = true;
+        self.webshell_status_msg = Some(("正在重解密...".to_string(), false));
+        let cfg = WebshellKeyConfig {
+            keys,
+            try_defaults,
+            try_xor_fallback: true,
+        };
+        thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyze_webshells_cancellable(&txns, &cfg, Some(&cancel))
+            }));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let mut has_dns = false;
-            let mut has_icmp = false;
-            let mut has_usb = false;
-            for rec in &cap.packets {
-                if rec.proto_flags & proto::DNS != 0 {
-                    has_dns = true;
-                }
-                if rec.proto_flags & proto::ICMP != 0 {
-                    has_icmp = true;
-                }
-                if matches!(rec.link_type, 189 | 220 | 249) {
-                    has_usb = true;
-                }
-                if has_dns && has_icmp && has_usb {
-                    break;
-                }
-            }
-            let dns_coverts = if has_dns {
-                analyze_dns_covert_cancellable(&cap, Some(&cancel))
-            } else {
-                Vec::new()
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let icmp_coverts = if has_icmp {
-                analyze_icmp_covert_cancellable(&cap, Some(&cancel))
-            } else {
-                Vec::new()
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let usb_hid = if has_usb {
-                analyze_usb_hid_cancellable(&cap, Some(&cancel))
-            } else {
-                UsbHidResult::default()
-            };
-            if cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            let _ = tx.send(WorkerEvent::WorkbenchScanDone {
+            let result = outcome.map_err(|_| "Webshell 重解密发生内部异常".to_string());
+            let _ = tx.send(WorkerEvent::WebshellRescanDone {
                 capture_gen,
-                scan_gen,
-                clues_gen,
-                txns,
-                paths,
-                artifacts,
-                clues,
-                web_findings,
-                sql_blinds,
-                dns_coverts,
-                icmp_coverts,
-                usb_hid: Box::new(usb_hid),
+                rescan_gen,
+                result,
             });
         });
     }
@@ -741,12 +844,15 @@ impl FutilewireApp {
                             self.artifacts.clear();
                             self.clues.clear();
                             self.web_findings.clear();
+                            self.webshell_findings.clear();
+                            self.tunnel_findings.clear();
                             self.sql_blinds.clear();
                             self.dns_coverts.clear();
                             self.icmp_coverts.clear();
                             self.usb_hid = UsbHidResult::default();
                             self.analysis_ui.reset_caches();
                             self.analysis_ui.selected_finding_idx = None;
+                            self.analysis_ui.selected_webshell_idx = None;
                             self.workbench_ui.selected_artifact_idx = None;
                             self.workbench_ui.bookmarks.clear();
                             self.workbench_scanning_gen = None;
@@ -774,6 +880,8 @@ impl FutilewireApp {
                     artifacts,
                     clues,
                     web_findings,
+                    webshell_findings,
+                    tunnel_findings,
                     sql_blinds,
                     dns_coverts,
                     icmp_coverts,
@@ -788,6 +896,8 @@ impl FutilewireApp {
                     self.http_paths = paths;
                     self.artifacts = artifacts;
                     self.web_findings = web_findings;
+                    self.webshell_findings = webshell_findings;
+                    self.tunnel_findings = tunnel_findings;
                     self.sql_blinds = sql_blinds;
                     self.dns_coverts = dns_coverts;
                     self.icmp_coverts = icmp_coverts;
@@ -796,6 +906,43 @@ impl FutilewireApp {
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::WorkbenchScanFailed {
+                    capture_gen,
+                    scan_gen,
+                    message,
+                } => {
+                    if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
+                        continue;
+                    }
+                    self.workbench_scanning_gen = None;
+                    self.scan_cancel = None;
+                    self.error_banner = Some(message);
+                    ctx.request_repaint();
+                }
+                WorkerEvent::WebshellRescanDone {
+                    capture_gen,
+                    rescan_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || rescan_gen != self.webshell_rescan_gen {
+                        continue;
+                    }
+                    self.webshell_rescanning = false;
+                    self.webshell_rescan_cancel = None;
+                    match result {
+                        Ok(findings) => {
+                            let n = findings.len();
+                            self.webshell_findings = findings;
+                            self.analysis_ui.selected_webshell_idx = None;
+                            self.webshell_status_msg =
+                                Some((format!("重解密完成：{n} 条 Webshell"), false));
+                        }
+                        Err(e) => {
+                            self.webshell_status_msg = Some((e, true));
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1246,6 +1393,8 @@ impl FutilewireApp {
         }
 
         let alert_total = self.web_findings.len()
+            + self.webshell_findings.len()
+            + self.tunnel_findings.len()
             + self.sql_blinds.len()
             + self.dns_coverts.len()
             + self.icmp_coverts.len();
@@ -3047,11 +3196,15 @@ impl eframe::App for FutilewireApp {
                         &t,
                         &cap,
                         &self.web_findings,
+                        &self.webshell_findings,
+                        &self.tunnel_findings,
                         &self.sql_blinds,
                         &self.dns_coverts,
                         &self.icmp_coverts,
                         &self.usb_hid,
                         scanning,
+                        self.webshell_rescanning,
+                        self.webshell_status_msg.as_ref(),
                         &mut self.analysis_ui,
                     );
                     if let Some(a) = act {
@@ -3062,6 +3215,9 @@ impl eframe::App for FutilewireApp {
                                 self.select_packet(pkt_idx);
                             }
                             AnalysisAction::Rescan => self.spawn_workbench_scan(),
+                            AnalysisAction::RescanWebshell { keys, try_defaults } => {
+                                self.spawn_webshell_rescan(keys, try_defaults);
+                            }
                             AnalysisAction::SendToDecode(raw) => {
                                 self.decode_ui.input_text = raw;
                                 self.active_tab = ActiveTab::Decode;

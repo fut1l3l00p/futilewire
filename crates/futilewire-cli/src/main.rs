@@ -3,11 +3,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, ClueHit, DecodeLimits, DecodeOp, FilterError, ReassemblyConfig,
-    analyze_dns_covert, analyze_icmp_covert, analyze_sql_blind, analyze_usb_hid,
-    audit_http_transactions, auto_decode, carve_polyglot_children_with_base_id, export_artifact,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
-    index_capture, run_decode_chain, search_clues,
+    CaptureStats, ClueHit, DecodeLimits, DecodeOp, FilterError, MAX_TUNNEL_FINDINGS,
+    MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, ReassemblyConfig,
+    WebshellKeyConfig, analyze_dns_covert, analyze_icmp_covert, analyze_proxy_tunnels,
+    analyze_sql_blind, analyze_usb_hid, analyze_webshells, audit_http_transactions, auto_decode,
+    carve_polyglot_children_with_base_id, export_artifact, extract_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues, index_capture, run_decode_chain,
+    search_clues,
 };
 use futilewire_tshark::TsharkBridge;
 use serde::Serialize;
@@ -151,6 +153,26 @@ enum Commands {
         /// 与 `-o` 搭配使用，指定要导出的候选索引（0-based，默认 0）
         #[arg(long, default_value_t = 0)]
         index: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// Webshell（菜刀/蚁剑/冰蝎/哥斯拉/魔改）与代理隧道识别解密
+    Webshell {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 自定义密码或 8/16 字节原始 ASCII、16/32-hex 密钥（可重复传入，最多 64 个）
+        #[arg(long = "key")]
+        keys: Vec<String>,
+        /// 禁用内置默认密钥尝试（仅使用 `--key` 指定密钥）
+        #[arg(long)]
+        no_defaults: bool,
+        /// 仅输出代理隧道检测结果
+        #[arg(long)]
+        tunnels_only: bool,
+        /// 每类最多输出条数
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
         /// 以 JSON 格式输出
         #[arg(long)]
         json: bool,
@@ -1028,6 +1050,137 @@ fn run() -> Result<(), String> {
                     }
                 }
                 _ => unreachable!(),
+            }
+        }
+        Commands::Webshell {
+            file,
+            keys,
+            no_defaults,
+            tunnels_only,
+            limit,
+            json,
+        } => {
+            if keys.len() > MAX_WEBSHELL_KEYS {
+                eprintln!(
+                    "警告：自定义密钥数量 ({}) 超过上限 {MAX_WEBSHELL_KEYS}，仅使用前 {MAX_WEBSHELL_KEYS} 个",
+                    keys.len()
+                );
+            }
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let mut webshells = if tunnels_only {
+                Vec::new()
+            } else {
+                let cfg = WebshellKeyConfig {
+                    keys,
+                    try_defaults: !no_defaults,
+                    try_xor_fallback: true,
+                };
+                analyze_webshells(&txns, &cfg)
+            };
+            let mut tunnels = analyze_proxy_tunnels(&index, &txns);
+            let webshells_total = webshells.len();
+            let tunnels_total = tunnels.len();
+            let core_webshells_capped = webshells_total >= MAX_WEBSHELL_FINDINGS;
+            let core_tunnels_capped = tunnels_total >= MAX_TUNNEL_FINDINGS;
+            let core_streams_capped = index.streams.len() > MAX_TUNNEL_STREAMS;
+            let truncated = webshells_total > limit || tunnels_total > limit;
+            webshells.truncate(limit);
+            tunnels.truncate(limit);
+            if core_webshells_capped {
+                eprintln!(
+                    "提示：Webshell 命中达到核心上限阈值 {MAX_WEBSHELL_FINDINGS}（可能存在后续未扫描事务）"
+                );
+            }
+            if core_tunnels_capped {
+                eprintln!(
+                    "提示：代理隧道命中达到核心上限阈值 {MAX_TUNNEL_FINDINGS}（可能存在后续未扫描记录）"
+                );
+            }
+            if core_streams_capped {
+                eprintln!(
+                    "警告：总流数 ({}) 超过隧道扫描上限 {MAX_TUNNEL_STREAMS}，仅扫描前 {MAX_TUNNEL_STREAMS} 条流",
+                    index.streams.len()
+                );
+            }
+            if truncated {
+                eprintln!(
+                    "提示：按 --limit {limit} 截断输出（原始 Webshell={webshells_total}，隧道={tunnels_total}）"
+                );
+            }
+            if json {
+                let payload = serde_json::json!({
+                    "webshells": webshells,
+                    "tunnels": tunnels,
+                    "webshells_total": webshells_total,
+                    "tunnels_total": tunnels_total,
+                    "truncated": truncated,
+                    "core_webshells_capped": core_webshells_capped,
+                    "core_tunnels_capped": core_tunnels_capped,
+                    "core_streams_capped": core_streams_capped,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                if !tunnels_only {
+                    if webshells_total > webshells.len() {
+                        println!(
+                            "检测到 {webshells_total} 条 Webshell 记录（显示前 {} 条）：",
+                            webshells.len()
+                        );
+                    } else {
+                        println!("检测到 {} 条 Webshell 记录：", webshells.len());
+                    }
+                    for w in &webshells {
+                        println!(
+                            "  [{} | {}] 流 #{} 帧 {:?} | {} {}{} | 加密={} 密钥={:?}",
+                            w.confidence.label(),
+                            w.variant,
+                            w.stream_id,
+                            w.frame_number,
+                            w.method,
+                            w.host,
+                            w.path,
+                            w.cipher,
+                            w.matched_key
+                        );
+                        if !w.indicators.is_empty() {
+                            println!("      证据：{}", w.indicators.join("；"));
+                        }
+                        if let Some(ref dr) = w.decrypted_request {
+                            let s: String = dr.chars().take(180).collect();
+                            println!("      解密请求：{s}");
+                        }
+                        if let Some(ref ds) = w.decrypted_response {
+                            let s: String = ds.chars().take(180).collect();
+                            println!("      解密响应：{s}");
+                        }
+                    }
+                }
+                if tunnels_total > tunnels.len() {
+                    println!(
+                        "检测到 {tunnels_total} 条代理隧道记录（显示前 {} 条）：",
+                        tunnels.len()
+                    );
+                } else {
+                    println!("检测到 {} 条代理隧道记录：", tunnels.len());
+                }
+                for tn in &tunnels {
+                    println!(
+                        "  [{} | {}] 流 #{} 帧 {:?} | {}",
+                        tn.confidence.label(),
+                        tn.kind.label(),
+                        tn.stream_id,
+                        tn.frame_number,
+                        tn.endpoint
+                    );
+                    if !tn.indicators.is_empty() {
+                        println!("      证据：{}", tn.indicators.join("；"));
+                    }
+                }
             }
         }
     }

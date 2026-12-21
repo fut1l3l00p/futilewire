@@ -1390,15 +1390,10 @@ mod tests {
     use crate::model::{CaptureFormat, CaptureStats, NO_STREAM, PacketRecord};
 
     fn mk_raw_index(link_type: u16, flags: u16, pkts: Vec<Vec<u8>>) -> CaptureIndex {
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir();
-        let path = dir.join(format!(
-            "fw_ctf_test_{}_{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let path = dir.join(format!("fw_ctf_test_{}_{seq}.bin", std::process::id()));
         let mut buf = Vec::new();
         let mut records = Vec::new();
         for (i, p) in pkts.iter().enumerate() {
