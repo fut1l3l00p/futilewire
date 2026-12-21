@@ -24,7 +24,7 @@ futilewire/
 
 ## 环境要求与快速启动
 
-- Rust `>= 1.96`（推荐最新稳定版）
+- Rust `>= 1.96`（推荐最新稳定版；`zstd` 经 `zstd-sys` 编译本地 C 代码，从源码构建需本机 C 编译器工具链）
 - 可选：`tshark`（`>= 3.4`，支持 4.x / 5.x；未安装时自动优雅降级）
 
 ```powershell
@@ -44,6 +44,9 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name]
 .\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r "flag\\{[^}]+\\}"] [--decoded]
 .\target\release\futilewire-cli.exe storyline <path-to-capture.pcap> [--format md|json] [-o <out-file>]
+.\target\release\futilewire-cli.exe decode [input] [--chain url,b64,gzip] [--auto] [--max-depth 8] [--max-ratio 100] [--json]
+.\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 500] [--json]
+.\target\release\futilewire-cli.exe ctf <path-to-capture.pcap> --mode sqli|icmp|dns|usb [--full] [-o <out-bin> [--index N]] [--json]
 ```
 
 ## 安全默认值
@@ -55,6 +58,7 @@ cargo test --workspace
 ## 当前进度
 
 - **M1a / M1b（已完成并完成审计修复）**：紧凑流式索引、有界分片/TCP 生命周期流重组、双层 Wireshark 过滤（零 I/O 快路径 + 裸协议名 `tshark` 兜底）、HTTP/FTP/SMTP 文件提取与图种/夹带初筛、HTTP 路径树、全局线索检索（`--decoded` 支持 URL/Base64/Hex，覆盖 HTTP URL/头/正文与非 HTTP 流有界正文）、书签与三主题桌面 GUI；CLI `storyline` 当前为预览摘要占位（总览统计 + 默认线索）。
-- **M2 → M4（规划中）**：解码工作台 / Web 剥壳 / Webshell / SQL 盲注 / 隐蔽信道 / USB HID / 心跳周期 / 完整因果攻击线 / `yara-x` / WiFi & 蓝牙专项。
+- **M2a（已完成并完成第七次审计修复）**：`zstd`/`encoding_rs` 支撑、多层解码工作台（17 种算子、6 组预设、自动递归与手动链、后台异步执行与限额控制、单步有界输出分配与跨抓包取消失效）、Web 全位置剥壳归一化与 10 类告警矩阵（含 `--`/`#` 注释剥离与 PostgreSQL `#>`/`#>>`/`#-`/按位异或保留、单层路径穿越、HTML 注释敏感线索与精准 multipart 去重）、CTF 专项（SQL 布尔/时间盲注、DNS 仅查询隐蔽信道与备选解码、ICMP 分向/多主机分离隐蔽信道与预算耗尽空候选过滤、USB HID 分端点键鼠还原与多端点交错抽稀轨迹画布）。
+- **M2b → M4（规划中）**：Webshell 与代理隧道识别解密（菜刀/蚁剑/冰蝎/哥斯拉/魔改/`suo5`/`reGeorg`/CS）/ 心跳周期 / 完整因果攻击线 / `yara-x` / WiFi & 蓝牙专项。
 
 完整设计与阶段规划见 [DESIGN.md](DESIGN.md)。

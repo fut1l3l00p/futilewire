@@ -41,6 +41,8 @@ pub enum CoreError {
     OutOfBounds(usize),
     /// A filter operation failed.
     Filter(FilterError),
+    /// An invalid CLI or API argument was provided.
+    InvalidArgument(String),
 }
 
 impl fmt::Display for CoreError {
@@ -51,6 +53,7 @@ impl fmt::Display for CoreError {
             Self::Malformed(msg) => write!(f, "抓包数据损坏：{msg}"),
             Self::OutOfBounds(idx) => write!(f, "索引越界：{idx}"),
             Self::Filter(err) => write!(f, "过滤错误：{err}"),
+            Self::InvalidArgument(msg) => write!(f, "参数错误：{msg}"),
         }
     }
 }

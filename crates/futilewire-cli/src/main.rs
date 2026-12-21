@@ -3,9 +3,11 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, ClueHit, FilterError, ReassemblyConfig, carve_polyglot_children_with_base_id,
-    export_artifact, extract_artifacts, extract_http_transactions, filter_packets,
-    find_default_clues, index_capture, search_clues,
+    CaptureStats, ClueHit, DecodeLimits, DecodeOp, FilterError, ReassemblyConfig,
+    analyze_dns_covert, analyze_icmp_covert, analyze_sql_blind, analyze_usb_hid,
+    audit_http_transactions, auto_decode, carve_polyglot_children_with_base_id, export_artifact,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
+    index_capture, run_decode_chain, search_clues,
 };
 use futilewire_tshark::TsharkBridge;
 use serde::Serialize;
@@ -98,6 +100,60 @@ enum Commands {
         /// 将报告写入指定文件（默认输出到标准输出）
         #[arg(short, long)]
         out: Option<PathBuf>,
+    },
+    /// 执行自动递归或手动链式多层解码（如 --chain url,b64,gzip）
+    Decode {
+        /// 待解码文本（省略则从标准输入读取，上限 64 MB）
+        input: Option<String>,
+        /// 手动解码链（逗号分隔：url/html/unicode/b64/base32/hex/gzip/deflate/br/zstd/rot13/reverse/xor:0x42/xorkey:k/gbk/sqlcomment/ws）
+        #[arg(long, conflicts_with = "auto")]
+        chain: Option<String>,
+        /// 自动递归解码（未指定 --chain 时默认开启）
+        #[arg(long, conflicts_with = "chain")]
+        auto: bool,
+        /// 自动递归最大深度（默认 8）
+        #[arg(long)]
+        max_depth: Option<usize>,
+        /// 最大膨胀倍率（默认 100）
+        #[arg(long)]
+        max_ratio: Option<usize>,
+        /// 单步输出字节上限（默认 16777216）
+        #[arg(long)]
+        max_step_bytes: Option<usize>,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// Web 全位置剥壳归一化与漏洞矩阵检测（SQLi/RCE/SSTI/XSS/SSRF/XXE/LFI/上传/反序列化）
+    WebAudit {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 最多输出告警条数
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// CTF 专项还原：SQL 盲注、ICMP/DNS 隐蔽信道、USB 键鼠
+    Ctf {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 分析模式：sqli | icmp | dns | usb
+        #[arg(long, value_parser = ["sqli", "icmp", "dns", "usb"])]
+        mode: String,
+        /// 输出完整载荷（针对 dns/icmp，默认仅预览）
+        #[arg(long)]
+        full: bool,
+        /// 将隐蔽信道的完整载荷字节写入文件（仅 icmp/dns，严禁写入抓包所在目录树）
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// 与 `-o` 搭配使用，指定要导出的候选索引（0-based，默认 0）
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -579,6 +635,399 @@ fn run() -> Result<(), String> {
                 println!("已写入攻击线报告：{}", out.display());
             } else {
                 println!("{rendered}");
+            }
+        }
+        Commands::Decode {
+            input,
+            chain,
+            auto,
+            max_depth,
+            max_ratio,
+            max_step_bytes,
+            json,
+        } => {
+            use std::io::Read as _;
+            const MAX_DECODE_STDIN_BYTES: u64 = 64 * 1024 * 1024;
+            let bytes = if let Some(text) = input {
+                text.into_bytes()
+            } else {
+                let mut buf = Vec::new();
+                std::io::stdin()
+                    .take(MAX_DECODE_STDIN_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("读取标准输入失败：{e}"))?;
+                if (buf.len() as u64) > MAX_DECODE_STDIN_BYTES {
+                    return Err(format!(
+                        "标准输入超过上限 {} MB，已拒绝读取",
+                        MAX_DECODE_STDIN_BYTES / (1024 * 1024)
+                    ));
+                }
+                while matches!(buf.last(), Some(b'\r' | b'\n')) {
+                    buf.pop();
+                }
+                buf
+            };
+            let mut limits = DecodeLimits::default();
+            if let Some(d) = max_depth {
+                limits.max_depth = d.clamp(1, 32);
+            }
+            if let Some(r) = max_ratio {
+                limits.max_expansion_ratio = r.clamp(1, 10_000);
+            }
+            if let Some(s) = max_step_bytes {
+                limits.max_step_bytes = s.clamp(1024, 64 * 1024 * 1024);
+            }
+            let res = if let Some(spec) = chain
+                && !auto
+            {
+                let mut ops = Vec::new();
+                for part in spec.split(',') {
+                    if !part.trim().is_empty() {
+                        ops.push(DecodeOp::from_cli_name(part).map_err(|e| e.to_string())?);
+                    }
+                }
+                run_decode_chain(&bytes, &ops, &limits).map_err(|e| e.to_string())?
+            } else {
+                auto_decode(&bytes, &limits)
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                for s in &res.steps {
+                    println!(
+                        "  [{}] {} ({} -> {} B)",
+                        s.step_index, s.op, s.input_len, s.output_len
+                    );
+                }
+                if let Some(reason) = &res.stopped_reason {
+                    println!("提示：{reason}");
+                }
+                println!("{}", res.final_text);
+            }
+        }
+        Commands::WebAudit { file, limit, json } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let findings = audit_http_transactions(&txns, limit);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&findings).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("共命中 {} 条 Web 告警：", findings.len());
+                for f in findings {
+                    let ord = index
+                        .proto_stream_ord_for(f.stream_id)
+                        .unwrap_or(f.stream_id);
+                    println!(
+                        "  [{}] {} | 流 #{} 帧 {:?} | {} | {} | 链={:?} | {}",
+                        f.severity.label(),
+                        f.category.label(),
+                        ord,
+                        f.frame_number,
+                        f.location,
+                        f.rule,
+                        f.decode_chain,
+                        f.decoded_excerpt
+                    );
+                }
+            }
+        }
+        Commands::Ctf {
+            file,
+            mode,
+            full,
+            out,
+            index: export_index,
+            json,
+        } => {
+            if matches!(mode.as_str(), "sqli" | "usb") && (full || out.is_some()) {
+                return Err(format!(
+                    "参数错误：模式 '{mode}' 不支持 --full 或 -o/--out（仅 icmp/dns 支持）"
+                ));
+            }
+            if export_index != 0 && out.is_none() {
+                return Err("参数错误：--index 仅在与 -o/--out 搭配导出时使用".to_string());
+            }
+            let bytes_to_hex = |data: &[u8]| -> String {
+                let mut s = String::with_capacity(data.len() * 2);
+                for b in data {
+                    use std::fmt::Write as _;
+                    let _ = write!(s, "{b:02x}");
+                }
+                s
+            };
+            let format_full_body = |data: &[u8]| -> String {
+                if let Ok(s) = std::str::from_utf8(data) {
+                    let printable = s
+                        .chars()
+                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                        .count();
+                    let total = s.chars().count();
+                    if total == 0 || printable * 20 >= total * 17 {
+                        return s.to_string();
+                    }
+                }
+                format!("[hex] {}", bytes_to_hex(data))
+            };
+
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            match mode.as_str() {
+                "sqli" => {
+                    let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+                    let res = analyze_sql_blind(&index, &txns);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!("检测到 {} 组 SQL 盲注序列：", res.len());
+                        for r in res {
+                            println!(
+                                "  [{}] {} {} {} | 探针={} | {} | 还原={}",
+                                r.kind,
+                                r.method,
+                                r.host,
+                                r.path,
+                                r.probe_count,
+                                r.true_baseline,
+                                r.recovered
+                            );
+                        }
+                    }
+                }
+                "icmp" => {
+                    let res = analyze_icmp_covert(&index);
+                    if let Some(out_path) = out {
+                        let Some(target) = res.get(export_index) else {
+                            return Err(format!(
+                                "未找到索引为 {export_index} 的 ICMP 隐蔽信道候选（共 {} 条）",
+                                res.len()
+                            ));
+                        };
+                        let target_dir = out_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        ensure_output_outside_capture_tree(&file, target_dir)?;
+                        std::fs::write(&out_path, &target.decoded_bytes)
+                            .map_err(|e| format!("写入载荷失败 {}：{e}", out_path.display()))?;
+                        if target.payload_truncated {
+                            eprintln!(
+                                "警告：该候选载荷因预算限制已截断（写出 {} 字节）",
+                                target.decoded_bytes.len()
+                            );
+                        }
+                        if json {
+                            let summary = serde_json::json!({
+                                "mode": "icmp",
+                                "index": export_index,
+                                "candidate_mode": target.mode,
+                                "bytes": target.decoded_bytes.len(),
+                                "payload_truncated": target.payload_truncated,
+                                "exported_path": out_path.display().to_string(),
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                            );
+                        } else {
+                            println!(
+                                "已导出 ICMP 载荷（索引={export_index}，模式={}，{} 字节）到 {}",
+                                target.mode,
+                                target.decoded_bytes.len(),
+                                out_path.display()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if json {
+                        if full {
+                            let mut vals = Vec::with_capacity(res.len());
+                            for r in &res {
+                                let mut v = serde_json::to_value(r).map_err(|e| e.to_string())?;
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert(
+                                        "payload_hex".to_string(),
+                                        serde_json::Value::String(bytes_to_hex(&r.decoded_bytes)),
+                                    );
+                                }
+                                vals.push(v);
+                            }
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&vals).map_err(|e| e.to_string())?
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                            );
+                        }
+                    } else {
+                        println!("ICMP 隐蔽信道候选 {} 条：", res.len());
+                        for (i, r) in res.iter().enumerate() {
+                            let trunc_tag = if r.payload_truncated {
+                                " [已截断]"
+                            } else {
+                                ""
+                            };
+                            let body = if full {
+                                format_full_body(&r.decoded_bytes)
+                            } else {
+                                r.decoded_preview.clone()
+                            };
+                            println!(
+                                "  #{i} [{}] 包={} 编码={} {} B MIME={:?}{trunc_tag} | {}",
+                                r.mode,
+                                r.packet_count,
+                                r.encoding_guess,
+                                r.raw_len,
+                                r.detected_mime,
+                                body
+                            );
+                            if !r.alt_candidates.is_empty() {
+                                println!("      备选解码：{}", r.alt_candidates.join(" | "));
+                            }
+                        }
+                    }
+                }
+                "dns" => {
+                    let res = analyze_dns_covert(&index);
+                    if let Some(out_path) = out {
+                        let Some(target) = res.get(export_index) else {
+                            return Err(format!(
+                                "未找到索引为 {export_index} 的 DNS 隐蔽信道候选（共 {} 条）",
+                                res.len()
+                            ));
+                        };
+                        let target_dir = out_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        ensure_output_outside_capture_tree(&file, target_dir)?;
+                        std::fs::write(&out_path, &target.raw_bytes)
+                            .map_err(|e| format!("写入载荷失败 {}：{e}", out_path.display()))?;
+                        if target.payload_truncated {
+                            eprintln!(
+                                "警告：该候选载荷因预算限制已截断（写出 {} 字节）",
+                                target.raw_bytes.len()
+                            );
+                        }
+                        if json {
+                            let summary = serde_json::json!({
+                                "mode": "dns",
+                                "index": export_index,
+                                "base_domain": target.base_domain,
+                                "bytes": target.raw_bytes.len(),
+                                "payload_truncated": target.payload_truncated,
+                                "exported_path": out_path.display().to_string(),
+                            });
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                            );
+                        } else {
+                            println!(
+                                "已导出 DNS 拼接载荷（索引={export_index}，域名={}，{} 字节）到 {}",
+                                target.base_domain,
+                                target.raw_bytes.len(),
+                                out_path.display()
+                            );
+                        }
+                        return Ok(());
+                    }
+                    if json {
+                        if full {
+                            let mut vals = Vec::with_capacity(res.len());
+                            for r in &res {
+                                let mut v = serde_json::to_value(r).map_err(|e| e.to_string())?;
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert(
+                                        "payload_hex".to_string(),
+                                        serde_json::Value::String(bytes_to_hex(&r.raw_bytes)),
+                                    );
+                                }
+                                vals.push(v);
+                            }
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&vals).map_err(|e| e.to_string())?
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                            );
+                        }
+                    } else {
+                        println!("DNS 隐蔽信道候选 {} 条：", res.len());
+                        for (i, r) in res.iter().enumerate() {
+                            let trunc_tag = if r.payload_truncated {
+                                " [已截断]"
+                            } else {
+                                ""
+                            };
+                            let body = if full {
+                                format_full_body(&r.raw_bytes)
+                            } else {
+                                r.decoded_preview.clone()
+                            };
+                            println!(
+                                "  #{i} [{}] 查询={} 唯一={} 熵={:.2} 编码={}{trunc_tag} | {}",
+                                r.base_domain,
+                                r.query_count,
+                                r.unique_labels,
+                                r.avg_entropy,
+                                r.encoding_guess,
+                                body
+                            );
+                            if !r.alt_candidates.is_empty() {
+                                println!("      备选解码：{}", r.alt_candidates.join(" | "));
+                            }
+                        }
+                    }
+                }
+                "usb" => {
+                    let res = analyze_usb_hid(&index);
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                        );
+                    } else {
+                        println!(
+                            "USB HID 报告：总={} 键盘={} 鼠标点={}",
+                            res.hid_packet_count,
+                            res.keyboard_raw_reports,
+                            res.mouse_points.len()
+                        );
+                        if res.endpoints_truncated {
+                            eprintln!("警告：USB HID 端点数达到上限，部分新端点未登记");
+                        }
+                        if !res.keyboard_text.is_empty() {
+                            println!("键盘文本：{}", res.keyboard_text);
+                        }
+                        if !res.mouse_points.is_empty() {
+                            println!(
+                                "鼠标范围：X=[{}, {}] Y=[{}, {}]（鼠标端点 {} 个）",
+                                res.mouse_min_x,
+                                res.mouse_max_x,
+                                res.mouse_min_y,
+                                res.mouse_max_y,
+                                res.mouse_endpoints.len()
+                            );
+                        }
+                    }
+                }
+                _ => unreachable!(),
             }
         }
     }

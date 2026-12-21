@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
+mod analysis_ui;
 mod app;
+mod decode_ui;
 mod fonts;
 mod hex;
 mod icons;

@@ -9,13 +9,19 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    CaptureIndex, ClueHit, ExtractedArtifact, FilterError, HttpPathNode, HttpTransaction,
-    IndexProgress, NO_STREAM, PacketDetail, ReassemblyConfig, StreamPayload, build_http_path_tree,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues_cancellable,
-    index_capture, search_clues_cancellable,
+    CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact, FilterError,
+    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, NO_STREAM, PacketDetail,
+    ReassemblyConfig, SqlBlindResult, StreamPayload, UsbHidResult, WebFinding,
+    analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable, analyze_sql_blind_cancellable,
+    analyze_usb_hid_cancellable, audit_http_transactions_cancellable, auto_decode_cancellable,
+    build_http_path_tree, decode_stream_segments_cancellable, extract_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues_cancellable, index_capture,
+    proto, run_decode_chain_cancellable, search_clues_cancellable,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
+use crate::analysis_ui::{AnalysisAction, AnalysisUiState, show_analysis_view};
+use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
 use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
@@ -30,6 +36,8 @@ enum ActiveTab {
     Packets,
     Stream,
     Workbench,
+    Decode,
+    Analysis,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,11 +79,17 @@ enum WorkerEvent {
     },
     WorkbenchScanDone {
         capture_gen: u64,
+        scan_gen: u64,
         clues_gen: u64,
         txns: Vec<HttpTransaction>,
         paths: Vec<HttpPathNode>,
         artifacts: Vec<ExtractedArtifact>,
         clues: Vec<ClueHit>,
+        web_findings: Vec<WebFinding>,
+        sql_blinds: Vec<SqlBlindResult>,
+        dns_coverts: Vec<DnsCovertChannel>,
+        icmp_coverts: Vec<IcmpCovertResult>,
+        usb_hid: Box<UsbHidResult>,
     },
     CluesDone {
         capture_gen: u64,
@@ -104,6 +118,18 @@ enum WorkerEvent {
         stream_gen: u64,
         result: Result<(Arc<StreamPayload>, Vec<String>), String>,
     },
+    DecodeDone {
+        capture_gen: u64,
+        decode_gen: u64,
+        label: &'static str,
+        result: Result<DecodeResult, String>,
+    },
+    DecodeStreamDone {
+        capture_gen: u64,
+        decode_gen: u64,
+        stream_id: u32,
+        results: Vec<(bool, DecodeResult)>,
+    },
     TsharkDetected(TsharkBridge),
 }
 
@@ -123,8 +149,11 @@ pub struct FutilewireApp {
 
     // Monotonic generation counters to prevent stale async event races (H-01)
     capture_gen: u64,
+    scan_gen: u64,
     filter_gen: u64,
     clues_gen: u64,
+    decode_gen: u64,
+    decode_cancel: Option<Arc<AtomicBool>>,
 
     // Auto-hide hover sidebar state (smooth animated drawer + optional pin)
     sidebar_pinned: bool,
@@ -166,6 +195,13 @@ pub struct FutilewireApp {
     http_paths: Vec<HttpPathNode>,
     artifacts: Vec<ExtractedArtifact>,
     clues: Vec<ClueHit>,
+    web_findings: Vec<WebFinding>,
+    sql_blinds: Vec<SqlBlindResult>,
+    dns_coverts: Vec<DnsCovertChannel>,
+    icmp_coverts: Vec<IcmpCovertResult>,
+    usb_hid: UsbHidResult,
+    decode_ui: DecodeUiState,
+    analysis_ui: AnalysisUiState,
     workbench_scanning_gen: Option<u64>,
     scan_cancel: Option<Arc<AtomicBool>>,
     clues_searching: bool,
@@ -214,8 +250,11 @@ impl FutilewireApp {
             tshark_path_input,
             show_tshark_window: false,
             capture_gen: 0,
+            scan_gen: 0,
             filter_gen: 0,
             clues_gen: 0,
+            decode_gen: 0,
+            decode_cancel: None,
             sidebar_hover_open: false,
             active_tab: ActiveTab::Overview,
             capture: None,
@@ -241,6 +280,13 @@ impl FutilewireApp {
             http_paths: Vec::new(),
             artifacts: Vec::new(),
             clues: Vec::new(),
+            web_findings: Vec::new(),
+            sql_blinds: Vec::new(),
+            dns_coverts: Vec::new(),
+            icmp_coverts: Vec::new(),
+            usb_hid: UsbHidResult::default(),
+            decode_ui: DecodeUiState::default(),
+            analysis_ui: AnalysisUiState::default(),
             workbench_scanning_gen: None,
             scan_cancel: None,
             clues_searching: false,
@@ -271,6 +317,18 @@ impl FutilewireApp {
         }
     }
 
+    fn cancel_decode_task(&mut self, clear_stream_previews: bool) {
+        if let Some(flag) = self.decode_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.decode_gen = self.decode_gen.wrapping_add(1);
+        self.decode_ui.running = false;
+        if clear_stream_previews {
+            self.decode_ui.stream_previews.clear();
+            self.decode_ui.status_msg = None;
+        }
+    }
+
     fn cancel_workbench_tasks(&mut self) {
         if let Some(flag) = self.scan_cancel.take() {
             flag.store(true, Ordering::Relaxed);
@@ -278,6 +336,7 @@ impl FutilewireApp {
         if let Some(flag) = self.clues_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        self.scan_gen = self.scan_gen.wrapping_add(1);
         self.workbench_scanning_gen = None;
         self.clues_searching = false;
         self.clues_gen = self.clues_gen.wrapping_add(1);
@@ -295,6 +354,8 @@ impl FutilewireApp {
         if let Some(prev) = self.scan_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        let scan_gen = self.scan_gen;
         let cancel = Arc::new(AtomicBool::new(false));
         self.scan_cancel = Some(cancel.clone());
         self.workbench_scanning_gen = Some(capture_gen);
@@ -313,13 +374,73 @@ impl FutilewireApp {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
+            let (web_findings, sql_blinds) = if txns.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                let wf = audit_http_transactions_cancellable(&txns, 500, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let sb = analyze_sql_blind_cancellable(&cap, &txns, Some(&cancel));
+                (wf, sb)
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut has_dns = false;
+            let mut has_icmp = false;
+            let mut has_usb = false;
+            for rec in &cap.packets {
+                if rec.proto_flags & proto::DNS != 0 {
+                    has_dns = true;
+                }
+                if rec.proto_flags & proto::ICMP != 0 {
+                    has_icmp = true;
+                }
+                if matches!(rec.link_type, 189 | 220 | 249) {
+                    has_usb = true;
+                }
+                if has_dns && has_icmp && has_usb {
+                    break;
+                }
+            }
+            let dns_coverts = if has_dns {
+                analyze_dns_covert_cancellable(&cap, Some(&cancel))
+            } else {
+                Vec::new()
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let icmp_coverts = if has_icmp {
+                analyze_icmp_covert_cancellable(&cap, Some(&cancel))
+            } else {
+                Vec::new()
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let usb_hid = if has_usb {
+                analyze_usb_hid_cancellable(&cap, Some(&cancel))
+            } else {
+                UsbHidResult::default()
+            };
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::WorkbenchScanDone {
                 capture_gen,
+                scan_gen,
                 clues_gen,
                 txns,
                 paths,
                 artifacts,
                 clues,
+                web_findings,
+                sql_blinds,
+                dns_coverts,
+                icmp_coverts,
+                usb_hid: Box::new(usb_hid),
             });
         });
     }
@@ -407,6 +528,7 @@ impl FutilewireApp {
 
     fn open_capture(&mut self, path: PathBuf) {
         self.cancel_workbench_tasks();
+        self.cancel_decode_task(true);
         self.capture_gen = self.capture_gen.wrapping_add(1);
         let capture_gen = self.capture_gen;
         self.filter_gen = self.filter_gen.wrapping_add(1);
@@ -618,6 +740,13 @@ impl FutilewireApp {
                             self.http_paths.clear();
                             self.artifacts.clear();
                             self.clues.clear();
+                            self.web_findings.clear();
+                            self.sql_blinds.clear();
+                            self.dns_coverts.clear();
+                            self.icmp_coverts.clear();
+                            self.usb_hid = UsbHidResult::default();
+                            self.analysis_ui.reset_caches();
+                            self.analysis_ui.selected_finding_idx = None;
                             self.workbench_ui.selected_artifact_idx = None;
                             self.workbench_ui.bookmarks.clear();
                             self.workbench_scanning_gen = None;
@@ -638,22 +767,32 @@ impl FutilewireApp {
                 }
                 WorkerEvent::WorkbenchScanDone {
                     capture_gen,
+                    scan_gen,
                     clues_gen,
                     txns,
                     paths,
                     artifacts,
                     clues,
+                    web_findings,
+                    sql_blinds,
+                    dns_coverts,
+                    icmp_coverts,
+                    usb_hid,
                 } => {
-                    if capture_gen != self.capture_gen {
+                    if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
                         continue;
                     }
-                    if self.workbench_scanning_gen == Some(capture_gen) {
-                        self.workbench_scanning_gen = None;
-                        self.scan_cancel = None;
-                    }
+                    self.workbench_scanning_gen = None;
+                    self.scan_cancel = None;
                     self.http_txns = Arc::new(txns);
                     self.http_paths = paths;
                     self.artifacts = artifacts;
+                    self.web_findings = web_findings;
+                    self.sql_blinds = sql_blinds;
+                    self.dns_coverts = dns_coverts;
+                    self.icmp_coverts = icmp_coverts;
+                    self.usb_hid = *usb_hid;
+                    self.analysis_ui.reset_caches();
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
@@ -808,6 +947,42 @@ impl FutilewireApp {
                             self.stream_error = Some(err);
                         }
                     }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::DecodeDone {
+                    capture_gen,
+                    decode_gen,
+                    label,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || decode_gen != self.decode_gen {
+                        continue;
+                    }
+                    match result {
+                        Ok(res) => self.decode_ui.set_single_result(res, label),
+                        Err(e) => {
+                            self.decode_ui.running = false;
+                            self.decode_ui.status_msg = Some((format!("解码失败：{e}"), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::DecodeStreamDone {
+                    capture_gen,
+                    decode_gen,
+                    stream_id,
+                    results,
+                } => {
+                    if capture_gen != self.capture_gen
+                        || decode_gen != self.decode_gen
+                        || self
+                            .active_stream
+                            .as_ref()
+                            .is_none_or(|s| s.stream_id != stream_id)
+                    {
+                        continue;
+                    }
+                    self.decode_ui.set_stream_results(stream_id, results);
                     ctx.request_repaint();
                 }
                 WorkerEvent::TsharkDetected(bridge) => {
@@ -1055,19 +1230,49 @@ impl FutilewireApp {
             }
         }
 
-        ui.add_space(16.0);
-        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
-        ui.add_space(4.0);
-
-        Self::nav_item(
+        if Self::nav_item(
             ui,
             &t,
             IconKind::Decode,
             "解码工作台",
-            Some("M2"),
-            false,
-            false,
-        );
+            None,
+            self.active_tab == ActiveTab::Decode,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Decode;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+
+        let alert_total = self.web_findings.len()
+            + self.sql_blinds.len()
+            + self.dns_coverts.len()
+            + self.icmp_coverts.len();
+        let alert_badge = if alert_total > 0 {
+            Some(format!("{alert_total}"))
+        } else {
+            None
+        };
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Search,
+            "检测与专项",
+            alert_badge.as_deref(),
+            self.active_tab == ActiveTab::Analysis,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Analysis;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+
+        ui.add_space(16.0);
+        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
+        ui.add_space(4.0);
+
         Self::nav_item(
             ui,
             &t,
@@ -2503,6 +2708,13 @@ impl FutilewireApp {
                     ui.separator();
                     ui.selectable_value(&mut self.stream_mode, StreamViewMode::Text, "文本视图");
                     ui.selectable_value(&mut self.stream_mode, StreamViewMode::Hex, "Hex 视图");
+                    if self.active_stream.is_some()
+                        && ui.small_button("送入解码台").clicked()
+                        && let Some(first_text) = self.cached_stream_texts.first()
+                    {
+                        self.decode_ui.input_text = first_text.clone();
+                        self.active_tab = ActiveTab::Decode;
+                    }
 
                     if let Some(s) = &self.active_stream
                         && s.truncated
@@ -2720,6 +2932,143 @@ impl eframe::App for FutilewireApp {
                 ActiveTab::Packets => self.show_packets_view(ui),
                 ActiveTab::Stream => self.show_stream_view(ui),
                 ActiveTab::Workbench => self.show_workbench_view(ui),
+                ActiveTab::Decode => {
+                    let t = self.tokens;
+                    let active_stream = self.active_stream.clone();
+                    if let Some(action) =
+                        show_decode_view(ui, &t, &mut self.decode_ui, active_stream.as_deref())
+                    {
+                        match action {
+                            DecodeAction::RunSingle {
+                                input,
+                                ops,
+                                auto,
+                                limits,
+                            } => {
+                                if let Some(prev) = self.decode_cancel.take() {
+                                    prev.store(true, Ordering::Relaxed);
+                                }
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                self.decode_cancel = Some(cancel.clone());
+                                self.decode_gen = self.decode_gen.wrapping_add(1);
+                                let capture_gen = self.capture_gen;
+                                let decode_gen = self.decode_gen;
+                                self.decode_ui.running = true;
+                                self.decode_ui.status_msg =
+                                    Some(("正在后台解码...".to_string(), false));
+                                let tx = self.tx.clone();
+                                thread::spawn(move || {
+                                    let (label, result) = if auto {
+                                        (
+                                            "自动递归完成",
+                                            Ok(auto_decode_cancellable(
+                                                &input,
+                                                &limits,
+                                                Some(&cancel),
+                                            )),
+                                        )
+                                    } else {
+                                        (
+                                            "链式解码完成",
+                                            run_decode_chain_cancellable(
+                                                &input,
+                                                &ops,
+                                                &limits,
+                                                Some(&cancel),
+                                            )
+                                            .map_err(|e| e.to_string()),
+                                        )
+                                    };
+                                    if cancel.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    let _ = tx.send(WorkerEvent::DecodeDone {
+                                        capture_gen,
+                                        decode_gen,
+                                        label,
+                                        result,
+                                    });
+                                });
+                            }
+                            DecodeAction::RunStream { ops, auto, limits } => {
+                                if let Some(stream) = active_stream {
+                                    if let Some(prev) = self.decode_cancel.take() {
+                                        prev.store(true, Ordering::Relaxed);
+                                    }
+                                    let cancel = Arc::new(AtomicBool::new(false));
+                                    self.decode_cancel = Some(cancel.clone());
+                                    self.decode_gen = self.decode_gen.wrapping_add(1);
+                                    let capture_gen = self.capture_gen;
+                                    let decode_gen = self.decode_gen;
+                                    self.decode_ui.running = true;
+                                    self.decode_ui.status_msg = Some((
+                                        format!("正在批量解码流 #{}...", stream.stream_id),
+                                        false,
+                                    ));
+                                    let tx = self.tx.clone();
+                                    thread::spawn(move || {
+                                        let use_ops: &[futilewire_core::DecodeOp] =
+                                            if auto { &[] } else { &ops };
+                                        let results = decode_stream_segments_cancellable(
+                                            &stream.segments,
+                                            use_ops,
+                                            &limits,
+                                            Some(&cancel),
+                                        );
+                                        if cancel.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let _ = tx.send(WorkerEvent::DecodeStreamDone {
+                                            capture_gen,
+                                            decode_gen,
+                                            stream_id: stream.stream_id,
+                                            results,
+                                        });
+                                    });
+                                }
+                            }
+                            DecodeAction::Cancel => {
+                                self.cancel_decode_task(false);
+                                self.decode_ui.status_msg =
+                                    Some(("已取消当前解码任务".to_string(), false));
+                            }
+                        }
+                    }
+                }
+                ActiveTab::Analysis => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    let act = show_analysis_view(
+                        ui,
+                        &t,
+                        &cap,
+                        &self.web_findings,
+                        &self.sql_blinds,
+                        &self.dns_coverts,
+                        &self.icmp_coverts,
+                        &self.usb_hid,
+                        scanning,
+                        &mut self.analysis_ui,
+                    );
+                    if let Some(a) = act {
+                        match a {
+                            AnalysisAction::FollowStream(sid) => self.open_stream(sid),
+                            AnalysisAction::JumpPacket(pkt_idx) => {
+                                self.active_tab = ActiveTab::Packets;
+                                self.select_packet(pkt_idx);
+                            }
+                            AnalysisAction::Rescan => self.spawn_workbench_scan(),
+                            AnalysisAction::SendToDecode(raw) => {
+                                self.decode_ui.input_text = raw;
+                                self.active_tab = ActiveTab::Decode;
+                            }
+                        }
+                    }
+                }
             });
 
         if !self.sidebar_pinned {

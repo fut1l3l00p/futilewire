@@ -1,5 +1,7 @@
 //! Headless pure-Rust offline packet indexing, reassembly, and filtering core.
 
+pub mod ctf;
+pub mod decode;
 pub mod error;
 pub mod extract;
 pub mod filter;
@@ -9,7 +11,23 @@ pub mod protocols;
 pub mod reader;
 pub mod reassembly;
 pub mod search;
+pub mod web_audit;
 
+pub use ctf::{
+    DnsCovertChannel, IcmpCovertResult, MAX_DNS_CONCAT_BYTES, MAX_DNS_ENTRIES,
+    MAX_ICMP_CONCAT_BYTES, MAX_ICMP_SAMPLE_BYTES, MAX_ICMP_SAMPLES, MAX_USB_ENDPOINTS,
+    MAX_USB_KBD_BYTES, MAX_USB_MOUSE_POINTS, MAX_USB_REPORTS, MousePoint, SqlBlindChar,
+    SqlBlindResult, UsbHidResult, analyze_dns_covert, analyze_dns_covert_cancellable,
+    analyze_icmp_covert, analyze_icmp_covert_cancellable, analyze_sql_blind,
+    analyze_sql_blind_cancellable, analyze_usb_hid, analyze_usb_hid_cancellable,
+};
+pub use decode::{
+    DEFAULT_AUTO_MAX_DEPTH, DEFAULT_MAX_EXPANSION_RATIO, DEFAULT_MAX_STEP_BYTES,
+    DEFAULT_MAX_STREAM_SEGMENTS, DEFAULT_MAX_STREAM_TOTAL_BYTES, DecodeLimits, DecodeOp,
+    DecodeResult, DecodeStepResult, apply_decode_op, auto_decode, auto_decode_cancellable,
+    builtin_decode_presets, decode_stream_segments, decode_stream_segments_cancellable,
+    run_decode_chain, run_decode_chain_cancellable,
+};
 pub use error::{CoreError, FilterError};
 pub use extract::{
     ArtifactRisk, ArtifactSource, ExtractedArtifact, carve_polyglot_children,
@@ -32,6 +50,10 @@ pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStr
 pub use search::{
     ClueHit, ClueKind, find_default_clues, find_default_clues_cancellable, search_clues,
     search_clues_cancellable, search_clues_decoded, search_clues_decoded_cancellable,
+};
+pub use web_audit::{
+    DEFAULT_MAX_SURFACE_BYTES, Severity, WebFinding, WebVulnCategory, audit_http_transactions,
+    audit_http_transactions_cancellable, normalize_for_audit,
 };
 
 #[cfg(test)]

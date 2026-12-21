@@ -254,6 +254,10 @@ fn decompress_one(raw: &[u8], encoding: &str, max_bytes: usize) -> Option<(Vec<u
             let decoder = brotli::Decompressor::new(raw, 4096);
             read_limited(decoder, max_bytes)
         }
+        "zstd" | "x-zstd" => {
+            let decoder = zstd::stream::read::Decoder::new(raw).ok()?;
+            read_limited(decoder, max_bytes)
+        }
         _ => {
             let n = raw.len().min(max_bytes);
             Some((raw[..n].to_vec(), n < raw.len()))
@@ -630,7 +634,10 @@ fn decode_rfc5987(value: &str) -> String {
     };
     let bytes = percent_decode_bytes(encoded);
     let charset = charset.trim().to_ascii_lowercase();
-    if charset == "iso-8859-1" || charset == "latin1" {
+    if let Some(enc) = encoding_rs::Encoding::for_label(charset.as_bytes()) {
+        let (cow, _, _) = enc.decode(&bytes);
+        cow.into_owned()
+    } else if charset == "iso-8859-1" || charset == "latin1" {
         bytes.into_iter().map(|b| b as char).collect()
     } else {
         String::from_utf8_lossy(&bytes).into_owned()

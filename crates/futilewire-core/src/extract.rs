@@ -1395,7 +1395,10 @@ fn decode_rfc5987_ext(raw: &str) -> String {
         i += 1;
     }
     let cs = charset.trim().to_ascii_lowercase();
-    if matches!(cs.as_str(), "iso-8859-1" | "latin1" | "windows-1252") {
+    if let Some(enc) = encoding_rs::Encoding::for_label(cs.as_bytes()) {
+        let (cow, _, _) = enc.decode(&out);
+        cow.into_owned()
+    } else if matches!(cs.as_str(), "iso-8859-1" | "latin1" | "windows-1252") {
         out.into_iter().map(|b| b as char).collect()
     } else {
         String::from_utf8_lossy(&out).into_owned()
