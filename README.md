@@ -69,9 +69,11 @@ cargo test --workspace
 - **M3（已完成第十~十三次审计修复）**：端点风险仪表盘（上下行字节比、扫描基数、4xx/5xx 比例、告警叠加评分、Top-K 截断）、改进版 RITA 心跳周期检测（`MADM/Median` 相对抖动率 + 多时间尺度分桶 + 基础设施端口降权 + 广播/组播过滤 + `dir_b2a`/时间戳位图精确校验 + 256 KiB 计数预筛防噪声淘汰 + `MAX_BEACON_STREAM_KEYS = 131,072` 先到先得硬上限与拆分流键/样本截断标记 + GUI 脉冲散点图）、扫描（常见服务端口要求 ≥20 目标且小包/无响应占比 ≥0.7，垂直扫描排除双向大流量与被动 FTP 数据流 + 确定性全量计数与 Top-K）/长连接/有界稀有 SNI（`MAX_TRACKED_SNIS = 65,536`）/非标端口协议错配、因果时序离线攻击线（`storyline` 升级 + 携带全部检测降级标记并写入 Markdown/GUI/摘要 + core 常量单一来源驱动文案 + GUI 重解密/线索检索联动刷新 + 阶段筛选/双向跳包跳流/IPv4&IPv6 过滤 + 符号链接安全导出 MD/JSON）、可选 `yara-x` 1.25.0 feature（`--features yara`，零 `protoc`，单句柄有界读取防 TOCTOU + 一次编译批量扫描 + 纯字符串元数据 + 非法规则前置失败 + JSON 输出命中）。
 - **当前版本：`v0.1.0`（M1a–M3 已完成并推送）**：涵盖紧凑索引、有界重组、双层过滤、文件提取与图种初筛、多层解码、Web 审计、CTF 专项、Webshell 与代理隧道识别解密、端点风险/改进版心跳/攻击线及可选 CLI `yara-x`。
 - **后续版本规划（SemVer `0.X.Y`）**：
-  - **`v0.1.x`**：稳定性修补与 GUI 体验调整；
-  - **`v0.2.0`（应急响应核心版）**：TLS `--keylog`/DSB 解密回灌、JA3/JA3S、认证/爆破与横向汇总、L2–L3 内网异常（ARP/DHCP/ICMP）、子 PCAP 导出、证据包固定（HTML/JSON/CSV/MD + `SHA256SUMS.txt`）与 `--redact`、ATT&CK 战术对齐、Artifact 内联预览、GUI 接入 `yara-x`、防误关确认；
-  - **`v0.3.0`（无线专项版）**：WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌）、蓝牙 BLE/OBEX/RFCOMM/`btsnoop`；
-  - **`v0.4.0`（生态联动与发布版）**：与外部取证/应急工具（如 Lovely 系列 / Volatility / EDR）的**松耦合只读接口**（IOC/时间线导入与受控产物交接，无强依赖与代码复用）、`triage-dir` 批量分诊、`futilewire-cli mcp` 只读 MCP 服务、双平台便携包与 SBOM 发布。
+  - **`v0.1.x`**：稳定性修补与用户实机深度体验反馈的 Bug 修复；
+  - **`v0.2.0`（无线专项版）**：WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、伪 AP/Deauth）、蓝牙 BLE/OBEX/RFCOMM/广播/`btsnoop`；
+  - **`v0.3.0`（应急响应核心版）**：TLS `--keylog`/DSB 解密回灌、JA3/JA3S、认证/爆破与横向汇总、L2–L3 内网异常（ARP/DHCP/ICMP）、子 PCAP 导出、证据包固定（HTML/JSON/CSV/MD + `SHA256SUMS.txt`）与 `--redact`、ATT&CK 战术对齐、Artifact 内联预览、Webshell `--key-file`、GUI 接入可选 `yara-x`、防误关确认、便携 `data/`；
+  - **`v0.3.x`**：WebSocket 帧重组、邮件正文/钓鱼视图、时间轴直方图与框选过滤、自定义降噪白名单；
+  - **`v0.4.0`（生态联动与发布版）**：与外部取证/应急工具（如 Lovely 系列 / Volatility / EDR）的**松耦合 A/B/C 接口**（只读 IOC 导入、受控产物交接、可选快捷唤起）、`triage-dir` 批量分诊、`futilewire-cli mcp` 只读 MCP 服务、双平台便携包与 SBOM 发布；
+  - **`v0.5.0+`（预留）**：ICS/OT 工控协议（Modbus / S7comm / IEC-104）。
 
 完整设计与接口分界见 [DESIGN.md](DESIGN.md)。

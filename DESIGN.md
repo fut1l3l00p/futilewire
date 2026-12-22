@@ -191,19 +191,22 @@ futilewire/
 
 ---
 
-## 7. 版本规划与验收标准（SemVer `0.1.0` → `0.4.0`）
+## 7. 版本规划与验收标准（SemVer `0.1.0` → `0.4.0` / `0.5.0+`）
 
 版本号规则：
 - **`0.X.0`（次版本）**：一组完整的里程碑能力交付，验收通过后同步 `Cargo.toml` 的 `version` 并打 Git Tag（如 `v0.1.0`、`v0.2.0`）。
-- **`0.X.Y`（修订号）**：Bug 修复、审计修复、小规则或单个小模块增补（如 `0.1.1`、`0.2.1`）。
+- **`0.X.Y`（修订号）**：Bug 修复、审计修复、小规则或单个小模块增补（如 `0.1.1`、`0.3.1`）。
+- **本地工具目录同步**：每次版本更新或 Bug 修复验收后，将便携版双二进制（`futilewire.exe`、`futilewire-cli.exe`）与 `rules/`、`README.md`、`LICENSE` 同步至用户本机取证工具目录（不写入仓库硬编码路径）。
 
 | 版本（阶段） | 核心交付物 | 验收标准（DoD） |
 |---|---|---|
 | **`v0.1.0`（M1a–M3，已交付）** | 紧凑索引 + 有界重组 + 双层过滤 + 文件提取/图种初筛 + 解码链 + Web 审计 + CTF 专项 + Webshell/隧道识别解密 + 端点风险/改进版心跳/攻击线 + 可选 CLI `yara-x` | 完成第十~十三次审计全部修复与回归测试（153/153 passed，MSRV 1.96 通过，零敏感信息）；M3 取舍：常见端口水平扫描 `dsts >= 20 && small_ratio >= 0.7`，垂直扫描排除 `total_stream_bytes > 1024 && bytes_b2a > 0` 的双向大流量 |
-| **`v0.1.x`** | 稳定性与体验修补 | GUI 实机验收 Bug 修复、小规则与文案调整 |
-| **`v0.2.0`（应急响应核心版）** | TLS `--keylog` / PCAPNG DSB 解密回灌、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、GUI 接入可选 `yara-x`、防误关确认与隔离区退出清理提示；视体量纳入或放入 `0.2.x`：WebSocket 帧重组、邮件正文视图、Webshell `--key-file` 字典 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
-| **`v0.3.0`（无线专项版，原 M4）** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、伪 AP/Deauth）、蓝牙（BLE ATT / OBEX / RFCOMM / 广播 / `btsnoop`） | 无线样本准确导出 `.hc22000` 并解密回灌；BLE/OBEX 正常；无 `tshark` 优雅降级 |
-| **`v0.4.0`（生态联动与发布版）** | 外部工具松耦合接口（只读 IOC/时间线关联导入 + 受控导出交接，对接 `LovelyMem`/`LovelyCarve`/`LovelyMiscLab`/`LovelyWinInspect`/`LovelyHawk`/Volatility/EDR 等）、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台便携包发布与 SBOM/第三方许可清单 | 外部接口零强依赖、零硬编码路径、可独立运行；双二进制便携发布附带 SHA-256 与许可证清单 |
+| **`v0.1.x`** | 稳定性与体验修补 | 用户实机深度体验反馈的 Bug 修复、小规则与交互调整 |
+| **`v0.2.0`（无线专项版，原 M4 前移）** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、AP/客户端、隐藏 SSID、伪 AP 多 BSSID、Deauth 统计）、蓝牙（BLE ATT / OBEX / RFCOMM / 广播 / `btsnoop` 深度解析） | 无线样本准确导出 `.hc22000` 并解密回灌；BLE/OBEX 正常；无 `tshark` 优雅降级 |
+| **`v0.3.0`（应急响应核心版）** | TLS `--keylog` / PCAPNG DSB 解密回灌（`tshark` 增强）、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、Webshell `--key-file` 字典与上传包候选密钥提取、GUI 接入可选 `yara-x`、防误关确认、隔离区退出清理提示、便携同级 `data/` 目录 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
+| **`v0.3.x`** | 应急专项小模块迭代 | WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则 |
+| **`v0.4.0`（生态联动与发布版）** | 外部工具松耦合接口 A/B/C（A：只读 CSV/JSON IOC 与时间线关联导入；B：受控产物与 `SHA256SUMS.txt` 交接导出；C：可选用户配置路径与二次确认的快捷唤起）、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包发布与 `SBOM` / `THIRD_PARTY_NOTICES.md` | 外部接口零强依赖、零硬编码路径、可独立运行；双二进制便携发布附带 SHA-256 与许可证清单 |
+| **`v0.5.0+`（预留）** | ICS/OT 工控协议支持（Modbus / S7comm / IEC-104） | 暂不排期，仅保留扩展位 |
 
 ### 7.1 与外部取证 / 应急工具（如 Lovely 系列）的接口分界
 
@@ -211,9 +214,10 @@ futilewire/
 
 1. **许可与源码边界**：禁止复制或内嵌 AGPL/GPL 项目源码（如 `LovelyHawk`、`LovelyMiscLab` 等），仅参考公开的工作流与交互思路。
 2. **依赖与分发边界**：不捆绑外部二进制、不将其设为必选依赖、不在源码中硬编码本机安装路径；外部路径仅支持用户手动配置或经 `PATH` 探测，缺失时零报错降级。
-3. **数据与执行边界**：
-   - **入站（只读导入）**：通过统一、有界的只读 CSV/JSON IOC 与时间线 Schema（`ip` / `domain` / `sha256` / `process` / `pid` / `ts` / `source`）导入内存/主机侧发现，在 `futilewire` 的端点风险、提取文件与攻击线中标注交叉命中，不解析原始内存 dump 或注册表文件。
-   - **出站（受控交接）**：将已隔离的 Artifact、报告与 `SHA256SUMS.txt` 导出至用户指定的交接目录，供 `LovelyCarve` / `LovelyMiscLab` / 其他工具深挖；如需直接调用外部程序，必须由用户显式触发并二次确认，使用独立参数数组传递路径（禁止拼接 Shell 字符串）。
+3. **数据与执行边界（A/B/C 接口，归属 `v0.4.0`）**：
+   - **A · 入站（只读导入）**：通过统一、有界的只读 CSV/JSON IOC 与时间线 Schema（`ip` / `domain` / `sha256` / `process` / `pid` / `ts` / `source`）导入内存/主机侧发现（如 `LovelyMem` / `LovelyWinInspect` / Volatility / EDR），在 `futilewire` 的端点风险、提取文件与攻击线中标注交叉命中，不解析原始内存 dump 或注册表文件。
+   - **B · 出站（受控交接）**：将已隔离的 Artifact、报告与 `SHA256SUMS.txt` 导出至用户指定的交接目录，供 `LovelyCarve` / `LovelyMiscLab` / 其他工具深挖。
+   - **C · 可选快捷唤起**：用户自行在设置中填写外部程序路径（默认留空、未配置时隐藏或置灰），点击后须显式二次确认，使用独立参数数组传递交接目录或单文件路径（禁止拼接 Shell 字符串）。
 4. **证据隔离红线**：任何交接或导入操作均不得向原始抓包文件所在目录及其子目录自动写入文件。
 
 ### M3 威胁情报关键上限与内存边界（单一来源：`crates/futilewire-core/src/intel.rs`）
