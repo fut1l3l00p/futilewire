@@ -10,6 +10,10 @@ description = "Native console CLI frontend for futilewire"
 name = "futilewire-cli"
 path = "src/main.rs"
 
+[features]
+default = []
+yara = ["futilewire-core/yara"]
+
 [dependencies]
 futilewire-core.workspace = true
 futilewire-tshark.workspace = true

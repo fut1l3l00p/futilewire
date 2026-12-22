@@ -159,8 +159,9 @@
 ```text
 futilewire [FILE]                                             # 无黑框启动 GUI
 futilewire-cli triage <FILE> [--json]                         # 快速输出总览与高危线索摘要
-futilewire-cli storyline <FILE> [--format md|json] [-o OUT]   # 导出攻击线报告（当前为预览摘要；完整因果线在 M3）
-futilewire-cli extract <FILE> -o <DIR> [--carve-polyglot]     # 批量提取隔离文件并输出校验清单
+futilewire-cli storyline <FILE> [--format md|json] [-o OUT]   # 导出完整离线因果攻击线报告
+futilewire-cli intel <FILE> [--beacons-only] [--limit 50] [--json]  # 端点风险、心跳周期与异常外联
+futilewire-cli extract <FILE> -o <DIR> [--carve-polyglot] [--yara] [--yara-rules <FILE>]  # 批量提取并可选 YARA-X 扫描
 futilewire-cli search <FILE> -r <REGEX> [--decoded]           # 跨协议及 URL/Base64/Hex 解码后文本全局正则检索（HTTP URL/头/正文 + 非 HTTP 流）
 futilewire-cli decode [INPUT] [--chain ...] [--auto]          # 自动递归或手动链式多层解码（stdin 上限 64 MB）
 futilewire-cli web-audit <FILE> [--limit 500] [--json]        # Web 全位置剥壳归一化与漏洞矩阵检测
@@ -198,5 +199,19 @@ futilewire/
 | **M1b** | HTTP 路径树（藏 404）、防伪装静态资源折叠、书签/批注、全局线索检索、HTTP/FTP/SMTP 文件提取 + `infer`/`aho-corasick` 图种初筛与只读隔离 | 隐藏全 404 且豁免伪装静态资源；准确检出伪造后缀与 JPG/PNG 夹带 ZIP/PHP 并安全隔离（不写入原包目录） |
 | **M2a** | `zstd`/`encoding_rs`、自动递归 + 手动解码链（后台异步 + 限额控制）、Web 全位置剥壳归一化 + 10 类告警矩阵、SQL 盲注、DNS/ICMP 隐蔽信道、USB HID 分端点键鼠还原与抽稀轨迹画布 | 已完成并通过多轮审计修复与自动化回归测试（`decode` / `web-audit` / `ctf` CLI 与桌面工作台） |
 | **M2b** | Webshell / 代理隧道识别解密（菜刀/蚁剑/冰蝎 v2–v4/哥斯拉/魔改高熵/`suo5`/`reGeorg`/FRP/SOCKS/Chisel/Cobalt Strike） | 已完成核心模块、CLI `webshell` 与 GUI 子标签页，完成第九次审计修复、回归测试及本地菜刀/蚁剑/冰蝎/魔改样本实测 |
-| **M3** | 端点风险仪表盘、改进版心跳周期（相对抖动率 + 脉冲图）、扫描与异常外联、攻击线（双向跳转 + MD/JSON 导出）、启用 `yara-x` feature | 混合背景流量中失陷主机与慢周期/抖动 C2 靠前；攻击线可跳回原会话；`yara-x` 无 `protoc` 编译通过并命中规则 |
+| **M3** | 端点风险仪表盘、改进版心跳周期（相对抖动率 + 脉冲图）、扫描与异常外联、攻击线（双向跳转 + MD/JSON 导出）、启用 `yara-x` feature | 已完成核心模块 `intel.rs`/`yara_scan.rs`、`rules/default.yar`、CLI `intel`/`storyline`/`extract --yara`、GUI `端点与心跳`/`攻击线` 视图，以及第十~十三次审计全部修复与回归测试（含 256 KiB 心跳计数预筛、上限可注入测试、SNI 有界统计、`StorylineReport` 降级提示贯穿、core 常量单一来源导出、被动 FTP 真实 PCAP 端到端回归；取舍说明：常见端口水平扫描 `dsts >= 20 && small_ratio >= 0.7`，垂直扫描排除 `total_stream_bytes > 1024 && bytes_b2a > 0` 的双向大流量） |
 | **M4** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌）、蓝牙（BLE ATT / OBEX / RFCOMM / 广播 / `btsnoop`）、`futilewire-cli` 4 子命令、双平台发布构建与回归测试 | 无线样本准确导出 `.hc22000` 并解密回灌；BLE/OBEX 正常；双二进制便携可用且无 `tshark` 优雅降级 |
+
+### M3 威胁情报关键上限与内存边界（单一来源：`crates/futilewire-core/src/intel.rs`）
+
+| 常量 | 默认值 | 语义与截断行为 |
+|---|---|---|
+| `BEACON_FILTER_LEN` | `131_072` | 双哈希计数预筛表长度（`2 × 131_072 B = 256 KiB`），饱和 `u8`，零假阴性 |
+| `BEACON_STREAM_MIN_SAMPLES` / `BEACON_PACKET_MIN_SAMPLES` | `4` / `6` | 流级/包级预筛与检测最低样本数 |
+| `MAX_BEACON_STREAM_KEYS` | `131_072` | 心跳候选流键硬上限（**先到先得**），越界置位 `beacon_keys_truncated` |
+| `MAX_BEACON_SAMPLES_PER_KEY` | `512` | 单流键样本数上限，越界置位 `beacon_samples_truncated` |
+| `MAX_PACKET_FALLBACK_PACKETS` | `200_000` | 超过此包数跳过包级心跳回退并置位 `packet_fallback_skipped` |
+| `MAX_TRACKED_SNIS` | `65_536` | 不同 SNI 统计哈希表硬上限（**先到先得**），越界置位 `sni_truncated` |
+| `MAX_ENDPOINT_ROWS` / `MAX_BEACON_CANDIDATES` | `512` / `256` | 端点与心跳候选有界 Top-K 输出上限 |
+| `MAX_SCAN_FINDINGS` / `MAX_LONG_CONNS` / `MAX_RARE_SNIS` / `MAX_PORT_MISMATCHES` | `128` | 异常列表有界 Top-K 输出上限（保留准确 `total_*`） |
+| `MAX_STORYLINE_EVENTS` / `MAX_STORYLINE_CLUES` / `MAX_STORYLINE_TOP_LIST` | `1_000` / `60` / `15` | 攻击线事件、纳入线索与概览表 Top-N 上限 |

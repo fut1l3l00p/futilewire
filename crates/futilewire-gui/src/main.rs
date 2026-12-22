@@ -6,6 +6,7 @@ mod decode_ui;
 mod fonts;
 mod hex;
 mod icons;
+mod intel_ui;
 mod overview;
 mod prefs;
 mod theme;

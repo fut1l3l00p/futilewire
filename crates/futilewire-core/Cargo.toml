@@ -6,11 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 description = "Headless pure-Rust offline packet indexing, reassembly, and filtering core for futilewire"
 
+[features]
+default = []
+yara = ["dep:yara-x"]
+
 [dependencies]
 httparse.workspace = true
 tls-parser.workspace = true
 infer.workspace = true
 aho-corasick.workspace = true
+yara-x = { workspace = true, optional = true }
 flate2.workspace = true
 brotli.workspace = true
 zstd.workspace = true

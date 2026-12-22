@@ -53,6 +53,12 @@ pub struct SqlBlindResult {
     pub positions: Vec<SqlBlindChar>,
     pub probe_count: usize,
     pub notes: Vec<String>,
+    /// Global stream ID of the first matching HTTP transaction (if known).
+    #[serde(default)]
+    pub stream_id: Option<u32>,
+    /// 1-based packet frame number of the first matching request (if known).
+    #[serde(default)]
+    pub first_frame: Option<u32>,
 }
 
 struct BlindProbe {
@@ -62,6 +68,7 @@ struct BlindProbe {
     resp_len: usize,
     delta_us: i64,
     is_time_based: bool,
+    stream_id: u32,
     frame_number: Option<u32>,
 }
 
@@ -272,6 +279,7 @@ pub fn analyze_sql_blind_cancellable(
             resp_len: txn.resp_body.len(),
             delta_us: packet_delta_us(index, txn.request_frame, txn.response_frame),
             is_time_based: is_time,
+            stream_id: txn.stream_id,
             frame_number: txn.request_frame.map(|f| f.saturating_add(1)),
         });
     }
@@ -364,6 +372,12 @@ pub fn analyze_sql_blind_cancellable(
             .collect();
 
         if !positions.is_empty() {
+            let stream_id = probes.first().map(|p| p.stream_id);
+            let first_frame = probes
+                .iter()
+                .filter_map(|p| p.frame_number)
+                .min()
+                .or_else(|| positions.first().and_then(|c| c.frame_number));
             results.push(SqlBlindResult {
                 host,
                 path,
@@ -374,6 +388,8 @@ pub fn analyze_sql_blind_cancellable(
                 positions,
                 probe_count: probes.len(),
                 notes,
+                stream_id,
+                first_frame,
             });
         }
     }
@@ -679,6 +695,12 @@ pub struct IcmpCovertResult {
     pub alt_candidates: Vec<String>,
     #[serde(default)]
     pub payload_truncated: bool,
+    #[serde(default)]
+    pub src_ip: Option<String>,
+    #[serde(default)]
+    pub dst_ip: Option<String>,
+    #[serde(default)]
+    pub first_frame: Option<u32>,
     #[serde(skip)]
     pub decoded_bytes: Vec<u8>,
 }
@@ -918,6 +940,10 @@ fn analyze_icmp_direction(
                     ("raw", concat.clone(), Vec::new())
                 };
                 let mime = infer::get(&decoded).map(|k| k.mime_type().to_string());
+                let first_frame = non_std
+                    .iter()
+                    .map(|s| (s.frame_idx as u32).saturating_add(1))
+                    .min();
                 results.push(IcmpCovertResult {
                     mode: format!("payload_concat{pair_suffix}"),
                     packet_count: non_std.len(),
@@ -927,6 +953,9 @@ fn analyze_icmp_direction(
                     detected_mime: mime,
                     alt_candidates: alts,
                     payload_truncated,
+                    src_ip: Some(src.to_string()),
+                    dst_ip: Some(dst.to_string()),
+                    first_frame,
                     decoded_bytes: decoded,
                 });
             }
@@ -945,6 +974,10 @@ fn analyze_icmp_direction(
                 && distinct.len() >= 2
                 && printable * 10 >= last_bytes.len() * 8
             {
+                let first_frame = non_std
+                    .iter()
+                    .map(|s| (s.frame_idx as u32).saturating_add(1))
+                    .min();
                 results.push(IcmpCovertResult {
                     mode: format!("payload_last_byte{pair_suffix}"),
                     packet_count: last_bytes.len(),
@@ -954,6 +987,9 @@ fn analyze_icmp_direction(
                     detected_mime: None,
                     alt_candidates: Vec::new(),
                     payload_truncated: sample_count_hit,
+                    src_ip: Some(src.to_string()),
+                    dst_ip: Some(dst.to_string()),
+                    first_frame,
                     decoded_bytes: last_bytes,
                 });
             }
@@ -965,6 +1001,10 @@ fn analyze_icmp_direction(
             let distinct: BTreeSet<usize> = lens.iter().copied().collect();
             if distinct.len() >= 3 && lens.iter().all(|&l| (32..=126).contains(&l)) {
                 let bytes: Vec<u8> = lens.into_iter().map(|l| l as u8).collect();
+                let first_frame = ordered
+                    .iter()
+                    .map(|s| (s.frame_idx as u32).saturating_add(1))
+                    .min();
                 results.push(IcmpCovertResult {
                     mode: format!("payload_len{pair_suffix}"),
                     packet_count: bytes.len(),
@@ -974,6 +1014,9 @@ fn analyze_icmp_direction(
                     detected_mime: None,
                     alt_candidates: Vec::new(),
                     payload_truncated: sample_count_hit,
+                    src_ip: Some(src.to_string()),
+                    dst_ip: Some(dst.to_string()),
+                    first_frame,
                     decoded_bytes: bytes,
                 });
             }
@@ -1001,6 +1044,10 @@ fn analyze_icmp_direction(
                         }
                     }
                     if !bits_out.is_empty() {
+                        let first_frame = ordered
+                            .iter()
+                            .map(|s| (s.frame_idx as u32).saturating_add(1))
+                            .min();
                         results.push(IcmpCovertResult {
                             mode: format!("ttl_channel{pair_suffix}"),
                             packet_count: ttls.len(),
@@ -1010,6 +1057,9 @@ fn analyze_icmp_direction(
                             detected_mime: infer::get(&bits_out).map(|k| k.mime_type().to_string()),
                             alt_candidates: Vec::new(),
                             payload_truncated: sample_count_hit,
+                            src_ip: Some(src.to_string()),
+                            dst_ip: Some(dst.to_string()),
+                            first_frame,
                             decoded_bytes: bits_out,
                         });
                     }

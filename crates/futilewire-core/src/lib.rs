@@ -6,6 +6,7 @@ pub mod error;
 pub mod extract;
 pub mod filter;
 pub mod http;
+pub mod intel;
 pub mod model;
 pub mod protocols;
 pub mod reader;
@@ -13,6 +14,7 @@ pub mod reassembly;
 pub mod search;
 pub mod web_audit;
 pub mod webshell;
+pub mod yara_scan;
 
 pub use ctf::{
     DnsCovertChannel, IcmpCovertResult, MAX_DNS_CONCAT_BYTES, MAX_DNS_ENTRIES,
@@ -40,6 +42,16 @@ pub use http::{
     HttpPathNode, HttpTransaction, MultipartFile, build_http_path_tree, decode_chunked,
     decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
 };
+pub use intel::{
+    AlertBreakdown, BEACON_FILTER_LEN, BEACON_PACKET_MIN_SAMPLES, BEACON_STREAM_MIN_SAMPLES,
+    BeaconBucket, BeaconCandidate, BeaconPulse, EndpointRisk, IntelReport, LongConnFinding,
+    MAX_BEACON_CANDIDATES, MAX_BEACON_PULSE_POINTS, MAX_BEACON_SAMPLES_PER_KEY,
+    MAX_BEACON_STREAM_KEYS, MAX_ENDPOINT_ROWS, MAX_LONG_CONNS, MAX_PACKET_FALLBACK_PACKETS,
+    MAX_PORT_MISMATCHES, MAX_RARE_SNIS, MAX_SCAN_FINDINGS, MAX_STORYLINE_CLUES,
+    MAX_STORYLINE_EVENTS, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, PortMismatchFinding,
+    RareSniFinding, ScanFinding, StorylineEvent, StorylineReport, StorylineStage, analyze_intel,
+    analyze_intel_cancellable, build_storyline, render_storyline_markdown,
+};
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
     PacketDetail, PacketLayer, PacketMeta, PacketRecord, ReassemblyConfig, StreamPayload,
@@ -62,6 +74,10 @@ pub use webshell::{
     TunnelKind, WebshellConfidence, WebshellFamily, WebshellFinding, WebshellKeyConfig,
     analyze_proxy_tunnels, analyze_proxy_tunnels_cancellable, analyze_webshells,
     analyze_webshells_cancellable,
+};
+pub use yara_scan::{
+    CompiledYaraRules, DEFAULT_YARA_RULES, MAX_YARA_RULE_BYTES, YaraMatch, compile_yara_rules,
+    is_yara_enabled, load_yara_rules_file, scan_bytes_with_compiled, scan_bytes_with_yara,
 };
 
 #[cfg(test)]

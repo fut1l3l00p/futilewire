@@ -21,6 +21,7 @@ httparse = "1.10"
 tls-parser = "0.12"
 infer = "0.22"
 aho-corasick = "1.1"
+yara-x = { version = "1.25", default-features = false, features = ["constant-folding", "exact-atoms", "fast-regexp"] }
 flate2 = "1.1"
 brotli = "9.1"
 zstd = "0.14"

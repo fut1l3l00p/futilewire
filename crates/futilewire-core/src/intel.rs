@@ -1,0 +1,3519 @@
+//! M3 Threat Intelligence & Correlation:
+//! - Endpoint Risk Dashboard (upload/download ratio, fanout/scan cardinality, 4xx/5xx ratio, alert stacking)
+//! - Improved RITA-style Beacon / Heartbeat Periodicity (`MADM / Median` normalized jitter, multi-timescale buckets, pulse points)
+//! - Anomalies: Port/Host scans, Long connections, Rare SNI, Non-standard port protocol mismatch
+//! - Causal offline Storyline (stage ordering, bidirectional frame/stream links, Markdown/JSON export)
+
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::{Deserialize, Serialize};
+
+use crate::ctf::{DnsCovertChannel, IcmpCovertResult, SqlBlindResult};
+use crate::extract::{ArtifactRisk, ExtractedArtifact};
+use crate::http::HttpTransaction;
+use crate::model::{CaptureIndex, CaptureStats, TransportProto};
+use crate::search::{ClueHit, ClueKind};
+use crate::web_audit::{Severity, WebFinding, WebVulnCategory};
+use crate::webshell::{TunnelFinding, WebshellConfidence, WebshellFamily, WebshellFinding};
+
+pub const MAX_ENDPOINT_ROWS: usize = 512;
+pub const MAX_BEACON_CANDIDATES: usize = 256;
+pub const MAX_BEACON_PULSE_POINTS: usize = 128;
+pub const MAX_SCAN_FINDINGS: usize = 128;
+pub const MAX_LONG_CONNS: usize = 128;
+pub const MAX_RARE_SNIS: usize = 128;
+pub const MAX_PORT_MISMATCHES: usize = 128;
+pub const MAX_STORYLINE_EVENTS: usize = 1000;
+pub const MAX_STORYLINE_CLUES: usize = 60;
+pub const MAX_STORYLINE_TOP_LIST: usize = 15;
+pub const MAX_BEACON_SAMPLES_PER_KEY: usize = 512;
+pub const MAX_BEACON_STREAM_KEYS: usize = 131_072;
+pub const MAX_PACKET_FALLBACK_PACKETS: usize = 200_000;
+pub const MAX_TRACKED_SNIS: usize = 65_536;
+pub const BEACON_FILTER_LEN: usize = 131_072;
+pub const BEACON_STREAM_MIN_SAMPLES: u8 = 4;
+pub const BEACON_PACKET_MIN_SAMPLES: u8 = 6;
+const LONG_CONN_THRESHOLD_MS: u64 = 60_000;
+
+/// Internal resource limits for intel analysis; tests override these to verify
+/// truncation paths deterministically without allocating millions of flows (M13-01).
+#[derive(Clone, Copy)]
+struct IntelLimits {
+    max_beacon_stream_keys: usize,
+    max_beacon_samples_per_key: usize,
+    max_packet_fallback_packets: usize,
+    beacon_filter_len: usize,
+    beacon_stream_min_samples: u8,
+    beacon_packet_min_samples: u8,
+    max_tracked_snis: usize,
+}
+
+impl IntelLimits {
+    const DEFAULT: Self = Self {
+        max_beacon_stream_keys: MAX_BEACON_STREAM_KEYS,
+        max_beacon_samples_per_key: MAX_BEACON_SAMPLES_PER_KEY,
+        max_packet_fallback_packets: MAX_PACKET_FALLBACK_PACKETS,
+        beacon_filter_len: BEACON_FILTER_LEN,
+        beacon_stream_min_samples: BEACON_STREAM_MIN_SAMPLES,
+        beacon_packet_min_samples: BEACON_PACKET_MIN_SAMPLES,
+        max_tracked_snis: MAX_TRACKED_SNIS,
+    };
+}
+
+/// Fixed-size two-hash counting filter (256 KiB at default `BEACON_FILTER_LEN`) to
+/// pre-screen beacon keys with zero false negatives so one-shot noise streams never
+/// evict later C2 flows (M12-01).
+struct BeaconKeyFilter {
+    t1: Vec<u8>,
+    t2: Vec<u8>,
+    mask: usize,
+}
+
+impl BeaconKeyFilter {
+    fn new(len: usize) -> Self {
+        debug_assert!(len.is_power_of_two() && len > 0);
+        Self {
+            t1: vec![0u8; len],
+            t2: vec![0u8; len],
+            mask: len - 1,
+        }
+    }
+
+    fn indices(&self, key: &(IpAddr, IpAddr, u16, TransportProto)) -> (usize, usize) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        let a = h.finish();
+        let b = a.rotate_left(23).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        ((a as usize) & self.mask, (b as usize) & self.mask)
+    }
+
+    fn record(&mut self, key: &(IpAddr, IpAddr, u16, TransportProto)) {
+        let (i1, i2) = self.indices(key);
+        self.t1[i1] = self.t1[i1].saturating_add(1);
+        self.t2[i2] = self.t2[i2].saturating_add(1);
+    }
+
+    fn maybe_at_least(&self, key: &(IpAddr, IpAddr, u16, TransportProto), min_count: u8) -> bool {
+        let (i1, i2) = self.indices(key);
+        self.t1[i1] >= min_count && self.t2[i2] >= min_count
+    }
+}
+
+fn collect_degradation_notes(
+    packet_fallback_skipped: bool,
+    beacon_samples_truncated: bool,
+    beacon_keys_truncated: bool,
+    beacons_truncated: bool,
+    sni_truncated: bool,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if packet_fallback_skipped {
+        notes.push(format!(
+            "包数超过 {MAX_PACKET_FALLBACK_PACKETS}，已跳过包级心跳回退"
+        ));
+    }
+    if beacon_samples_truncated {
+        notes.push(format!(
+            "部分长流样本达到 {MAX_BEACON_SAMPLES_PER_KEY} 上限已截断"
+        ));
+    }
+    if beacon_keys_truncated {
+        notes.push(format!(
+            "心跳候选流键达到 {MAX_BEACON_STREAM_KEYS} 上限，部分新流键未纳入检测（大抓包可能漏检）"
+        ));
+    }
+    if beacons_truncated {
+        notes.push(format!(
+            "心跳候选数量超过 {MAX_BEACON_CANDIDATES} 上限已截断"
+        ));
+    }
+    if sni_truncated {
+        notes.push(format!(
+            "不同 SNI 达到 {MAX_TRACKED_SNIS} 上限，后续新 SNI 未纳入稀有度统计（先到先得）"
+        ));
+    }
+    notes
+}
+
+// ---------------------------------------------------------------------------
+// Data models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeaconBucket {
+    Fast,     // < 10s
+    Medium,   // 10s .. < 60s
+    Slow,     // 60s .. < 600s
+    VerySlow, // >= 600s
+}
+
+impl BeaconBucket {
+    pub fn from_median_ms(ms: f64) -> Self {
+        if ms < 10_000.0 {
+            Self::Fast
+        } else if ms < 60_000.0 {
+            Self::Medium
+        } else if ms < 600_000.0 {
+            Self::Slow
+        } else {
+            Self::VerySlow
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "快速 (<10s)",
+            Self::Medium => "中频 (10-60s)",
+            Self::Slow => "慢周期 (1-10m)",
+            Self::VerySlow => "超慢 (≥10m)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BeaconPulse {
+    /// Timestamp relative to capture start, in seconds.
+    pub t_sec: f32,
+    /// Associated stream/packet size in bytes.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BeaconCandidate {
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub proto: String,
+    pub sample_count: usize,
+    pub span_ms: u64,
+    pub median_interval_ms: f64,
+    pub mean_interval_ms: f64,
+    pub madm_ms: f64,
+    /// Normalized relative jitter (`MADM / Median`). Lower = more periodic.
+    pub jitter_ratio: f64,
+    pub size_cv: f64,
+    pub bucket: BeaconBucket,
+    /// Composite periodicity score `0.0..=1.0`.
+    pub score: f32,
+    pub severity: Severity,
+    pub source: String, // "stream" or "packet"
+    pub sample_stream_id: u32,
+    pub first_frame: u32,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub pulses: Vec<BeaconPulse>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScanFinding {
+    pub src_ip: String,
+    pub kind: String, // "垂直端口扫描" | "水平主机扫描"
+    pub target: String,
+    pub distinct_count: usize,
+    pub sample_stream_id: u32,
+    pub first_frame: u32,
+    pub severity: Severity,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LongConnFinding {
+    pub stream_id: u32,
+    pub endpoint: String,
+    pub proto: String,
+    pub duration_ms: u64,
+    pub total_bytes: u64,
+    pub packet_count: u32,
+    pub first_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RareSniFinding {
+    pub sni: String,
+    pub count: usize,
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub dst_port: u16,
+    pub stream_id: u32,
+    pub frame_number: u32,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PortMismatchFinding {
+    pub stream_id: u32,
+    pub endpoint: String,
+    pub detected_proto: String,
+    pub dst_port: u16,
+    pub first_frame: u32,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AlertBreakdown {
+    pub web: usize,
+    pub webshell: usize,
+    pub tunnel: usize,
+    pub sqli_blind: usize,
+    pub dns_covert: usize,
+    pub icmp_covert: usize,
+    pub beacon: usize,
+    pub scan: usize,
+    pub port_mismatch: usize,
+}
+
+impl AlertBreakdown {
+    pub fn total(&self) -> usize {
+        self.web
+            + self.webshell
+            + self.tunnel
+            + self.sqli_blind
+            + self.dns_covert
+            + self.icmp_covert
+            + self.beacon
+            + self.scan
+            + self.port_mismatch
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EndpointRisk {
+    pub ip: String,
+    pub risk_score: u32,
+    pub risk_level: Severity,
+    pub bytes_sent: u64,
+    pub bytes_recv: u64,
+    pub upload_download_ratio: f32,
+    pub stream_count: usize,
+    pub unique_peers: usize,
+    pub unique_dst_ports: usize,
+    pub http_total: usize,
+    pub http_4xx: usize,
+    pub http_5xx: usize,
+    pub err_rate: f32,
+    pub long_conn_count: usize,
+    pub alerts: AlertBreakdown,
+    pub reasons: Vec<String>,
+    pub sample_stream_id: Option<u32>,
+    pub first_frame: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IntelReport {
+    pub endpoints: Vec<EndpointRisk>,
+    pub total_endpoints: usize,
+    pub endpoints_truncated: bool,
+    pub beacons: Vec<BeaconCandidate>,
+    #[serde(default)]
+    pub total_beacons: usize,
+    #[serde(default)]
+    pub beacons_truncated: bool,
+    #[serde(default)]
+    pub packet_fallback_skipped: bool,
+    #[serde(default)]
+    pub beacon_samples_truncated: bool,
+    #[serde(default)]
+    pub beacon_keys_truncated: bool,
+    pub scans: Vec<ScanFinding>,
+    #[serde(default)]
+    pub total_scans: usize,
+    #[serde(default)]
+    pub scans_truncated: bool,
+    pub long_conns: Vec<LongConnFinding>,
+    #[serde(default)]
+    pub total_long_conns: usize,
+    #[serde(default)]
+    pub long_conns_truncated: bool,
+    pub rare_snis: Vec<RareSniFinding>,
+    #[serde(default)]
+    pub total_rare_snis: usize,
+    #[serde(default)]
+    pub rare_snis_truncated: bool,
+    #[serde(default)]
+    pub sni_truncated: bool,
+    pub port_mismatches: Vec<PortMismatchFinding>,
+    #[serde(default)]
+    pub total_port_mismatches: usize,
+    #[serde(default)]
+    pub port_mismatches_truncated: bool,
+}
+
+impl IntelReport {
+    /// Returns all active detection/capping degradation notices using core constants (M13-04).
+    pub fn degradation_notes(&self) -> Vec<String> {
+        collect_degradation_notes(
+            self.packet_fallback_skipped,
+            self.beacon_samples_truncated,
+            self.beacon_keys_truncated,
+            self.beacons_truncated,
+            self.sni_truncated,
+        )
+    }
+
+    /// Returns only beacon-related degradation notices (for the Beacons GUI sub-tab).
+    pub fn beacon_degradation_notes(&self) -> Vec<String> {
+        collect_degradation_notes(
+            self.packet_fallback_skipped,
+            self.beacon_samples_truncated,
+            self.beacon_keys_truncated,
+            self.beacons_truncated,
+            false,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Storyline models
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum StorylineStage {
+    Recon,
+    InitialAccess,
+    Execution,
+    Persistence,
+    C2,
+    Exfiltration,
+    Clue,
+}
+
+impl StorylineStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Recon => "侦察扫描",
+            Self::InitialAccess => "初始访问",
+            Self::Execution => "命令执行",
+            Self::Persistence => "持久化/落马",
+            Self::C2 => "C2 与隧道",
+            Self::Exfiltration => "数据外泄",
+            Self::Clue => "线索/产物",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Recon,
+            Self::InitialAccess,
+            Self::Execution,
+            Self::Persistence,
+            Self::C2,
+            Self::Exfiltration,
+            Self::Clue,
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StorylineEvent {
+    pub id: usize,
+    pub stage: StorylineStage,
+    pub severity: Severity,
+    pub title: String,
+    pub detail: String,
+    pub src_ip: Option<String>,
+    pub dst_ip: Option<String>,
+    pub stream_id: Option<u32>,
+    pub frame_number: Option<u32>,
+    pub ts_rel_ms: Option<i64>,
+    pub source_module: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StorylineReport {
+    pub file: String,
+    pub format: String,
+    pub stats: CaptureStats,
+    pub summary: String,
+    pub top_endpoints: Vec<EndpointRisk>,
+    pub beacons: Vec<BeaconCandidate>,
+    pub scans: Vec<ScanFinding>,
+    pub events: Vec<StorylineEvent>,
+    pub total_events: usize,
+    pub truncated: bool,
+    #[serde(default)]
+    pub total_clues: usize,
+    #[serde(default)]
+    pub clues_truncated: bool,
+    #[serde(default)]
+    pub top_lists_truncated: bool,
+    #[serde(default)]
+    pub packet_fallback_skipped: bool,
+    #[serde(default)]
+    pub beacon_samples_truncated: bool,
+    #[serde(default)]
+    pub beacon_keys_truncated: bool,
+    #[serde(default)]
+    pub sni_truncated: bool,
+}
+
+impl StorylineReport {
+    /// Returns detection degradation notices carried over from `IntelReport` (M13-02).
+    pub fn degradation_notes(&self) -> Vec<String> {
+        collect_degradation_notes(
+            self.packet_fallback_skipped,
+            self.beacon_samples_truncated,
+            self.beacon_keys_truncated,
+            false,
+            self.sni_truncated,
+        )
+    }
+}
+
+/// Strictly bounded Top-K collector maintaining exact `total` count while
+/// keeping heap memory capped at `cap` items (M11-02).
+struct BoundedTopK<T, F> {
+    items: Vec<T>,
+    cap: usize,
+    total: usize,
+    worst_idx: usize,
+    cmp: F,
+}
+
+impl<T, F> BoundedTopK<T, F>
+where
+    F: Fn(&T, &T) -> std::cmp::Ordering,
+{
+    fn new(cap: usize, cmp: F) -> Self {
+        Self {
+            items: Vec::with_capacity(cap.min(256)),
+            cap,
+            total: 0,
+            worst_idx: 0,
+            cmp,
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        self.total += 1;
+        if self.cap == 0 {
+            return;
+        }
+        if self.items.len() < self.cap {
+            let idx = self.items.len();
+            let is_worse = idx > 0
+                && (self.cmp)(&item, &self.items[self.worst_idx]) == std::cmp::Ordering::Greater;
+            self.items.push(item);
+            if idx == 0 || is_worse {
+                self.worst_idx = idx;
+            }
+            return;
+        }
+        if (self.cmp)(&item, &self.items[self.worst_idx]) == std::cmp::Ordering::Less {
+            self.items[self.worst_idx] = item;
+            let mut new_worst = 0;
+            for i in 1..self.items.len() {
+                if (self.cmp)(&self.items[i], &self.items[new_worst]) == std::cmp::Ordering::Greater
+                {
+                    new_worst = i;
+                }
+            }
+            self.worst_idx = new_worst;
+        }
+    }
+
+    fn finish(mut self) -> (Vec<T>, usize, bool) {
+        self.items.sort_by(&self.cmp);
+        let truncated = self.total > self.items.len();
+        (self.items, self.total, truncated)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Math & helper utilities
+// ---------------------------------------------------------------------------
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = values.len() / 2;
+    if values.len().is_multiple_of(2) {
+        (values[mid - 1] + values[mid]) / 2.0
+    } else {
+        values[mid]
+    }
+}
+
+fn severity_from_score(score: u32) -> Severity {
+    if score >= 75 {
+        Severity::Critical
+    } else if score >= 50 {
+        Severity::High
+    } else if score >= 25 {
+        Severity::Medium
+    } else {
+        Severity::Low
+    }
+}
+
+fn is_standard_port(app: &str, port: u16) -> bool {
+    let a = app.to_ascii_uppercase();
+    if a == "HTTP" {
+        matches!(port, 80 | 8000 | 8008 | 8080 | 8081 | 8443 | 8888 | 9000)
+    } else if a == "TLS" || a == "HTTPS" {
+        matches!(port, 443 | 8443 | 465 | 636 | 993 | 995 | 5223 | 9443)
+    } else if a == "DNS" {
+        matches!(port, 53 | 853 | 5353)
+    } else if a == "FTP" {
+        matches!(port, 20 | 21 | 2121)
+    } else if a == "SMTP" {
+        matches!(port, 25 | 465 | 587)
+    } else {
+        true
+    }
+}
+
+fn is_reversed_server_reply(app: Option<&str>, src_port: u16, dst_port: u16) -> bool {
+    if src_port >= 1024 || dst_port < 1024 {
+        return false;
+    }
+    match app {
+        Some(a) => is_standard_port(a, src_port),
+        None => matches!(
+            src_port,
+            20 | 21 | 22 | 25 | 53 | 80 | 110 | 123 | 143 | 443 | 465 | 587 | 993 | 995
+        ),
+    }
+}
+
+fn is_common_client_service_port(port: u16) -> bool {
+    matches!(
+        port,
+        21 | 22
+            | 25
+            | 53
+            | 80
+            | 110
+            | 123
+            | 143
+            | 443
+            | 465
+            | 587
+            | 993
+            | 995
+            | 8000
+            | 8008
+            | 8080
+            | 8443
+            | 8888
+    )
+}
+
+fn is_broadcast_or_multicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_broadcast() || v4.is_multicast() || v4.octets()[3] == 255,
+        IpAddr::V6(v6) => v6.is_multicast(),
+    }
+}
+
+fn is_infra_periodic_port(proto: TransportProto, dst_port: u16) -> bool {
+    match proto {
+        TransportProto::Udp => matches!(
+            dst_port,
+            53 | 67 | 68 | 123 | 137 | 138 | 1900 | 5353 | 5355
+        ),
+        TransportProto::Tcp => dst_port == 53,
+        _ => false,
+    }
+}
+
+fn parse_icmp_mode_ips(mode: &str) -> Option<(IpAddr, IpAddr)> {
+    let inner = mode
+        .split_once(" [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(inside, _)| inside)
+        .or_else(|| {
+            mode.split_once(" (")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map(|(inside, _)| inside)
+        })?;
+    let (s, d) = inner.split_once("->")?;
+    let src = s.trim().trim_start_matches('[').parse::<IpAddr>().ok()?;
+    let dst = d.trim().trim_end_matches(']').parse::<IpAddr>().ok()?;
+    Some((src, dst))
+}
+
+fn md_escape_cell(s: &str) -> String {
+    s.replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
+fn ts_ms_for_packet(index: &CaptureIndex, pkt_idx: u32) -> Option<i64> {
+    let idx = pkt_idx as usize;
+    let rec = index.packets.get(idx)?;
+    if !index.packet_has_timestamp(idx) || rec.ts_rel_us == i64::MIN {
+        return None;
+    }
+    Some(rec.ts_rel_us / 1000)
+}
+
+fn host_only(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[')
+        && let Some(end) = rest.find(']')
+    {
+        return &rest[..end];
+    }
+    if host.matches(':').count() == 1
+        && let Some((h, _)) = host.rsplit_once(':')
+    {
+        return h;
+    }
+    host
+}
+
+// ---------------------------------------------------------------------------
+// Core intel analyzer
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_intel(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    tunnel_findings: &[TunnelFinding],
+    sql_blinds: &[SqlBlindResult],
+    dns_coverts: &[DnsCovertChannel],
+    icmp_coverts: &[IcmpCovertResult],
+) -> IntelReport {
+    analyze_intel_cancellable(
+        index,
+        txns,
+        web_findings,
+        webshell_findings,
+        tunnel_findings,
+        sql_blinds,
+        dns_coverts,
+        icmp_coverts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_intel_cancellable(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    tunnel_findings: &[TunnelFinding],
+    sql_blinds: &[SqlBlindResult],
+    dns_coverts: &[DnsCovertChannel],
+    icmp_coverts: &[IcmpCovertResult],
+    cancel: Option<&AtomicBool>,
+) -> IntelReport {
+    analyze_intel_with_limits(
+        index,
+        txns,
+        web_findings,
+        webshell_findings,
+        tunnel_findings,
+        sql_blinds,
+        dns_coverts,
+        icmp_coverts,
+        cancel,
+        &IntelLimits::DEFAULT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_intel_with_limits(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    tunnel_findings: &[TunnelFinding],
+    sql_blinds: &[SqlBlindResult],
+    dns_coverts: &[DnsCovertChannel],
+    icmp_coverts: &[IcmpCovertResult],
+    cancel: Option<&AtomicBool>,
+    limits: &IntelLimits,
+) -> IntelReport {
+    let mut report = IntelReport::default();
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return report;
+    }
+
+    // 1. Stream-level aggregation for endpoints, scans, long conns, port mismatches, beacons.
+    #[derive(Default)]
+    struct EpAcc {
+        bytes_sent: u64,
+        bytes_recv: u64,
+        stream_count: usize,
+        peers: HashSet<IpAddr>,
+        dst_ports: HashSet<u16>,
+        http_total: usize,
+        http_4xx: usize,
+        http_5xx: usize,
+        long_conn_count: usize,
+        alerts: AlertBreakdown,
+        reasons: Vec<String>,
+        sample_stream_id: Option<u32>,
+        first_frame: Option<u32>,
+        max_alert_sev: u8, // 0=none, 1=med, 2=high, 3=crit
+    }
+
+    let mut eps: HashMap<IpAddr, EpAcc> = HashMap::new();
+    let mut stream_src_dst: HashMap<u32, (IpAddr, IpAddr)> = HashMap::new();
+    type VScanEntry = (HashSet<u16>, usize, usize, u32, u32);
+    // Vertical scan: (src, dst) -> (distinct dst_ports, total flows, small/unanswered flows, sample stream, first frame)
+    let mut vscan: HashMap<(IpAddr, IpAddr), VScanEntry> = HashMap::new();
+    type HScanEntry = (HashSet<IpAddr>, usize, usize, u32, u32);
+    // Horizontal scan: (src, dst_port) -> (distinct dsts, total flows, small/unanswered flows, sample stream, first frame)
+    let mut hscan: HashMap<(IpAddr, u16), HScanEntry> = HashMap::new();
+    type BeaconKey = (IpAddr, IpAddr, u16, TransportProto);
+    type BeaconSample = (i64, u64, u32, u32);
+    // Beacon grouping by stream start timestamps: (src, dst, dst_port, proto) -> Vec<(ts_ms, bytes, stream_id, frame)>
+    let mut beacon_streams: HashMap<BeaconKey, Vec<BeaconSample>> = HashMap::new();
+    // SNI tracking
+    let mut sni_counts: HashMap<String, (usize, IpAddr, IpAddr, u16, u32, u32)> = HashMap::new();
+
+    // Pre-pass counting filter for stream-level beacon candidates (M12-01):
+    // skips 1..3-sample noise flows without allocating HashMap entries.
+    let mut stream_beacon_filter = BeaconKeyFilter::new(limits.beacon_filter_len);
+    for (ord, st) in index.streams.iter().enumerate() {
+        if ord & 2047 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
+        if is_broadcast_or_multicast(st.dst_ip) {
+            continue;
+        }
+        if ts_ms_for_packet(index, st.first_pkt).is_some()
+            && ts_ms_for_packet(index, st.last_pkt).is_some()
+        {
+            let bkey = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            stream_beacon_filter.record(&bkey);
+        }
+    }
+
+    // Bounded Top-K collectors keep heap usage capped at MAX_* regardless of capture size (M11-02).
+    let mut top_long_conns = BoundedTopK::new(MAX_LONG_CONNS, |a: &LongConnFinding, b| {
+        b.duration_ms
+            .cmp(&a.duration_ms)
+            .then_with(|| a.stream_id.cmp(&b.stream_id))
+    });
+    let mut top_port_mismatches =
+        BoundedTopK::new(MAX_PORT_MISMATCHES, |a: &PortMismatchFinding, b| {
+            a.stream_id.cmp(&b.stream_id)
+        });
+    let mut top_rare_snis = BoundedTopK::new(MAX_RARE_SNIS, |a: &RareSniFinding, b| {
+        a.count.cmp(&b.count).then_with(|| a.sni.cmp(&b.sni))
+    });
+    let mut top_scans = BoundedTopK::new(MAX_SCAN_FINDINGS, |a: &ScanFinding, b| {
+        b.distinct_count
+            .cmp(&a.distinct_count)
+            .then_with(|| a.src_ip.cmp(&b.src_ip))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    let mut top_beacons = BoundedTopK::new(MAX_BEACON_CANDIDATES, |a: &BeaconCandidate, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.sample_count.cmp(&a.sample_count))
+            .then_with(|| a.src_ip.cmp(&b.src_ip))
+            .then_with(|| a.dst_ip.cmp(&b.dst_ip))
+            .then_with(|| a.dst_port.cmp(&b.dst_port))
+            .then_with(|| a.proto.cmp(&b.proto))
+    });
+
+    for (ord, st) in index.streams.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
+        stream_src_dst.insert(st.id, (st.src_ip, st.dst_ip));
+
+        let src_acc = eps.entry(st.src_ip).or_default();
+        src_acc.bytes_sent = src_acc.bytes_sent.saturating_add(st.bytes_a2b);
+        src_acc.bytes_recv = src_acc.bytes_recv.saturating_add(st.bytes_b2a);
+        src_acc.stream_count += 1;
+        src_acc.peers.insert(st.dst_ip);
+        src_acc.dst_ports.insert(st.dst_port);
+        if src_acc.sample_stream_id.is_none() {
+            src_acc.sample_stream_id = Some(st.id);
+            src_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+        }
+
+        let dst_acc = eps.entry(st.dst_ip).or_default();
+        dst_acc.bytes_sent = dst_acc.bytes_sent.saturating_add(st.bytes_b2a);
+        dst_acc.bytes_recv = dst_acc.bytes_recv.saturating_add(st.bytes_a2b);
+        dst_acc.stream_count += 1;
+        dst_acc.peers.insert(st.src_ip);
+        if dst_acc.sample_stream_id.is_none() {
+            dst_acc.sample_stream_id = Some(st.id);
+            dst_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+        }
+
+        let total_stream_bytes = st.bytes_a2b.saturating_add(st.bytes_b2a);
+        let is_small_or_unanswered = st.bytes_b2a == 0 || total_stream_bytes <= 256;
+        // Exclude any established bidirectional bulk flow (including passive FTP data streams
+        // whose `app_proto` is `None` in the core reader) and well-known reversed server replies (M11-01).
+        let is_established_bulk_data = total_stream_bytes > 1024 && st.bytes_b2a > 0;
+        let is_reversed_reply =
+            is_reversed_server_reply(st.app_proto.as_deref(), st.src_port, st.dst_port);
+        if !is_established_bulk_data && !is_reversed_reply {
+            let vs = vscan
+                .entry((st.src_ip, st.dst_ip))
+                .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
+            vs.0.insert(st.dst_port);
+            vs.1 += 1;
+            if is_small_or_unanswered {
+                vs.2 += 1;
+            }
+        }
+
+        let hs = hscan
+            .entry((st.src_ip, st.dst_port))
+            .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
+        hs.0.insert(st.dst_ip);
+        hs.1 += 1;
+        if is_small_or_unanswered {
+            hs.2 += 1;
+        }
+
+        // Long connection detection
+        let t0 = ts_ms_for_packet(index, st.first_pkt);
+        let t1 = ts_ms_for_packet(index, st.last_pkt);
+        if let (Some(a), Some(b)) = (t0, t1) {
+            let dur = b.saturating_sub(a).max(0) as u64;
+            if dur >= LONG_CONN_THRESHOLD_MS {
+                eps.entry(st.src_ip).or_default().long_conn_count += 1;
+                top_long_conns.push(LongConnFinding {
+                    stream_id: st.id,
+                    endpoint: format!(
+                        "{}:{} <-> {}:{}",
+                        st.src_ip, st.src_port, st.dst_ip, st.dst_port
+                    ),
+                    proto: format!("{:?}", st.proto),
+                    duration_ms: dur,
+                    total_bytes: total_stream_bytes,
+                    packet_count: st.packet_count,
+                    first_frame: st.first_pkt.saturating_add(1),
+                });
+            }
+            if !is_broadcast_or_multicast(st.dst_ip) {
+                let bkey = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+                if stream_beacon_filter.maybe_at_least(&bkey, limits.beacon_stream_min_samples) {
+                    if beacon_streams.contains_key(&bkey)
+                        || beacon_streams.len() < limits.max_beacon_stream_keys
+                    {
+                        let entry = beacon_streams.entry(bkey).or_default();
+                        if entry.len() < limits.max_beacon_samples_per_key {
+                            entry.push((
+                                a,
+                                total_stream_bytes,
+                                st.id,
+                                st.first_pkt.saturating_add(1),
+                            ));
+                        } else {
+                            report.beacon_samples_truncated = true;
+                        }
+                    } else {
+                        report.beacon_keys_truncated = true;
+                    }
+                }
+            }
+        }
+
+        // Non-standard port protocol mismatch (check server destination port primarily,
+        // while ignoring reversed replies from a well-known server port < 1024 to an ephemeral port).
+        if let Some(ref app) = st.app_proto
+            && !is_standard_port(app, st.dst_port)
+            && !is_reversed_reply
+        {
+            eps.entry(st.src_ip).or_default().alerts.port_mismatch += 1;
+            top_port_mismatches.push(PortMismatchFinding {
+                stream_id: st.id,
+                endpoint: format!(
+                    "{}:{} -> {}:{}",
+                    st.src_ip, st.src_port, st.dst_ip, st.dst_port
+                ),
+                detected_proto: app.clone(),
+                dst_port: st.dst_port,
+                first_frame: st.first_pkt.saturating_add(1),
+                reason: format!("{app} 运行在非标端口 {}", st.dst_port),
+            });
+        }
+    }
+
+    let (lc_items, lc_total, lc_trunc) = top_long_conns.finish();
+    report.long_conns = lc_items;
+    report.total_long_conns = lc_total;
+    report.long_conns_truncated = lc_trunc;
+
+    let (pm_items, pm_total, pm_trunc) = top_port_mismatches.finish();
+    report.port_mismatches = pm_items;
+    report.total_port_mismatches = pm_total;
+    report.port_mismatches_truncated = pm_trunc;
+
+    // Rare SNI extraction from sparse packet metadata
+    for (&pkt_idx, meta) in &index.meta {
+        if let Some(ref sni) = meta.tls_sni {
+            let sni_low = sni.trim().to_ascii_lowercase();
+            if sni_low.is_empty() {
+                continue;
+            }
+            let rec = match index.packets.get(pkt_idx as usize) {
+                Some(r) => r,
+                None => continue,
+            };
+            let (src, dst, dport) = if let Some((s, d)) = stream_src_dst.get(&rec.stream_id) {
+                let dp = index
+                    .streams
+                    .get(rec.stream_id as usize)
+                    .map(|st| st.dst_port)
+                    .unwrap_or(443);
+                (*s, *d, dp)
+            } else {
+                continue;
+            };
+            if let Some(e) = sni_counts.get_mut(&sni_low) {
+                e.0 += 1;
+            } else if sni_counts.len() < limits.max_tracked_snis {
+                sni_counts.insert(
+                    sni_low,
+                    (1, src, dst, dport, rec.stream_id, pkt_idx.saturating_add(1)),
+                );
+            } else {
+                report.sni_truncated = true;
+            }
+        }
+    }
+    let distinct_snis = sni_counts.len();
+    for (sni, (cnt, src, dst, dport, sid, frame)) in sni_counts {
+        let is_ip_sni = sni.parse::<IpAddr>().is_ok();
+        let is_susp_tld = [
+            ".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".onion",
+        ]
+        .iter()
+        .any(|t| sni.ends_with(t));
+        let is_rare = distinct_snis >= 10 && cnt == 1;
+        if is_ip_sni || is_susp_tld || is_rare {
+            let reason = if is_ip_sni {
+                "SNI 直接使用 IP 地址".to_string()
+            } else if is_susp_tld {
+                "SNI 命中高危/冷门顶级域".to_string()
+            } else {
+                format!("全抓包稀有 SNI（仅出现 {cnt} 次）")
+            };
+            top_rare_snis.push(RareSniFinding {
+                sni,
+                count: cnt,
+                src_ip: src.to_string(),
+                dst_ip: dst.to_string(),
+                dst_port: dport,
+                stream_id: sid,
+                frame_number: frame,
+                reason,
+            });
+        }
+    }
+    let (sni_items, sni_total, sni_trunc) = top_rare_snis.finish();
+    report.rare_snis = sni_items;
+    report.total_rare_snis = sni_total;
+    report.rare_snis_truncated = sni_trunc;
+
+    // 2. Port & host scan detection (count all alerts deterministically with bounded Top-K details)
+    for ((src, dst), (ports, total_flows, small_flows, sid, frame)) in vscan {
+        let small_ratio = if total_flows > 0 {
+            small_flows as f32 / total_flows as f32
+        } else {
+            0.0
+        };
+        if ports.len() >= 15 && small_ratio >= 0.5 {
+            let sev = if ports.len() >= 50 {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            eps.entry(src).or_default().alerts.scan += 1;
+            top_scans.push(ScanFinding {
+                src_ip: src.to_string(),
+                kind: "垂直端口扫描".to_string(),
+                target: dst.to_string(),
+                distinct_count: ports.len(),
+                sample_stream_id: sid,
+                first_frame: frame,
+                severity: sev,
+            });
+        }
+    }
+    for ((src, port), (dsts, total_flows, small_flows, sid, frame)) in hscan {
+        let small_ratio = if total_flows > 0 {
+            small_flows as f32 / total_flows as f32
+        } else {
+            0.0
+        };
+        let is_scan = if is_common_client_service_port(port) {
+            // Avoid flagging normal web/DNS browsing to >=10 distinct hosts;
+            // require broad fanout AND predominantly small/unanswered probes.
+            dsts.len() >= 20 && small_ratio >= 0.7
+        } else {
+            dsts.len() >= 10 && small_ratio >= 0.3
+        };
+        if is_scan {
+            let sev = if dsts.len() >= 30 {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            eps.entry(src).or_default().alerts.scan += 1;
+            top_scans.push(ScanFinding {
+                src_ip: src.to_string(),
+                kind: "水平主机扫描".to_string(),
+                target: format!("*:{port}"),
+                distinct_count: dsts.len(),
+                sample_stream_id: sid,
+                first_frame: frame,
+                severity: sev,
+            });
+        }
+    }
+    let (sc_items, sc_total, sc_trunc) = top_scans.finish();
+    report.scans = sc_items;
+    report.total_scans = sc_total;
+    report.scans_truncated = sc_trunc;
+
+    // 3. Improved RITA Beacon / Heartbeat detection (stream-level first, packet-level fallback for single/few long TCP/UDP flows)
+    let mut beacon_pairs_seen: HashSet<(IpAddr, IpAddr, u16, TransportProto)> = HashSet::new();
+    for (key, mut samples) in beacon_streams {
+        if is_broadcast_or_multicast(key.1)
+            || samples.len() < limits.beacon_stream_min_samples as usize
+        {
+            continue;
+        }
+        samples.sort_by_key(|s| s.0);
+        if let Some(bc) = evaluate_beacon_samples(key, &samples, "stream") {
+            beacon_pairs_seen.insert(key);
+            if bc.severity != Severity::Low {
+                eps.entry(key.0).or_default().alerts.beacon += 1;
+            }
+            top_beacons.push(bc);
+        }
+    }
+    // Packet-level fallback for long-lived single/few TCP/UDP streams (e.g. keep-alive HTTP C2 or UDP beacon).
+    // Note: ICMP without stream_id is analyzed separately by `analyze_icmp_covert`.
+    if index.packets.len() <= limits.max_packet_fallback_packets {
+        let mut pkt_beacon_filter = BeaconKeyFilter::new(limits.beacon_filter_len);
+        for (pkt_idx, rec) in index.packets.iter().enumerate() {
+            if pkt_idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return report;
+            }
+            if rec.stream_id == crate::model::NO_STREAM
+                || !index.packet_has_timestamp(pkt_idx)
+                || rec.ts_rel_us == i64::MIN
+                || index.packet_is_b2a_fast(pkt_idx)
+            {
+                continue;
+            }
+            if let Some(flags) = index.packet_tcp_flags_fast(pkt_idx) {
+                let is_syn_rst_fin = (flags & 0x07) != 0;
+                let is_pure_ack_no_payload = (flags == 0x10) && rec.origlen <= 74;
+                if is_syn_rst_fin || is_pure_ack_no_payload {
+                    continue;
+                }
+            }
+            let Some(st) = index.streams.get(rec.stream_id as usize) else {
+                continue;
+            };
+            if is_broadcast_or_multicast(st.dst_ip) {
+                continue;
+            }
+            let key = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            if !beacon_pairs_seen.contains(&key) {
+                pkt_beacon_filter.record(&key);
+            }
+        }
+
+        let mut pkt_flows: HashMap<BeaconKey, Vec<BeaconSample>> = HashMap::new();
+        for (pkt_idx, rec) in index.packets.iter().enumerate() {
+            if pkt_idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return report;
+            }
+            if rec.stream_id == crate::model::NO_STREAM
+                || !index.packet_has_timestamp(pkt_idx)
+                || rec.ts_rel_us == i64::MIN
+            {
+                continue;
+            }
+            // Use the packed `dir_b2a` bitset (not sparse `meta.is_b2a`) for direction filtering.
+            if index.packet_is_b2a_fast(pkt_idx) {
+                continue;
+            }
+            // Skip TCP handshake/teardown and tiny pure-ACK packets lacking payload.
+            if let Some(flags) = index.packet_tcp_flags_fast(pkt_idx) {
+                let is_syn_rst_fin = (flags & 0x07) != 0;
+                let is_pure_ack_no_payload = (flags == 0x10) && rec.origlen <= 74;
+                if is_syn_rst_fin || is_pure_ack_no_payload {
+                    continue;
+                }
+            }
+            let Some(st) = index.streams.get(rec.stream_id as usize) else {
+                continue;
+            };
+            if is_broadcast_or_multicast(st.dst_ip) {
+                continue;
+            }
+            let key = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            if beacon_pairs_seen.contains(&key)
+                || !pkt_beacon_filter.maybe_at_least(&key, limits.beacon_packet_min_samples)
+            {
+                continue;
+            }
+            if pkt_flows.contains_key(&key) || pkt_flows.len() < limits.max_beacon_stream_keys {
+                let entry = pkt_flows.entry(key).or_default();
+                if entry.len() < limits.max_beacon_samples_per_key {
+                    entry.push((
+                        rec.ts_rel_us / 1000,
+                        rec.origlen as u64,
+                        st.id,
+                        (pkt_idx as u32).saturating_add(1),
+                    ));
+                } else {
+                    report.beacon_samples_truncated = true;
+                }
+            } else {
+                report.beacon_keys_truncated = true;
+            }
+        }
+        for (key, mut samples) in pkt_flows {
+            if samples.len() < limits.beacon_packet_min_samples as usize {
+                continue;
+            }
+            samples.sort_by_key(|s| s.0);
+            if let Some(bc) = evaluate_beacon_samples(key, &samples, "packet") {
+                if bc.severity != Severity::Low {
+                    eps.entry(key.0).or_default().alerts.beacon += 1;
+                }
+                top_beacons.push(bc);
+            }
+        }
+    } else {
+        report.packet_fallback_skipped = true;
+    }
+    let (bc_items, bc_total, bc_trunc) = top_beacons.finish();
+    report.beacons = bc_items;
+    report.total_beacons = bc_total;
+    report.beacons_truncated = bc_trunc;
+
+    // 4. HTTP status & alert stacking
+    for txn in txns {
+        if let Some((src, _)) = stream_src_dst.get(&txn.stream_id) {
+            let acc = eps.entry(*src).or_default();
+            acc.http_total += 1;
+            if let Some(code) = txn.status {
+                if (400..500).contains(&code) {
+                    acc.http_4xx += 1;
+                } else if code >= 500 {
+                    acc.http_5xx += 1;
+                }
+            }
+        }
+    }
+
+    let bump_sev = |cur: &mut u8, sev: Severity| {
+        let v = match sev {
+            Severity::Critical => 3,
+            Severity::High => 2,
+            Severity::Medium => 1,
+            Severity::Low => 0,
+        };
+        if v > *cur {
+            *cur = v;
+        }
+    };
+
+    for wf in web_findings {
+        if let Some((src, _)) = stream_src_dst.get(&wf.stream_id) {
+            let acc = eps.entry(*src).or_default();
+            acc.alerts.web += 1;
+            bump_sev(&mut acc.max_alert_sev, wf.severity);
+        }
+    }
+    for ws in webshell_findings {
+        if let Some((src, dst)) = stream_src_dst.get(&ws.stream_id) {
+            let sev = match ws.confidence {
+                WebshellConfidence::Confirmed => Severity::Critical,
+                WebshellConfidence::High => Severity::High,
+                WebshellConfidence::Medium => Severity::Medium,
+            };
+            let acc_s = eps.entry(*src).or_default();
+            acc_s.alerts.webshell += 1;
+            bump_sev(&mut acc_s.max_alert_sev, sev);
+            let acc_d = eps.entry(*dst).or_default();
+            acc_d.alerts.webshell += 1;
+            bump_sev(&mut acc_d.max_alert_sev, sev);
+        }
+    }
+    for tn in tunnel_findings {
+        if let Some((src, dst)) = stream_src_dst.get(&tn.stream_id) {
+            let sev = match tn.confidence {
+                WebshellConfidence::Confirmed => Severity::Critical,
+                WebshellConfidence::High => Severity::High,
+                WebshellConfidence::Medium => Severity::Medium,
+            };
+            let acc_s = eps.entry(*src).or_default();
+            acc_s.alerts.tunnel += 1;
+            bump_sev(&mut acc_s.max_alert_sev, sev);
+            let acc_d = eps.entry(*dst).or_default();
+            acc_d.alerts.tunnel += 1;
+            bump_sev(&mut acc_d.max_alert_sev, sev);
+        }
+    }
+    for sb in sql_blinds {
+        let mut credited = false;
+        let resolved_sid = sb.stream_id.or_else(|| {
+            sb.first_frame
+                .or_else(|| sb.positions.first().and_then(|c| c.frame_number))
+                .and_then(|f| index.packets.get(f.saturating_sub(1) as usize))
+                .map(|rec| rec.stream_id)
+                .filter(|&sid| sid != crate::model::NO_STREAM)
+        });
+        if let Some(sid) = resolved_sid
+            && let Some((src, dst)) = stream_src_dst.get(&sid)
+        {
+            let acc_s = eps.entry(*src).or_default();
+            acc_s.alerts.sqli_blind += 1;
+            bump_sev(&mut acc_s.max_alert_sev, Severity::High);
+            if dst != src {
+                let acc_d = eps.entry(*dst).or_default();
+                acc_d.alerts.sqli_blind += 1;
+                bump_sev(&mut acc_d.max_alert_sev, Severity::High);
+            }
+            credited = true;
+        }
+        if !credited && let Ok(ip) = host_only(&sb.host).parse::<IpAddr>() {
+            let acc = eps.entry(ip).or_default();
+            acc.alerts.sqli_blind += 1;
+            bump_sev(&mut acc.max_alert_sev, Severity::High);
+        }
+    }
+    for dc in dns_coverts {
+        if let Some(frame_1b) = dc.first_frame
+            && let Some(rec) = index.packets.get(frame_1b.saturating_sub(1) as usize)
+            && let Some((src, _)) = stream_src_dst.get(&rec.stream_id)
+        {
+            let acc = eps.entry(*src).or_default();
+            acc.alerts.dns_covert += 1;
+            bump_sev(&mut acc.max_alert_sev, Severity::High);
+        }
+    }
+    for ic in icmp_coverts {
+        if ic.packet_count == 0 {
+            continue;
+        }
+        let src_ip = ic
+            .src_ip
+            .as_deref()
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .or_else(|| parse_icmp_mode_ips(&ic.mode).map(|(s, _)| s));
+        if let Some(src_ip) = src_ip {
+            let acc = eps.entry(src_ip).or_default();
+            acc.alerts.icmp_covert += 1;
+            bump_sev(&mut acc.max_alert_sev, Severity::High);
+        }
+    }
+
+    // 5. Compute composite risk score (0..=100) per endpoint with bounded Top-K (M12-03)
+    struct EndpointCandidate {
+        risk_score: u32,
+        alert_total: usize,
+        total_bytes: u64,
+        ip: IpAddr,
+        ratio: f32,
+        err_rate: f32,
+        acc: EpAcc,
+    }
+    let mut top_endpoints = BoundedTopK::new(
+        MAX_ENDPOINT_ROWS,
+        |a: &EndpointCandidate, b: &EndpointCandidate| {
+            b.risk_score
+                .cmp(&a.risk_score)
+                .then_with(|| b.alert_total.cmp(&a.alert_total))
+                .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+                .then_with(|| a.ip.cmp(&b.ip))
+        },
+    );
+    for (ip, acc) in eps {
+        let ratio = if acc.bytes_recv > 0 {
+            (acc.bytes_sent as f64 / acc.bytes_recv as f64).min(999.0) as f32
+        } else if acc.bytes_sent > 0 {
+            999.0
+        } else {
+            0.0
+        };
+        let err_rate = if acc.http_total > 0 {
+            (acc.http_4xx + acc.http_5xx) as f32 / acc.http_total as f32
+        } else {
+            0.0
+        };
+
+        let mut score = 0u32;
+        if acc.alerts.webshell > 0 {
+            score += 45 + (acc.alerts.webshell.min(5) as u32) * 3;
+        }
+        if acc.alerts.tunnel > 0 {
+            score += 35 + (acc.alerts.tunnel.min(5) as u32) * 2;
+        }
+        if acc.alerts.sqli_blind > 0 {
+            score += 28;
+        }
+        if acc.alerts.dns_covert > 0 || acc.alerts.icmp_covert > 0 {
+            score += 28;
+        }
+        if acc.alerts.web > 0 {
+            score += 12 + (acc.alerts.web.min(10) as u32) * 2;
+        }
+        if acc.alerts.beacon > 0 {
+            score += 22;
+        }
+        if acc.alerts.scan > 0 {
+            score += 18;
+        }
+        if acc.alerts.port_mismatch > 0 {
+            score += 10;
+        }
+        if acc.http_total >= 5 && err_rate >= 0.4 {
+            score += 10;
+        }
+        if acc.bytes_sent >= 100_000 && ratio >= 5.0 {
+            score += 10;
+        }
+        if acc.long_conn_count > 0 {
+            score += 6;
+        }
+        let risk_score = score.min(100);
+        let alert_total = acc.alerts.total();
+        let total_bytes = acc.bytes_sent.saturating_add(acc.bytes_recv);
+        top_endpoints.push(EndpointCandidate {
+            risk_score,
+            alert_total,
+            total_bytes,
+            ip,
+            ratio,
+            err_rate,
+            acc,
+        });
+    }
+    let (ep_items, ep_total, ep_trunc) = top_endpoints.finish();
+    let rows: Vec<EndpointRisk> = ep_items
+        .into_iter()
+        .map(|cand| {
+            let mut acc = cand.acc;
+            if acc.alerts.webshell > 0 {
+                acc.reasons
+                    .push(format!("Webshell 告警 {} 条", acc.alerts.webshell));
+            }
+            if acc.alerts.tunnel > 0 {
+                acc.reasons
+                    .push(format!("代理隧道告警 {} 条", acc.alerts.tunnel));
+            }
+            if acc.alerts.sqli_blind > 0 {
+                acc.reasons
+                    .push(format!("SQL 盲注 {} 组", acc.alerts.sqli_blind));
+            }
+            if acc.alerts.dns_covert > 0 || acc.alerts.icmp_covert > 0 {
+                acc.reasons.push(format!(
+                    "隐蔽信道 DNS={} ICMP={}",
+                    acc.alerts.dns_covert, acc.alerts.icmp_covert
+                ));
+            }
+            if acc.alerts.web > 0 {
+                acc.reasons
+                    .push(format!("Web 攻击告警 {} 条", acc.alerts.web));
+            }
+            if acc.alerts.beacon > 0 {
+                acc.reasons
+                    .push(format!("心跳周期特征 {} 条", acc.alerts.beacon));
+            }
+            if acc.alerts.scan > 0 {
+                acc.reasons.push(format!("扫描行为 {} 条", acc.alerts.scan));
+            }
+            if acc.alerts.port_mismatch > 0 {
+                acc.reasons
+                    .push(format!("非标端口错配 {} 条", acc.alerts.port_mismatch));
+            }
+            if acc.http_total >= 5 && cand.err_rate >= 0.4 {
+                acc.reasons
+                    .push(format!("HTTP 4xx/5xx 比例 {:.0}%", cand.err_rate * 100.0));
+            }
+            if acc.bytes_sent >= 100_000 && cand.ratio >= 5.0 {
+                acc.reasons.push(format!("高上行比 ({:.1}x)", cand.ratio));
+            }
+            if acc.long_conn_count > 0 {
+                acc.reasons
+                    .push(format!("长连接 {} 条", acc.long_conn_count));
+            }
+            let risk_level = if cand.risk_score >= 75 || acc.max_alert_sev >= 3 {
+                Severity::Critical
+            } else if cand.risk_score >= 50 || acc.max_alert_sev == 2 {
+                Severity::High
+            } else {
+                severity_from_score(cand.risk_score)
+            };
+            EndpointRisk {
+                ip: cand.ip.to_string(),
+                risk_score: cand.risk_score,
+                risk_level,
+                bytes_sent: acc.bytes_sent,
+                bytes_recv: acc.bytes_recv,
+                upload_download_ratio: cand.ratio,
+                stream_count: acc.stream_count,
+                unique_peers: acc.peers.len(),
+                unique_dst_ports: acc.dst_ports.len(),
+                http_total: acc.http_total,
+                http_4xx: acc.http_4xx,
+                http_5xx: acc.http_5xx,
+                err_rate: cand.err_rate,
+                long_conn_count: acc.long_conn_count,
+                alerts: acc.alerts,
+                reasons: acc.reasons,
+                sample_stream_id: acc.sample_stream_id,
+                first_frame: acc.first_frame,
+            }
+        })
+        .collect();
+    report.total_endpoints = ep_total;
+    report.endpoints_truncated = ep_trunc;
+    report.endpoints = rows;
+    report
+}
+
+fn evaluate_beacon_samples(
+    key: (IpAddr, IpAddr, u16, TransportProto),
+    samples: &[(i64, u64, u32, u32)],
+    source: &str,
+) -> Option<BeaconCandidate> {
+    if samples.len() < 4 {
+        return None;
+    }
+    let span_ms = samples.last()?.0.saturating_sub(samples.first()?.0).max(0) as u64;
+    if span_ms < 5_000 {
+        return None;
+    }
+    let mut deltas = Vec::with_capacity(samples.len() - 1);
+    for w in samples.windows(2) {
+        let dt = (w[1].0 - w[0].0) as f64;
+        if dt > 0.0 {
+            deltas.push(dt);
+        }
+    }
+    if deltas.len() < 3 {
+        return None;
+    }
+    let mean_ms = deltas.iter().sum::<f64>() / deltas.len() as f64;
+    let mut d_copy = deltas.clone();
+    let median_ms = median_f64(&mut d_copy);
+    if median_ms < 500.0 {
+        return None;
+    }
+    let mut abs_devs: Vec<f64> = deltas.iter().map(|d| (d - median_ms).abs()).collect();
+    let madm_ms = median_f64(&mut abs_devs);
+    let jitter_ratio = madm_ms / median_ms;
+    if jitter_ratio > 0.35 {
+        return None;
+    }
+
+    // Payload size consistency (MAD / median)
+    let mut sizes: Vec<f64> = samples.iter().map(|s| s.1 as f64).collect();
+    let med_size = median_f64(&mut sizes);
+    let size_cv = if med_size > 0.0 {
+        let mut s_devs: Vec<f64> = samples
+            .iter()
+            .map(|s| (s.1 as f64 - med_size).abs())
+            .collect();
+        median_f64(&mut s_devs) / med_size
+    } else {
+        0.0
+    };
+
+    let consistency = (1.0 - jitter_ratio.min(1.0)) as f32;
+    let size_bonus = if size_cv <= 0.25 { 0.1 } else { 0.0 };
+    let count_bonus = ((samples.len().min(30) as f32) / 30.0) * 0.15;
+    let raw_score = (consistency * 0.75 + size_bonus + count_bonus).clamp(0.0, 1.0);
+    let (score, severity, note) = if is_infra_periodic_port(key.3, key.2) {
+        (
+            (raw_score * 0.4).clamp(0.0, 1.0),
+            Severity::Low,
+            Some("常见基础设施周期协议端口，已降权（不计入端点风险分）".to_string()),
+        )
+    } else {
+        let sev = if jitter_ratio <= 0.15 && samples.len() >= 5 {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        (raw_score, sev, None)
+    };
+
+    let step = (samples.len() / MAX_BEACON_PULSE_POINTS).max(1);
+    let pulses: Vec<BeaconPulse> = samples
+        .iter()
+        .step_by(step)
+        .take(MAX_BEACON_PULSE_POINTS)
+        .map(|s| BeaconPulse {
+            t_sec: (s.0 as f32) / 1000.0,
+            bytes: s.1,
+        })
+        .collect();
+
+    Some(BeaconCandidate {
+        src_ip: key.0.to_string(),
+        dst_ip: key.1.to_string(),
+        dst_port: key.2,
+        proto: format!("{:?}", key.3),
+        sample_count: samples.len(),
+        span_ms,
+        median_interval_ms: median_ms,
+        mean_interval_ms: mean_ms,
+        madm_ms,
+        jitter_ratio,
+        size_cv,
+        bucket: BeaconBucket::from_median_ms(median_ms),
+        score,
+        severity,
+        source: source.to_string(),
+        sample_stream_id: samples[0].2,
+        first_frame: samples[0].3,
+        note,
+        pulses,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Storyline builder & Markdown renderer
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_storyline(
+    file: String,
+    index: &CaptureIndex,
+    intel: &IntelReport,
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    tunnel_findings: &[TunnelFinding],
+    sql_blinds: &[SqlBlindResult],
+    dns_coverts: &[DnsCovertChannel],
+    icmp_coverts: &[IcmpCovertResult],
+    artifacts: &[ExtractedArtifact],
+    clues: &[ClueHit],
+) -> StorylineReport {
+    let mut events = Vec::new();
+    let stream_ips: HashMap<u32, (String, String)> = index
+        .streams
+        .iter()
+        .map(|s| (s.id, (s.src_ip.to_string(), s.dst_ip.to_string())))
+        .collect();
+
+    let ts_for_frame = |frame_1b: Option<u32>| -> Option<i64> {
+        let f = frame_1b?.checked_sub(1)?;
+        ts_ms_for_packet(index, f)
+    };
+
+    for sc in &intel.scans {
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Recon,
+            severity: sc.severity,
+            title: format!("{} -> {}", sc.kind, sc.target),
+            detail: format!(
+                "来源 {} 探测了 {} 个不同目标/端口",
+                sc.src_ip, sc.distinct_count
+            ),
+            src_ip: Some(sc.src_ip.clone()),
+            dst_ip: Some(sc.target.clone()),
+            stream_id: Some(sc.sample_stream_id),
+            frame_number: Some(sc.first_frame),
+            ts_rel_ms: ts_for_frame(Some(sc.first_frame)),
+            source_module: "intel.scan".to_string(),
+        });
+    }
+
+    for wf in web_findings {
+        let stage = match wf.category {
+            WebVulnCategory::Rce | WebVulnCategory::Ssti | WebVulnCategory::Deserialization => {
+                StorylineStage::Execution
+            }
+            WebVulnCategory::FileUpload => StorylineStage::Persistence,
+            WebVulnCategory::InfoLeak => StorylineStage::Clue,
+            _ => StorylineStage::InitialAccess,
+        };
+        let (src, dst) = stream_ips
+            .get(&wf.stream_id)
+            .cloned()
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let frame_1b = wf.frame_number;
+        events.push(StorylineEvent {
+            id: 0,
+            stage,
+            severity: wf.severity,
+            title: format!("[{}] {} {}", wf.category.label(), wf.method, wf.path),
+            detail: format!("{} | 命中：{}", wf.location, wf.rule),
+            src_ip: src,
+            dst_ip: dst,
+            stream_id: Some(wf.stream_id),
+            frame_number: frame_1b,
+            ts_rel_ms: ts_for_frame(frame_1b),
+            source_module: "web_audit".to_string(),
+        });
+    }
+
+    for ws in webshell_findings {
+        let stage = match ws.family {
+            WebshellFamily::OneLiner if ws.variant.contains("Dropper") => {
+                StorylineStage::Persistence
+            }
+            _ => StorylineStage::Execution,
+        };
+        let sev = match ws.confidence {
+            WebshellConfidence::Confirmed => Severity::Critical,
+            WebshellConfidence::High => Severity::High,
+            WebshellConfidence::Medium => Severity::Medium,
+        };
+        let (src, dst) = stream_ips
+            .get(&ws.stream_id)
+            .cloned()
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let mut detail = format!("加密={} 置信度={}", ws.cipher, ws.confidence.label());
+        if let Some(ref k) = ws.matched_key {
+            detail.push_str(&format!(" 密钥={k}"));
+        }
+        if let Some(ref dr) = ws.decrypted_request {
+            let s: String = dr.chars().take(120).collect();
+            detail.push_str(&format!(" | 请求: {s}"));
+        }
+        events.push(StorylineEvent {
+            id: 0,
+            stage,
+            severity: sev,
+            title: format!("{} {}{}", ws.variant, ws.host, ws.path),
+            detail,
+            src_ip: src,
+            dst_ip: dst,
+            stream_id: Some(ws.stream_id),
+            frame_number: ws.frame_number,
+            ts_rel_ms: ts_for_frame(ws.frame_number),
+            source_module: "webshell".to_string(),
+        });
+    }
+
+    for tn in tunnel_findings {
+        let sev = match tn.confidence {
+            WebshellConfidence::Confirmed => Severity::Critical,
+            WebshellConfidence::High => Severity::High,
+            WebshellConfidence::Medium => Severity::Medium,
+        };
+        let (src, dst) = stream_ips
+            .get(&tn.stream_id)
+            .cloned()
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::C2,
+            severity: sev,
+            title: format!("代理隧道 {} ({})", tn.kind.label(), tn.endpoint),
+            detail: tn.indicators.join("；"),
+            src_ip: src,
+            dst_ip: dst,
+            stream_id: Some(tn.stream_id),
+            frame_number: tn.frame_number,
+            ts_rel_ms: ts_for_frame(tn.frame_number),
+            source_module: "tunnel".to_string(),
+        });
+    }
+
+    for bc in &intel.beacons {
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::C2,
+            severity: bc.severity,
+            title: format!(
+                "心跳周期 {}:{} ({})",
+                bc.dst_ip,
+                bc.dst_port,
+                bc.bucket.label()
+            ),
+            detail: format!(
+                "间隔中位数={:.1}s 相对抖动={:.2} 样本={} ({})",
+                bc.median_interval_ms / 1000.0,
+                bc.jitter_ratio,
+                bc.sample_count,
+                bc.source
+            ),
+            src_ip: Some(bc.src_ip.clone()),
+            dst_ip: Some(bc.dst_ip.clone()),
+            stream_id: Some(bc.sample_stream_id),
+            frame_number: Some(bc.first_frame),
+            ts_rel_ms: ts_for_frame(Some(bc.first_frame)),
+            source_module: "intel.beacon".to_string(),
+        });
+    }
+
+    for sb in sql_blinds {
+        let first_frame = sb
+            .first_frame
+            .or_else(|| sb.positions.first().and_then(|c| c.frame_number));
+        let resolved_sid = sb.stream_id.or_else(|| {
+            first_frame
+                .and_then(|f| index.packets.get(f.saturating_sub(1) as usize))
+                .map(|rec| rec.stream_id)
+                .filter(|&sid| sid != crate::model::NO_STREAM)
+        });
+        let (src, dst) = resolved_sid
+            .and_then(|sid| stream_ips.get(&sid).cloned())
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or_else(|| (Some(sb.host.clone()), None));
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Exfiltration,
+            severity: Severity::High,
+            title: format!("SQL 盲注还原 ({}{})", sb.host, sb.path),
+            detail: format!("还原文本: {}（{} 字符）", sb.recovered, sb.positions.len()),
+            src_ip: src,
+            dst_ip: dst,
+            stream_id: resolved_sid,
+            frame_number: first_frame,
+            ts_rel_ms: ts_for_frame(first_frame),
+            source_module: "ctf.sqli".to_string(),
+        });
+    }
+
+    for dc in dns_coverts {
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Exfiltration,
+            severity: Severity::High,
+            title: format!("DNS 隐蔽信道 ({})", dc.base_domain),
+            detail: format!("查询={} 解码={}", dc.query_count, dc.encoding_guess),
+            src_ip: None,
+            dst_ip: Some(dc.base_domain.clone()),
+            stream_id: None,
+            frame_number: dc.first_frame,
+            ts_rel_ms: ts_for_frame(dc.first_frame),
+            source_module: "ctf.dns".to_string(),
+        });
+    }
+
+    for ic in icmp_coverts {
+        let parsed_ips = parse_icmp_mode_ips(&ic.mode);
+        let src_ip = ic
+            .src_ip
+            .clone()
+            .or_else(|| parsed_ips.map(|(s, _)| s.to_string()));
+        let dst_ip = ic
+            .dst_ip
+            .clone()
+            .or_else(|| parsed_ips.map(|(_, d)| d.to_string()));
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Exfiltration,
+            severity: Severity::High,
+            title: format!("ICMP 隐蔽信道 ({})", ic.mode),
+            detail: format!(
+                "包数={} 编码={} 预览={}",
+                ic.packet_count, ic.encoding_guess, ic.decoded_preview
+            ),
+            src_ip,
+            dst_ip,
+            stream_id: None,
+            frame_number: ic.first_frame,
+            ts_rel_ms: ts_for_frame(ic.first_frame),
+            source_module: "ctf.icmp".to_string(),
+        });
+    }
+
+    for art in artifacts {
+        if art.risks.is_empty() {
+            continue;
+        }
+        let sev = if art
+            .risks
+            .iter()
+            .any(|r| matches!(r, ArtifactRisk::PolyglotTail | ArtifactRisk::Executable))
+        {
+            Severity::High
+        } else {
+            Severity::Medium
+        };
+        let (src, dst) = stream_ips
+            .get(&art.stream_id)
+            .cloned()
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let first_frame = index
+            .streams
+            .get(art.stream_id as usize)
+            .map(|s| s.first_pkt.saturating_add(1));
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Clue,
+            severity: sev,
+            title: format!("可疑提取文件：{} ({:?})", art.filename, art.risks),
+            detail: format!(
+                "SHA256={} | {} B | {}",
+                &art.sha256[..art.sha256.len().min(12)],
+                art.size,
+                art.detected_mime
+            ),
+            src_ip: src,
+            dst_ip: dst,
+            stream_id: Some(art.stream_id),
+            frame_number: first_frame,
+            ts_rel_ms: ts_for_frame(first_frame),
+            source_module: "extract".to_string(),
+        });
+    }
+
+    let total_clues = clues.len();
+    let clues_truncated = total_clues > MAX_STORYLINE_CLUES;
+    for cl in clues.iter().take(MAX_STORYLINE_CLUES) {
+        let sev = match cl.kind {
+            ClueKind::Flag | ClueKind::Credential => Severity::High,
+            _ => Severity::Medium,
+        };
+        events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Clue,
+            severity: sev,
+            title: format!("[{:?}] {} ({})", cl.kind, cl.matched, cl.source),
+            detail: cl.snippet.clone(),
+            src_ip: None,
+            dst_ip: None,
+            stream_id: cl.stream_id,
+            frame_number: cl.frame_number,
+            ts_rel_ms: ts_for_frame(cl.frame_number),
+            source_module: "search".to_string(),
+        });
+    }
+
+    events.sort_by(|a, b| {
+        a.frame_number
+            .unwrap_or(u32::MAX)
+            .cmp(&b.frame_number.unwrap_or(u32::MAX))
+            .then_with(|| a.stage.cmp(&b.stage))
+            .then_with(|| {
+                a.stream_id
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.stream_id.unwrap_or(u32::MAX))
+            })
+    });
+
+    let total_events = events.len();
+    let truncated = total_events > MAX_STORYLINE_EVENTS;
+    if truncated {
+        events.truncate(MAX_STORYLINE_EVENTS);
+    }
+    for (i, ev) in events.iter_mut().enumerate() {
+        ev.id = i + 1;
+    }
+
+    let high_ep = intel
+        .endpoints
+        .iter()
+        .filter(|e| matches!(e.risk_level, Severity::High | Severity::Critical))
+        .count();
+    let total_beacons = intel.total_beacons.max(intel.beacons.len());
+    let total_scans = intel.total_scans.max(intel.scans.len());
+    let top_lists_truncated = intel.endpoints.len() > MAX_STORYLINE_TOP_LIST
+        || intel.endpoints_truncated
+        || total_beacons > MAX_STORYLINE_TOP_LIST
+        || total_scans > MAX_STORYLINE_TOP_LIST;
+    let has_degradation = intel.packet_fallback_skipped
+        || intel.beacon_samples_truncated
+        || intel.beacon_keys_truncated
+        || intel.sni_truncated;
+    let degrade_suffix = if has_degradation {
+        "（部分检测受上限影响已降级，详见提示）"
+    } else {
+        ""
+    };
+    let summary = format!(
+        "共梳理 {} 个攻击线事件（高危/严重端点 {} 个，心跳周期 {} 组，扫描 {} 组，代理隧道 {} 条，Webshell {} 条）。{}",
+        total_events,
+        high_ep,
+        total_beacons,
+        total_scans,
+        tunnel_findings.len(),
+        webshell_findings.len(),
+        degrade_suffix,
+    );
+
+    StorylineReport {
+        file,
+        format: format!("{:?}", index.format),
+        stats: index.stats.clone(),
+        summary,
+        top_endpoints: intel
+            .endpoints
+            .iter()
+            .take(MAX_STORYLINE_TOP_LIST)
+            .cloned()
+            .collect(),
+        beacons: intel
+            .beacons
+            .iter()
+            .take(MAX_STORYLINE_TOP_LIST)
+            .cloned()
+            .collect(),
+        scans: intel
+            .scans
+            .iter()
+            .take(MAX_STORYLINE_TOP_LIST)
+            .cloned()
+            .collect(),
+        events,
+        total_events,
+        truncated,
+        total_clues,
+        clues_truncated,
+        top_lists_truncated,
+        packet_fallback_skipped: intel.packet_fallback_skipped,
+        beacon_samples_truncated: intel.beacon_samples_truncated,
+        beacon_keys_truncated: intel.beacon_keys_truncated,
+        sni_truncated: intel.sni_truncated,
+    }
+}
+
+pub fn render_storyline_markdown(report: &StorylineReport) -> String {
+    let mut out = String::new();
+    out.push_str("# futilewire 离线攻击线报告\n\n");
+    out.push_str(&format!("- 文件：`{}`\n", report.file));
+    out.push_str(&format!("- 格式：`{}`\n", report.format));
+    out.push_str(&format!("- 数据包：{}\n", report.stats.packet_count));
+    out.push_str(&format!(
+        "- 时长：{:.2} s\n",
+        report.stats.duration_ms as f64 / 1000.0
+    ));
+    out.push_str(&format!("- 摘要：{}\n\n", report.summary));
+    let deg_notes = report.degradation_notes();
+    if !deg_notes.is_empty() {
+        out.push_str(&format!("> 降级提示：{}。\n\n", deg_notes.join("；")));
+    }
+
+    if !report.top_endpoints.is_empty() {
+        out.push_str(&format!("## 高风险端点 TOP {MAX_STORYLINE_TOP_LIST}\n\n"));
+        out.push_str(
+            "| IP | 风险分 | 等级 | 发送/接收 (B) | 告警数 | 依据 |\n|---|---|---|---|---|---|\n",
+        );
+        for e in &report.top_endpoints {
+            let reason = if e.reasons.is_empty() {
+                "-".to_string()
+            } else {
+                e.reasons.join("；")
+            };
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {}/{} | {} | {} |\n",
+                md_escape_cell(&e.ip),
+                e.risk_score,
+                e.risk_level.label(),
+                e.bytes_sent,
+                e.bytes_recv,
+                e.alerts.total(),
+                md_escape_cell(&reason)
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !report.beacons.is_empty() {
+        out.push_str("## 心跳周期候选 (RITA 改进版)\n\n");
+        out.push_str("| 源 -> 目标 | 协议 | 分桶 | 中位间隔 | 相对抖动 | 样本 | 评分 |\n|---|---|---|---|---|---|---|\n");
+        for b in &report.beacons {
+            out.push_str(&format!(
+                "| `{}` -> `{}:{}` | {} | {} | {:.2}s | {:.3} | {} | {:.2} |\n",
+                b.src_ip,
+                b.dst_ip,
+                b.dst_port,
+                b.proto,
+                b.bucket.label(),
+                b.median_interval_ms / 1000.0,
+                b.jitter_ratio,
+                b.sample_count,
+                b.score
+            ));
+        }
+        out.push('\n');
+    }
+
+    out.push_str(&format!("## 因果时序事件 ({})\n\n", report.events.len()));
+    if report.truncated || report.clues_truncated || report.top_lists_truncated {
+        let mut notes = Vec::new();
+        if report.truncated {
+            notes.push(format!(
+                "总事件数 {}，仅导出前 {} 条",
+                report.total_events,
+                report.events.len()
+            ));
+        }
+        if report.clues_truncated {
+            notes.push(format!(
+                "线索共 {} 条，仅纳入前 {} 条",
+                report.total_clues, MAX_STORYLINE_CLUES
+            ));
+        }
+        if report.top_lists_truncated {
+            notes.push(format!(
+                "端点/心跳/扫描概览表仅展示 TOP {MAX_STORYLINE_TOP_LIST}"
+            ));
+        }
+        out.push_str(&format!("> 提示：{}。\n\n", notes.join("；")));
+    }
+    if report.events.is_empty() {
+        out.push_str("未发现显著攻击或异常事件。\n");
+    } else {
+        for ev in &report.events {
+            let loc = match (ev.frame_number, ev.stream_id) {
+                (Some(f), Some(s)) => format!("帧 #{f} / 流 #{s}"),
+                (Some(f), None) => format!("帧 #{f}"),
+                (None, Some(s)) => format!("流 #{s}"),
+                (None, None) => "-".to_string(),
+            };
+            out.push_str(&format!(
+                "- **#{} [{} | {}]** {}（{}，来源 `{}`）\n  - {}\n",
+                ev.id,
+                ev.stage.label(),
+                ev.severity.label(),
+                md_escape_cell(&ev.title),
+                loc,
+                ev.source_module,
+                md_escape_cell(&ev.detail)
+            ));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{
+        CaptureFormat, CaptureStats, PacketMeta, PacketRecord, StreamSummary, proto,
+    };
+    use std::net::Ipv4Addr;
+
+    fn mk_ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    fn mk_beacon_index(intervals_ms: &[u64], noise_streams: usize) -> CaptureIndex {
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        let mut t_us: i64 = 1_000_000;
+        let c2_src = mk_ip(10, 0, 0, 42);
+        let c2_dst = mk_ip(198, 51, 100, 9);
+
+        for (i, &dt) in intervals_ms.iter().enumerate() {
+            let pkt_idx = packets.len() as u32;
+            let sid = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: t_us,
+                caplen: 120,
+                origlen: 120,
+                stream_id: sid,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id: sid,
+                proto_stream_ord: sid,
+                proto: TransportProto::Tcp,
+                src_ip: c2_src,
+                dst_ip: c2_dst,
+                src_port: 50000 + i as u16,
+                dst_port: 8443,
+                packet_count: 2,
+                bytes_a2b: 256,
+                bytes_b2a: 128,
+                first_pkt: pkt_idx,
+                last_pkt: pkt_idx,
+                truncated: false,
+                app_proto: Some("TLS".to_string()),
+            });
+            t_us += (dt as i64) * 1000;
+        }
+
+        // Add normal background hosts with random non-periodic traffic
+        for i in 0..noise_streams {
+            let pkt_idx = packets.len() as u32;
+            let sid = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 37_000,
+                caplen: 500,
+                origlen: 500,
+                stream_id: sid,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id: sid,
+                proto_stream_ord: sid,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 0, 1, (i % 20 + 1) as u8),
+                dst_ip: mk_ip(93, 184, 216, 34),
+                src_port: 40000 + i as u16,
+                dst_port: 443,
+                packet_count: 5,
+                bytes_a2b: 400,
+                bytes_b2a: 4000,
+                first_pkt: pkt_idx,
+                last_pkt: pkt_idx,
+                truncated: false,
+                app_proto: Some("TLS".to_string()),
+            });
+        }
+
+        // Add a non-standard port HTTP stream + rare IP SNI
+        let pkt_idx = packets.len() as u32;
+        let sid = streams.len() as u32;
+        packets.push(PacketRecord {
+            file_offset: 0,
+            ts_rel_us: 200_000_000,
+            caplen: 200,
+            origlen: 200,
+            stream_id: sid,
+            proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+            link_type: 1,
+        });
+        streams.push(StreamSummary {
+            id: sid,
+            proto_stream_ord: sid,
+            proto: TransportProto::Tcp,
+            src_ip: c2_src,
+            dst_ip: mk_ip(203, 0, 113, 55),
+            src_port: 55111,
+            dst_port: 4444,
+            packet_count: 4,
+            bytes_a2b: 200,
+            bytes_b2a: 200,
+            first_pkt: pkt_idx,
+            last_pkt: pkt_idx,
+            truncated: false,
+            app_proto: Some("HTTP".to_string()),
+        });
+        let mut meta = HashMap::new();
+        meta.insert(
+            pkt_idx,
+            PacketMeta {
+                tls_sni: Some("203.0.113.55".to_string()),
+                ..Default::default()
+            },
+        );
+
+        CaptureIndex {
+            path: std::path::PathBuf::from("synthetic.pcap"),
+            format: CaptureFormat::Pcap,
+            base_ts_us: 0,
+            dir_b2a: vec![0u8; packets.len().div_ceil(8)],
+            stream_packets: (0..streams.len()).map(|i| vec![i as u32]).collect(),
+            ts_missing: vec![0u8; packets.len().div_ceil(8)],
+            reassembled_frags: HashMap::new(),
+            non_stream_endpoints: HashMap::new(),
+            tcp_flags_per_pkt: vec![0u8; packets.len()],
+            max_global_bytes: 512 * 1024 * 1024,
+            packets,
+            meta,
+            streams,
+            secrets: Vec::new(),
+            stats: CaptureStats::default(),
+        }
+    }
+
+    #[test]
+    fn detects_slow_jittered_beacon_and_ranks_compromised_host_first() {
+        // Slow 60s C2 beacon with ~8% jitter (56s..64s) mixed with background noise.
+        let intervals = [60_000, 56_000, 63_000, 59_000, 64_000, 61_000, 57_000];
+        let index = mk_beacon_index(&intervals, 12);
+        let intel = analyze_intel(&index, &[], &[], &[], &[], &[], &[], &[]);
+
+        assert!(!intel.beacons.is_empty(), "expected beacon candidate");
+        assert_eq!(intel.beacons[0].src_ip, "10.0.0.42");
+        assert_eq!(intel.beacons[0].bucket, BeaconBucket::Slow);
+        assert!(intel.beacons[0].jitter_ratio <= 0.15);
+        assert_eq!(intel.beacons[0].severity, Severity::High);
+
+        assert!(!intel.port_mismatches.is_empty());
+        assert_eq!(intel.port_mismatches[0].dst_port, 4444);
+        assert!(!intel.rare_snis.is_empty());
+
+        // Compromised host must rank #1 above background noise hosts.
+        assert_eq!(intel.endpoints[0].ip, "10.0.0.42");
+        assert!(intel.endpoints[0].risk_score >= 30);
+
+        let storyline = build_storyline(
+            "synthetic.pcap".to_string(),
+            &index,
+            &intel,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(!storyline.events.is_empty());
+        let md = render_storyline_markdown(&storyline);
+        assert!(md.contains("高风险端点 TOP 15"));
+        assert!(md.contains("10.0.0.42"));
+        assert!(md.contains("心跳周期"));
+    }
+
+    #[test]
+    fn detects_vertical_port_scan_and_storyline_jump_links() {
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        let src = mk_ip(10, 1, 1, 5);
+        let dst = mk_ip(10, 1, 1, 100);
+        for p in 1..=20u16 {
+            let idx = packets.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (p as i64) * 50_000,
+                caplen: 60,
+                origlen: 60,
+                stream_id: idx,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id: idx,
+                proto_stream_ord: idx,
+                proto: TransportProto::Tcp,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 40000 + p,
+                dst_port: p,
+                packet_count: 1,
+                bytes_a2b: 60,
+                bytes_b2a: 0,
+                first_pkt: idx,
+                last_pkt: idx,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let index = CaptureIndex {
+            path: std::path::PathBuf::from("scan.pcap"),
+            format: CaptureFormat::Pcap,
+            base_ts_us: 0,
+            dir_b2a: vec![0u8; packets.len().div_ceil(8)],
+            stream_packets: (0..streams.len()).map(|i| vec![i as u32]).collect(),
+            ts_missing: vec![0u8; packets.len().div_ceil(8)],
+            reassembled_frags: HashMap::new(),
+            non_stream_endpoints: HashMap::new(),
+            tcp_flags_per_pkt: vec![0u8; packets.len()],
+            max_global_bytes: 512 * 1024 * 1024,
+            packets,
+            meta: HashMap::new(),
+            streams,
+            secrets: Vec::new(),
+            stats: CaptureStats::default(),
+        };
+        let intel = analyze_intel(&index, &[], &[], &[], &[], &[], &[], &[]);
+        assert_eq!(intel.scans.len(), 1);
+        assert_eq!(intel.scans[0].kind, "垂直端口扫描");
+        assert_eq!(intel.scans[0].distinct_count, 20);
+        let sl = build_storyline(
+            "scan.pcap".to_string(),
+            &index,
+            &intel,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(sl.events[0].stage, StorylineStage::Recon);
+        assert!(sl.events[0].frame_number.is_some());
+        assert!(sl.events[0].stream_id.is_some());
+    }
+
+    fn mk_empty_index(packets: Vec<PacketRecord>, streams: Vec<StreamSummary>) -> CaptureIndex {
+        let pkt_len = packets.len();
+        let stream_count = streams.len();
+        CaptureIndex {
+            path: std::path::PathBuf::from("m10.pcap"),
+            format: CaptureFormat::PcapNg,
+            base_ts_us: 0,
+            dir_b2a: vec![0u8; pkt_len.div_ceil(8)],
+            stream_packets: (0..stream_count).map(|_| Vec::new()).collect(),
+            ts_missing: vec![0u8; pkt_len.div_ceil(8)],
+            reassembled_frags: HashMap::new(),
+            non_stream_endpoints: HashMap::new(),
+            tcp_flags_per_pkt: vec![0x18u8; pkt_len], // PSH+ACK by default
+            max_global_bytes: 512 * 1024 * 1024,
+            packets,
+            meta: HashMap::new(),
+            streams,
+            secrets: Vec::new(),
+            stats: CaptureStats::default(),
+        }
+    }
+
+    fn set_bit(bits: &mut [u8], idx: usize) {
+        bits[idx >> 3] |= 1 << (idx & 7);
+    }
+
+    #[test]
+    fn m10_01_packet_fallback_respects_dir_b2a_and_skips_tcp_ctrl() {
+        let src = mk_ip(10, 0, 0, 5);
+        let dst = mk_ip(10, 0, 0, 9);
+        // Case A: b2a-only periodic stream with EMPTY sparse meta => 0 beacons
+        let packets: Vec<PacketRecord> = (0..8)
+            .map(|i| PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 10_000_000,
+                caplen: 120,
+                origlen: 120,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            })
+            .collect();
+        let streams = vec![StreamSummary {
+            id: 0,
+            proto_stream_ord: 0,
+            proto: TransportProto::Tcp,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 51000,
+            dst_port: 9999,
+            packet_count: 8,
+            bytes_a2b: 0,
+            bytes_b2a: 960,
+            first_pkt: 0,
+            last_pkt: 7,
+            truncated: false,
+            app_proto: None,
+        }];
+        let mut idx = mk_empty_index(packets, streams);
+        for i in 0..8 {
+            set_bit(&mut idx.dir_b2a, i);
+        }
+        let report = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert!(
+            report.beacons.is_empty(),
+            "b2a-only stream must not be flagged as client beacon: {:?}",
+            report.beacons
+        );
+
+        // Case B: bidirectional interleaved + SYN/pure-ACK noise => only 6 a2b data packets counted
+        let mut pkts = Vec::new();
+        let mut flags = Vec::new();
+        let mut b2a_indices = Vec::new();
+        for i in 0..6 {
+            let base = (i as i64) * 10_000_000;
+            // a2b data packet
+            pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: base,
+                caplen: 120,
+                origlen: 120,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            flags.push(0x18); // PSH+ACK
+            // interleaved b2a packet
+            b2a_indices.push(pkts.len());
+            pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: base + 1_000_000,
+                caplen: 120,
+                origlen: 120,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            flags.push(0x18);
+            // tiny pure ACK noise on a2b
+            pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: base + 2_000_000,
+                caplen: 54,
+                origlen: 54,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            flags.push(0x10);
+        }
+        let last = (pkts.len() - 1) as u32;
+        let st = vec![StreamSummary {
+            id: 0,
+            proto_stream_ord: 0,
+            proto: TransportProto::Tcp,
+            src_ip: src,
+            dst_ip: dst,
+            src_port: 51000,
+            dst_port: 9999,
+            packet_count: pkts.len() as u32,
+            bytes_a2b: 720,
+            bytes_b2a: 720,
+            first_pkt: 0,
+            last_pkt: last,
+            truncated: false,
+            app_proto: None,
+        }];
+        let mut idx2 = mk_empty_index(pkts, st);
+        idx2.tcp_flags_per_pkt = flags;
+        for bi in b2a_indices {
+            set_bit(&mut idx2.dir_b2a, bi);
+        }
+        let rep2 = analyze_intel(&idx2, &[], &[], &[], &[], &[], &[], &[]);
+        assert_eq!(rep2.beacons.len(), 1);
+        assert_eq!(rep2.beacons[0].sample_count, 6);
+        assert_eq!(rep2.beacons[0].median_interval_ms, 10_000.0);
+    }
+
+    #[test]
+    fn m10_02_scan_filters_normal_https_browsing_and_ftp_data() {
+        let client = mk_ip(10, 0, 0, 5);
+        // Normal browsing to 12 HTTPS sites (800B up / 50KB down)
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        for i in 0..12u8 {
+            let id = i as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 500_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::TCP | proto::TLS,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Tcp,
+                src_ip: client,
+                dst_ip: mk_ip(93, 184, 216, 1 + i),
+                src_port: 50000 + i as u16,
+                dst_port: 443,
+                packet_count: 40,
+                bytes_a2b: 800,
+                bytes_b2a: 50_000,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: Some("TLS".to_string()),
+            });
+        }
+        // Passive FTP-like bulk downloads across 20 distinct ephemeral ports to same server
+        // with `app_proto: None` (matching real `reader.rs` output; M11-01).
+        let ftp_srv = mk_ip(10, 0, 0, 20);
+        for i in 0..20u16 {
+            let id = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 10_000_000 + (i as i64) * 100_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Tcp,
+                src_ip: client,
+                dst_ip: ftp_srv,
+                src_port: 51000 + i,
+                dst_port: 30000 + i,
+                packet_count: 20,
+                bytes_a2b: 200,
+                bytes_b2a: 8000,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let idx = mk_empty_index(packets, streams);
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert!(
+            rep.scans.is_empty(),
+            "normal HTTPS browsing and FTP-DATA should not trigger scans: {:?}",
+            rep.scans
+        );
+        let c = rep.endpoints.iter().find(|e| e.ip == "10.0.0.5").unwrap();
+        assert_eq!(c.alerts.scan, 0);
+        assert_eq!(c.risk_score, 0);
+
+        // Positive horizontal scan on non-standard port 9999 with tiny unanswered probes
+        let mut p2 = Vec::new();
+        let mut s2 = Vec::new();
+        for i in 0..12u8 {
+            let id = i as u32;
+            p2.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 10_000,
+                caplen: 60,
+                origlen: 60,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            s2.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Tcp,
+                src_ip: client,
+                dst_ip: mk_ip(10, 9, 0, 1 + i),
+                src_port: 41000 + i as u16,
+                dst_port: 9999,
+                packet_count: 1,
+                bytes_a2b: 60,
+                bytes_b2a: 0,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let rep2 = analyze_intel(&mk_empty_index(p2, s2), &[], &[], &[], &[], &[], &[], &[]);
+        assert_eq!(rep2.scans.len(), 1);
+        assert_eq!(rep2.scans[0].kind, "水平主机扫描");
+    }
+
+    #[test]
+    fn m10_03_missing_timestamp_bitmap_not_treated_as_zero() {
+        let packets = vec![
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 0, // missing ts, reader stores 0 and sets ts_missing bit
+                caplen: 100,
+                origlen: 100,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 120_000_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            },
+        ];
+        let streams = vec![StreamSummary {
+            id: 0,
+            proto_stream_ord: 0,
+            proto: TransportProto::Tcp,
+            src_ip: mk_ip(10, 0, 0, 1),
+            dst_ip: mk_ip(10, 0, 0, 2),
+            src_port: 12345,
+            dst_port: 80,
+            packet_count: 2,
+            bytes_a2b: 100,
+            bytes_b2a: 100,
+            first_pkt: 0,
+            last_pkt: 1,
+            truncated: false,
+            app_proto: None,
+        }];
+        let mut idx = mk_empty_index(packets, streams);
+        set_bit(&mut idx.ts_missing, 0);
+        assert!(!idx.packet_has_timestamp(0));
+        assert!(idx.packet_has_timestamp(1));
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert!(
+            rep.long_conns.is_empty(),
+            "missing first timestamp must not produce fake 120s long conn: {:?}",
+            rep.long_conns
+        );
+    }
+
+    #[test]
+    fn m10_04_icmp_covert_and_domain_host_sqli_attributed() {
+        let packets = vec![PacketRecord {
+            file_offset: 0,
+            ts_rel_us: 5_000_000,
+            caplen: 100,
+            origlen: 100,
+            stream_id: 0,
+            proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+            link_type: 1,
+        }];
+        let streams = vec![StreamSummary {
+            id: 0,
+            proto_stream_ord: 0,
+            proto: TransportProto::Tcp,
+            src_ip: mk_ip(10, 0, 0, 1),
+            dst_ip: mk_ip(10, 0, 0, 2),
+            src_port: 40000,
+            dst_port: 80,
+            packet_count: 2,
+            bytes_a2b: 100,
+            bytes_b2a: 100,
+            first_pkt: 0,
+            last_pkt: 0,
+            truncated: false,
+            app_proto: Some("HTTP".to_string()),
+        }];
+        let idx = mk_empty_index(packets, streams);
+        let icmps = vec![
+            // Bracketed mode fallback without structured fields
+            IcmpCovertResult {
+                mode: "payload_concat [10.0.0.1->10.0.0.2]".to_string(),
+                packet_count: 4,
+                encoding_guess: "ascii".to_string(),
+                raw_len: 4,
+                decoded_preview: "flag".to_string(),
+                detected_mime: None,
+                alt_candidates: Vec::new(),
+                payload_truncated: false,
+                src_ip: None,
+                dst_ip: None,
+                first_frame: Some(1),
+                decoded_bytes: Vec::new(),
+            },
+            // Structured single-pair fields without IP suffix in mode
+            IcmpCovertResult {
+                mode: "payload_concat".to_string(),
+                packet_count: 3,
+                encoding_guess: "ascii".to_string(),
+                raw_len: 3,
+                decoded_preview: "abc".to_string(),
+                detected_mime: None,
+                alt_candidates: Vec::new(),
+                payload_truncated: false,
+                src_ip: Some("10.0.0.3".to_string()),
+                dst_ip: Some("10.0.0.4".to_string()),
+                first_frame: Some(1),
+                decoded_bytes: Vec::new(),
+            },
+        ];
+        let sqls = vec![SqlBlindResult {
+            host: "vuln.example.com".to_string(),
+            path: "/item".to_string(),
+            method: "GET".to_string(),
+            kind: "boolean".to_string(),
+            true_baseline: "len > 100".to_string(),
+            recovered: "ok".to_string(),
+            positions: Vec::new(),
+            probe_count: 6,
+            notes: Vec::new(),
+            stream_id: Some(0),
+            first_frame: Some(1),
+        }];
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &sqls, &[], &icmps);
+        let ep1 = rep.endpoints.iter().find(|e| e.ip == "10.0.0.1").unwrap();
+        assert_eq!(ep1.alerts.icmp_covert, 1);
+        assert_eq!(ep1.alerts.sqli_blind, 1);
+        let ep2 = rep.endpoints.iter().find(|e| e.ip == "10.0.0.2").unwrap();
+        assert_eq!(ep2.alerts.sqli_blind, 1);
+        let ep3 = rep.endpoints.iter().find(|e| e.ip == "10.0.0.3").unwrap();
+        assert_eq!(ep3.alerts.icmp_covert, 1);
+
+        let sl = build_storyline(
+            "m10.pcap".to_string(),
+            &idx,
+            &rep,
+            &[],
+            &[],
+            &[],
+            &sqls,
+            &[],
+            &icmps,
+            &[],
+            &[],
+        );
+        let icmp_ev = sl
+            .events
+            .iter()
+            .find(|e| e.source_module == "ctf.icmp")
+            .unwrap();
+        assert_eq!(icmp_ev.src_ip.as_deref(), Some("10.0.0.1"));
+        assert_eq!(icmp_ev.frame_number, Some(1));
+        assert_eq!(icmp_ev.ts_rel_ms, Some(5000));
+        let sqli_ev = sl
+            .events
+            .iter()
+            .find(|e| e.source_module == "ctf.sqli")
+            .unwrap();
+        assert_eq!(sqli_ev.stream_id, Some(0));
+        assert_eq!(sqli_ev.src_ip.as_deref(), Some("10.0.0.1"));
+    }
+
+    #[test]
+    fn m10_07_beacon_calibration_port_mismatch_infoleak_and_md_escape() {
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        let client = mk_ip(192, 168, 1, 10);
+        // 5 periodic UDP broadcast packets -> must be ignored
+        for i in 0..5 {
+            let id = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 5_000_000,
+                caplen: 80,
+                origlen: 80,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::UDP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Udp,
+                src_ip: client,
+                dst_ip: mk_ip(192, 168, 1, 255),
+                src_port: 54915,
+                dst_port: 54915,
+                packet_count: 1,
+                bytes_a2b: 80,
+                bytes_b2a: 0,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        // 5 periodic NTP UDP 123 packets -> downgraded to Low and not counted in endpoint risk score
+        for i in 0..5 {
+            let id = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 64_000_000,
+                caplen: 90,
+                origlen: 90,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::UDP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Udp,
+                src_ip: client,
+                dst_ip: mk_ip(129, 6, 15, 28),
+                src_port: 49123,
+                dst_port: 123,
+                packet_count: 2,
+                bytes_a2b: 90,
+                bytes_b2a: 90,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        // HTTP stream where ephemeral src_port happens to be 8080, dst_port is 4444 -> must flag port mismatch
+        let id = streams.len() as u32;
+        packets.push(PacketRecord {
+            file_offset: 0,
+            ts_rel_us: 1_000_000,
+            caplen: 120,
+            origlen: 120,
+            stream_id: id,
+            proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+            link_type: 1,
+        });
+        streams.push(StreamSummary {
+            id,
+            proto_stream_ord: id,
+            proto: TransportProto::Tcp,
+            src_ip: client,
+            dst_ip: mk_ip(203, 0, 113, 9),
+            src_port: 8080,
+            dst_port: 4444,
+            packet_count: 2,
+            bytes_a2b: 120,
+            bytes_b2a: 120,
+            first_pkt: id,
+            last_pkt: id,
+            truncated: false,
+            app_proto: Some("HTTP".to_string()),
+        });
+        let idx = mk_empty_index(packets, streams);
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert!(
+            rep.beacons.iter().all(|b| !b.dst_ip.ends_with(".255")),
+            "broadcast beacon must be excluded: {:?}",
+            rep.beacons
+        );
+        let ntp = rep.beacons.iter().find(|b| b.dst_port == 123).unwrap();
+        assert_eq!(ntp.severity, Severity::Low);
+        assert!(ntp.note.is_some());
+        let ep = rep
+            .endpoints
+            .iter()
+            .find(|e| e.ip == "192.168.1.10")
+            .unwrap();
+        assert_eq!(ep.alerts.beacon, 0);
+        assert_eq!(ep.alerts.port_mismatch, 1);
+
+        // Reversed DNS replies (well-known src_port 53 -> 20 ephemeral dst_ports) must NOT
+        // trigger DNS port mismatch or vertical port scan.
+        let mut dns_pkts = Vec::new();
+        let mut dns_streams = Vec::new();
+        for p in 0..20u16 {
+            let sid = p as u32;
+            dns_pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (p as i64) * 100_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: sid,
+                proto_flags: proto::IPV4 | proto::UDP | proto::DNS,
+                link_type: 1,
+            });
+            dns_streams.push(StreamSummary {
+                id: sid,
+                proto_stream_ord: sid,
+                proto: TransportProto::Udp,
+                src_ip: mk_ip(203, 0, 113, 53),
+                dst_ip: mk_ip(192, 0, 2, 44),
+                src_port: 53,
+                dst_port: 40000 + p,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 0,
+                first_pkt: sid,
+                last_pkt: sid,
+                truncated: false,
+                app_proto: Some("DNS".to_string()),
+            });
+        }
+        let dns_rep = analyze_intel(
+            &mk_empty_index(dns_pkts, dns_streams),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(dns_rep.port_mismatches.is_empty());
+        assert!(dns_rep.scans.is_empty());
+
+        let wf = vec![WebFinding {
+            stream_id: id,
+            frame_number: Some(1),
+            method: "GET".to_string(),
+            path: "/.env|test\nline2".to_string(),
+            status: Some(200),
+            location: "path".to_string(),
+            category: WebVulnCategory::InfoLeak,
+            severity: Severity::Medium,
+            rule: "env".to_string(),
+            raw_excerpt: "SECRET".to_string(),
+            decoded_excerpt: "x|y".to_string(),
+            decode_chain: Vec::new(),
+        }];
+        let sl = build_storyline(
+            "m10.pcap".to_string(),
+            &idx,
+            &rep,
+            &wf,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(sl.events[0].stage, StorylineStage::Clue);
+        let md = render_storyline_markdown(&sl);
+        assert!(md.contains("\\|test line2"));
+    }
+
+    #[test]
+    fn m10_07_scan_alerts_counted_beyond_cap() {
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        let dst = mk_ip(10, 8, 0, 1);
+        for host_i in 0..130u16 {
+            let src = mk_ip(10, 20, (host_i / 250) as u8, (host_i % 250 + 1) as u8);
+            for p in 1..=15u16 {
+                let id = streams.len() as u32;
+                packets.push(PacketRecord {
+                    file_offset: 0,
+                    ts_rel_us: (p as i64) * 10_000,
+                    caplen: 60,
+                    origlen: 60,
+                    stream_id: id,
+                    proto_flags: proto::IPV4 | proto::TCP,
+                    link_type: 1,
+                });
+                streams.push(StreamSummary {
+                    id,
+                    proto_stream_ord: id,
+                    proto: TransportProto::Tcp,
+                    src_ip: src,
+                    dst_ip: dst,
+                    src_port: 40000 + p,
+                    dst_port: p,
+                    packet_count: 1,
+                    bytes_a2b: 60,
+                    bytes_b2a: 0,
+                    first_pkt: id,
+                    last_pkt: id,
+                    truncated: false,
+                    app_proto: None,
+                });
+            }
+        }
+        let rep = analyze_intel(
+            &mk_empty_index(packets, streams),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(rep.total_scans, 130);
+        assert!(rep.scans_truncated);
+        assert_eq!(rep.scans.len(), MAX_SCAN_FINDINGS);
+        let credited = rep.endpoints.iter().filter(|e| e.alerts.scan == 1).count();
+        assert_eq!(credited, 130);
+    }
+
+    #[test]
+    fn m11_01_real_pcap_passive_ftp_does_not_flag_vertical_scan() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_raw_tcp_pkt(
+            pcap: &mut Vec<u8>,
+            ts_sec: u32,
+            src: [u8; 4],
+            dst: [u8; 4],
+            sport: u16,
+            dport: u16,
+            seq: u32,
+            flags: u8,
+            payload: &[u8],
+        ) {
+            let ip_len = 20 + 20 + payload.len();
+            let mut pkt = Vec::with_capacity(ip_len);
+            pkt.extend_from_slice(&[0x45, 0x00]);
+            pkt.extend_from_slice(&(ip_len as u16).to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 64, 6, 0x00, 0x00]);
+            pkt.extend_from_slice(&src);
+            pkt.extend_from_slice(&dst);
+            pkt.extend_from_slice(&sport.to_be_bytes());
+            pkt.extend_from_slice(&dport.to_be_bytes());
+            pkt.extend_from_slice(&seq.to_be_bytes());
+            pkt.extend_from_slice(&0u32.to_be_bytes());
+            pkt.extend_from_slice(&[0x50, flags, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00]);
+            pkt.extend_from_slice(payload);
+
+            pcap.extend_from_slice(&ts_sec.to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&pkt);
+        }
+
+        // LINKTYPE_RAW (101) global PCAP header (little-endian)
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&101u32.to_le_bytes());
+
+        let client = [10, 0, 0, 5];
+        let server = [10, 0, 0, 20];
+        // FTP control stream on port 21
+        push_raw_tcp_pkt(
+            &mut pcap,
+            1,
+            client,
+            server,
+            51000,
+            21,
+            1,
+            0x18,
+            b"USER anonymous\r\n",
+        );
+        push_raw_tcp_pkt(
+            &mut pcap,
+            1,
+            server,
+            client,
+            21,
+            51000,
+            1,
+            0x18,
+            b"227 Entering Passive Mode (10,0,0,20,117,48)\r\n",
+        );
+        // 20 passive bulk data channels (app_proto = None in real reader)
+        let bulk = vec![b'D'; 2000];
+        for i in 0..20u16 {
+            let dport = 30000 + i;
+            let sport = 51001 + i;
+            let ts = 2 + i as u32;
+            push_raw_tcp_pkt(
+                &mut pcap, ts, client, server, sport, dport, 1, 0x18, b"GETFIL",
+            );
+            push_raw_tcp_pkt(&mut pcap, ts, server, client, dport, sport, 1, 0x18, &bulk);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "fw_m11_ftp_{}_{}.pcap",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &pcap).unwrap();
+        let idx =
+            crate::reader::index_capture(&path, &crate::model::ReassemblyConfig::default(), |_| {})
+                .unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert!(
+            rep.scans.is_empty(),
+            "real passive FTP pcap must not trigger vertical scan: {:?}",
+            rep.scans
+        );
+        let c = rep.endpoints.iter().find(|e| e.ip == "10.0.0.5").unwrap();
+        assert_eq!(c.alerts.scan, 0);
+    }
+
+    #[test]
+    fn m11_04_storyline_summary_and_truncation_flags() {
+        let idx = mk_empty_index(Vec::new(), Vec::new());
+        let intel = IntelReport {
+            total_beacons: 300,
+            beacons_truncated: true,
+            total_scans: 200,
+            scans_truncated: true,
+            ..Default::default()
+        };
+        let clues: Vec<ClueHit> = (0..65)
+            .map(|i| ClueHit {
+                kind: ClueKind::RegexHit,
+                source: "http".to_string(),
+                stream_id: Some(0),
+                frame_number: Some(i + 1),
+                matched: "m".to_string(),
+                snippet: "s".to_string(),
+            })
+            .collect();
+        let sl = build_storyline(
+            "trunc.pcap".to_string(),
+            &idx,
+            &intel,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &clues,
+        );
+        assert!(sl.clues_truncated);
+        assert_eq!(sl.total_clues, 65);
+        assert!(sl.top_lists_truncated);
+        assert!(sl.summary.contains("心跳周期 300 组"));
+        assert!(sl.summary.contains("扫描 200 组"));
+        let md = render_storyline_markdown(&sl);
+        assert!(md.contains("线索共 65 条"));
+        assert!(md.contains("TOP 15"));
+    }
+
+    #[test]
+    fn m12_01_beacon_after_40k_noise_keys_is_still_detected() {
+        let mut packets = Vec::with_capacity(40_005);
+        let mut streams = Vec::with_capacity(40_005);
+        // 40,000 single-sample distinct noise keys (above previous 32,768 cap)
+        for i in 0..40_000u32 {
+            let b2 = ((i >> 8) & 0xFF) as u8;
+            let b3 = (i & 0xFF) as u8;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 1000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: i,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id: i,
+                proto_stream_ord: i,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 100, b2, b3),
+                dst_ip: mk_ip(198, 51, 100, 1),
+                src_port: 40000,
+                dst_port: 443,
+                packet_count: 2,
+                bytes_a2b: 200,
+                bytes_b2a: 200,
+                first_pkt: i,
+                last_pkt: i,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        // Periodic 5-sample C2 beacon placed AFTER all 40,000 noise keys
+        let c2_src = mk_ip(10, 0, 0, 1);
+        let c2_dst = mk_ip(10, 0, 0, 2);
+        for k in 0..5u32 {
+            let id = streams.len() as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 100_000_000 + (k as i64) * 10_000_000,
+                caplen: 120,
+                origlen: 120,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Tcp,
+                src_ip: c2_src,
+                dst_ip: c2_dst,
+                src_port: 50000 + k as u16,
+                dst_port: 8443,
+                packet_count: 2,
+                bytes_a2b: 240,
+                bytes_b2a: 120,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let idx = mk_empty_index(packets, streams);
+        let rep = analyze_intel(&idx, &[], &[], &[], &[], &[], &[], &[]);
+        assert_eq!(rep.total_beacons, 1);
+        assert_eq!(rep.beacons.len(), 1);
+        assert_eq!(rep.beacons[0].src_ip, "10.0.0.1");
+        assert_eq!(rep.beacons[0].dst_port, 8443);
+        assert_eq!(rep.beacons[0].severity, Severity::High);
+        assert!(!rep.beacon_keys_truncated);
+        assert!(!rep.beacon_samples_truncated);
+    }
+
+    #[test]
+    fn m12_03_endpoint_topk_is_bounded_and_deterministic() {
+        let mut packets = Vec::with_capacity(600);
+        let mut streams = Vec::with_capacity(600);
+        let dst = mk_ip(198, 51, 100, 99);
+        for i in 0..600u32 {
+            let src = mk_ip(10, 50, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8);
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 10_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: i,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id: i,
+                proto_stream_ord: i,
+                proto: TransportProto::Tcp,
+                src_ip: src,
+                dst_ip: dst,
+                src_port: 40000,
+                dst_port: 443,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 100,
+                first_pkt: i,
+                last_pkt: i,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let rep = analyze_intel(
+            &mk_empty_index(packets, streams),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(rep.total_endpoints, 601);
+        assert!(rep.endpoints_truncated);
+        assert_eq!(rep.endpoints.len(), MAX_ENDPOINT_ROWS);
+        // Server has highest bytes, then client IPs sorted ascending on equal score/bytes.
+        assert_eq!(rep.endpoints[0].ip, "198.51.100.99");
+        assert_eq!(rep.endpoints[1].ip, "10.50.0.0");
+    }
+
+    #[test]
+    fn m13_01_beacon_key_sample_truncation_and_prefilter_collision_safety() {
+        // 1) Stream-level key truncation and sample truncation with small injected limits.
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        for key_idx in 0..3u32 {
+            let dst = mk_ip(10, 0, 0, (key_idx + 10) as u8);
+            for k in 0..6u32 {
+                let id = streams.len() as u32;
+                packets.push(PacketRecord {
+                    file_offset: 0,
+                    ts_rel_us: (k as i64) * 10_000_000,
+                    caplen: 120,
+                    origlen: 120,
+                    stream_id: id,
+                    proto_flags: proto::IPV4 | proto::TCP,
+                    link_type: 1,
+                });
+                streams.push(StreamSummary {
+                    id,
+                    proto_stream_ord: id,
+                    proto: TransportProto::Tcp,
+                    src_ip: mk_ip(10, 0, 0, 1),
+                    dst_ip: dst,
+                    src_port: 40000 + id as u16,
+                    dst_port: 8443,
+                    packet_count: 2,
+                    bytes_a2b: 200,
+                    bytes_b2a: 100,
+                    first_pkt: id,
+                    last_pkt: id,
+                    truncated: false,
+                    app_proto: None,
+                });
+            }
+        }
+        let limits = IntelLimits {
+            max_beacon_stream_keys: 2,
+            max_beacon_samples_per_key: 5,
+            max_packet_fallback_packets: 200_000,
+            beacon_filter_len: 16,
+            beacon_stream_min_samples: 4,
+            beacon_packet_min_samples: 6,
+            max_tracked_snis: 64,
+        };
+        let rep = analyze_intel_with_limits(
+            &mk_empty_index(packets, streams),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &limits,
+        );
+        assert!(rep.beacon_keys_truncated);
+        assert!(rep.beacon_samples_truncated);
+        assert_eq!(rep.total_beacons, 2);
+
+        // 2) Packet-level key truncation with 2 single-stream periodic flows and cap = 1.
+        let mut pkts = Vec::new();
+        let mut sts = Vec::new();
+        for s_idx in 0..2u32 {
+            let first = pkts.len() as u32;
+            for k in 0..7u32 {
+                pkts.push(PacketRecord {
+                    file_offset: 0,
+                    ts_rel_us: (k as i64) * 10_000_000,
+                    caplen: 140,
+                    origlen: 140,
+                    stream_id: s_idx,
+                    proto_flags: proto::IPV4 | proto::UDP,
+                    link_type: 1,
+                });
+            }
+            sts.push(StreamSummary {
+                id: s_idx,
+                proto_stream_ord: s_idx,
+                proto: TransportProto::Udp,
+                src_ip: mk_ip(10, 1, 0, 1),
+                dst_ip: mk_ip(10, 1, 0, (s_idx + 2) as u8),
+                src_port: 50000 + s_idx as u16,
+                dst_port: 9000,
+                packet_count: 7,
+                bytes_a2b: 980,
+                bytes_b2a: 0,
+                first_pkt: first,
+                last_pkt: pkts.len() as u32 - 1,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let pkt_idx = mk_empty_index(pkts, sts);
+        let pkt_limits = IntelLimits {
+            max_beacon_stream_keys: 1,
+            max_beacon_samples_per_key: 16,
+            max_packet_fallback_packets: 1000,
+            beacon_filter_len: 16,
+            beacon_stream_min_samples: 4,
+            beacon_packet_min_samples: 6,
+            max_tracked_snis: 64,
+        };
+        let pkt_rep = analyze_intel_with_limits(
+            &pkt_idx,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &pkt_limits,
+        );
+        assert!(pkt_rep.beacon_keys_truncated);
+        assert_eq!(pkt_rep.total_beacons, 1);
+
+        // 3) Pre-filter collisions (tiny filter_len = 2) must not cause false-positive beacons.
+        let mut col_pkts = Vec::new();
+        let mut col_sts = Vec::new();
+        for i in 0..20u32 {
+            col_pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 10_000_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: i,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            col_sts.push(StreamSummary {
+                id: i,
+                proto_stream_ord: i,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 2, 0, (i + 1) as u8),
+                dst_ip: mk_ip(198, 51, 100, 1),
+                src_port: 40000,
+                dst_port: 8443,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 100,
+                first_pkt: i,
+                last_pkt: i,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let col_limits = IntelLimits {
+            beacon_filter_len: 2,
+            ..IntelLimits::DEFAULT
+        };
+        let col_rep = analyze_intel_with_limits(
+            &mk_empty_index(col_pkts, col_sts),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &col_limits,
+        );
+        assert_eq!(col_rep.total_beacons, 0);
+    }
+
+    #[test]
+    fn m13_02_storyline_carries_degradation_flags_and_markdown_notice() {
+        let idx = mk_empty_index(vec![], vec![]);
+        let intel = IntelReport {
+            packet_fallback_skipped: true,
+            beacon_samples_truncated: true,
+            beacon_keys_truncated: true,
+            sni_truncated: true,
+            ..IntelReport::default()
+        };
+        let sl = build_storyline(
+            "test.pcap".to_string(),
+            &idx,
+            &intel,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(sl.packet_fallback_skipped);
+        assert!(sl.beacon_samples_truncated);
+        assert!(sl.beacon_keys_truncated);
+        assert!(sl.sni_truncated);
+        assert!(sl.summary.contains("降级"));
+        let md = render_storyline_markdown(&sl);
+        assert!(md.contains("降级提示"));
+        assert!(md.contains(&MAX_BEACON_STREAM_KEYS.to_string()));
+        assert!(md.contains(&MAX_BEACON_SAMPLES_PER_KEY.to_string()));
+        assert!(md.contains(&MAX_PACKET_FALLBACK_PACKETS.to_string()));
+        assert!(md.contains(&MAX_TRACKED_SNIS.to_string()));
+    }
+
+    #[test]
+    fn m13_03_sni_counts_is_bounded_and_sets_truncated_flag() {
+        let mut pkts = Vec::new();
+        let mut sts = Vec::new();
+        let mut meta = std::collections::HashMap::new();
+        for i in 0..5u32 {
+            pkts.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: (i as i64) * 1000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: i,
+                proto_flags: proto::IPV4 | proto::TCP | proto::TLS,
+                link_type: 1,
+            });
+            sts.push(StreamSummary {
+                id: i,
+                proto_stream_ord: i,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 3, 0, 1),
+                dst_ip: mk_ip(198, 51, 100, 10),
+                src_port: 40000 + i as u16,
+                dst_port: 443,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 100,
+                first_pkt: i,
+                last_pkt: i,
+                truncated: false,
+                app_proto: Some("TLS".to_string()),
+            });
+            meta.insert(
+                i,
+                PacketMeta {
+                    tls_sni: Some(format!("host-{i}.xyz")),
+                    ..PacketMeta::default()
+                },
+            );
+        }
+        let mut idx = mk_empty_index(pkts, sts);
+        idx.meta = meta;
+        let limits = IntelLimits {
+            max_tracked_snis: 3,
+            ..IntelLimits::DEFAULT
+        };
+        let rep = analyze_intel_with_limits(&idx, &[], &[], &[], &[], &[], &[], &[], None, &limits);
+        assert!(rep.sni_truncated);
+        assert_eq!(rep.total_rare_snis, 3);
+    }
+}

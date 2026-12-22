@@ -10,15 +10,15 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact, FilterError,
-    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, NO_STREAM, PacketDetail,
-    ReassemblyConfig, SqlBlindResult, StreamPayload, TunnelFinding, UsbHidResult, WebFinding,
-    WebshellFinding, WebshellKeyConfig, analyze_dns_covert_cancellable,
-    analyze_icmp_covert_cancellable, analyze_proxy_tunnels_cancellable,
+    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, NO_STREAM,
+    PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload, TunnelFinding,
+    UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig, analyze_dns_covert_cancellable,
+    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
     analyze_sql_blind_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
     audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
-    decode_stream_segments_cancellable, extract_artifacts, extract_http_transactions,
-    filter_packets, find_default_clues_cancellable, index_capture, proto,
-    run_decode_chain_cancellable, search_clues_cancellable,
+    build_storyline, decode_stream_segments_cancellable, extract_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues_cancellable, index_capture,
+    proto, render_storyline_markdown, run_decode_chain_cancellable, search_clues_cancellable,
 };
 use futilewire_tshark::{TsharkBridge, TsharkStatus};
 
@@ -27,6 +27,7 @@ use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
 use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
+use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline_view};
 use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
 use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
@@ -40,6 +41,8 @@ enum ActiveTab {
     Workbench,
     Decode,
     Analysis,
+    Intel,
+    Storyline,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +73,8 @@ fn split_endpoint_ip(ep: &str) -> (&str, bool) {
     (ep, false)
 }
 
+type WebshellRescanPayload = (Vec<WebshellFinding>, Box<IntelReport>, Box<StorylineReport>);
+
 enum WorkerEvent {
     IndexProgress {
         capture_gen: u64,
@@ -94,6 +99,8 @@ enum WorkerEvent {
         dns_coverts: Vec<DnsCovertChannel>,
         icmp_coverts: Vec<IcmpCovertResult>,
         usb_hid: Box<UsbHidResult>,
+        intel: Box<IntelReport>,
+        storyline: Box<StorylineReport>,
     },
     WorkbenchScanFailed {
         capture_gen: u64,
@@ -103,7 +110,7 @@ enum WorkerEvent {
     WebshellRescanDone {
         capture_gen: u64,
         rescan_gen: u64,
-        result: Result<Vec<WebshellFinding>, String>,
+        result: Result<WebshellRescanPayload, String>,
     },
     CluesDone {
         capture_gen: u64,
@@ -220,8 +227,11 @@ pub struct FutilewireApp {
     dns_coverts: Vec<DnsCovertChannel>,
     icmp_coverts: Vec<IcmpCovertResult>,
     usb_hid: UsbHidResult,
+    intel_report: IntelReport,
+    storyline_report: Option<StorylineReport>,
     decode_ui: DecodeUiState,
     analysis_ui: AnalysisUiState,
+    intel_ui: IntelUiState,
     workbench_scanning_gen: Option<u64>,
     scan_cancel: Option<Arc<AtomicBool>>,
     clues_searching: bool,
@@ -311,8 +321,11 @@ impl FutilewireApp {
             dns_coverts: Vec::new(),
             icmp_coverts: Vec::new(),
             usb_hid: UsbHidResult::default(),
+            intel_report: IntelReport::default(),
+            storyline_report: None,
             decode_ui: DecodeUiState::default(),
             analysis_ui: AnalysisUiState::default(),
+            intel_ui: IntelUiState::default(),
             workbench_scanning_gen: None,
             scan_cancel: None,
             clues_searching: false,
@@ -477,6 +490,33 @@ impl FutilewireApp {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                let intel = analyze_intel_cancellable(
+                    &cap,
+                    &txns,
+                    &web_findings,
+                    &webshell_findings,
+                    &tunnel_findings,
+                    &sql_blinds,
+                    &dns_coverts,
+                    &icmp_coverts,
+                    Some(&cancel),
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let storyline = build_storyline(
+                    cap.path.display().to_string(),
+                    &cap,
+                    &intel,
+                    &web_findings,
+                    &webshell_findings,
+                    &tunnel_findings,
+                    &sql_blinds,
+                    &dns_coverts,
+                    &icmp_coverts,
+                    &artifacts,
+                    &clues,
+                );
                 Some(WorkerEvent::WorkbenchScanDone {
                     capture_gen,
                     scan_gen,
@@ -492,6 +532,8 @@ impl FutilewireApp {
                     dns_coverts,
                     icmp_coverts,
                     usb_hid: Box::new(usb_hid),
+                    intel: Box::new(intel),
+                    storyline: Box::new(storyline),
                 })
             }));
             match outcome {
@@ -511,7 +553,11 @@ impl FutilewireApp {
     }
 
     fn spawn_webshell_rescan(&mut self, keys: Vec<String>, try_defaults: bool) {
-        if self.capture.is_none() || self.http_txns.is_empty() {
+        let Some(cap) = self.capture.clone() else {
+            self.webshell_status_msg = Some(("当前抓包无 HTTP 事务，无法重解密".to_string(), true));
+            return;
+        };
+        if self.http_txns.is_empty() {
             self.webshell_status_msg = Some(("当前抓包无 HTTP 事务，无法重解密".to_string(), true));
             return;
         }
@@ -524,6 +570,13 @@ impl FutilewireApp {
         let rescan_gen = self.webshell_rescan_gen;
         let capture_gen = self.capture_gen;
         let txns = self.http_txns.clone();
+        let web_findings = self.web_findings.clone();
+        let tunnel_findings = self.tunnel_findings.clone();
+        let sql_blinds = self.sql_blinds.clone();
+        let dns_coverts = self.dns_coverts.clone();
+        let icmp_coverts = self.icmp_coverts.clone();
+        let artifacts = self.artifacts.clone();
+        let clues = self.clues.clone();
         let tx = self.tx.clone();
         self.webshell_rescanning = true;
         self.webshell_status_msg = Some(("正在重解密...".to_string(), false));
@@ -534,12 +587,47 @@ impl FutilewireApp {
         };
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyze_webshells_cancellable(&txns, &cfg, Some(&cancel))
+                let ws = analyze_webshells_cancellable(&txns, &cfg, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let intel = analyze_intel_cancellable(
+                    &cap,
+                    &txns,
+                    &web_findings,
+                    &ws,
+                    &tunnel_findings,
+                    &sql_blinds,
+                    &dns_coverts,
+                    &icmp_coverts,
+                    Some(&cancel),
+                );
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let storyline = build_storyline(
+                    cap.path.display().to_string(),
+                    &cap,
+                    &intel,
+                    &web_findings,
+                    &ws,
+                    &tunnel_findings,
+                    &sql_blinds,
+                    &dns_coverts,
+                    &icmp_coverts,
+                    &artifacts,
+                    &clues,
+                );
+                Some((ws, Box::new(intel), Box::new(storyline)))
             }));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            let result = outcome.map_err(|_| "Webshell 重解密发生内部异常".to_string());
+            let result = match outcome {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => return,
+                Err(_) => Err("Webshell 重解密发生内部异常".to_string()),
+            };
             let _ = tx.send(WorkerEvent::WebshellRescanDone {
                 capture_gen,
                 rescan_gen,
@@ -680,6 +768,71 @@ impl FutilewireApp {
                 result,
             });
         });
+    }
+
+    fn handle_intel_action(&mut self, action: IntelAction, cap: &CaptureIndex) {
+        match action {
+            IntelAction::FollowStream(sid) => self.open_stream(sid),
+            IntelAction::JumpPacket(pkt_idx) => {
+                self.active_tab = ActiveTab::Packets;
+                self.select_packet(pkt_idx);
+            }
+            IntelAction::FilterIp(ip) => {
+                let field = if ip.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_ipv6()) {
+                    "ipv6.addr"
+                } else {
+                    "ip.addr"
+                };
+                self.filter_input = format!("{field} == {ip}");
+                self.active_tab = ActiveTab::Packets;
+                self.apply_filter();
+            }
+            IntelAction::Rescan => self.spawn_workbench_scan(),
+            IntelAction::ExportStorylineMd | IntelAction::ExportStorylineJson => {
+                let is_json = matches!(action, IntelAction::ExportStorylineJson);
+                let Some(ref sl) = self.storyline_report else {
+                    self.intel_ui.export_status =
+                        Some(("暂无攻击线可导出，请先完成扫描".to_string(), true));
+                    return;
+                };
+                let default_name = if is_json {
+                    "futilewire-storyline.json"
+                } else {
+                    "futilewire-storyline.md"
+                };
+                let ext = if is_json { "json" } else { "md" };
+                let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name(default_name)
+                    .add_filter("Report", &[ext])
+                    .save_file()
+                else {
+                    return;
+                };
+                if let Some(cap_dir) = cap.path.parent()
+                    && futilewire_core::extract::is_same_or_inside_dir(cap_dir, &dest)
+                {
+                    self.intel_ui.export_status =
+                        Some(("禁止将报告导出到原抓包文件所在目录树内".to_string(), true));
+                    return;
+                }
+                let content = if is_json {
+                    serde_json::to_string_pretty(sl).map_err(|e| e.to_string())
+                } else {
+                    Ok(render_storyline_markdown(sl))
+                };
+                match content.and_then(|txt| {
+                    std::fs::write(&dest, txt).map_err(|e| format!("写入失败：{e}"))
+                }) {
+                    Ok(()) => {
+                        self.intel_ui.export_status =
+                            Some((format!("已导出：{}", dest.display()), false));
+                    }
+                    Err(e) => {
+                        self.intel_ui.export_status = Some((e, true));
+                    }
+                }
+            }
+        }
     }
 
     fn apply_filter(&mut self) {
@@ -850,6 +1003,9 @@ impl FutilewireApp {
                             self.dns_coverts.clear();
                             self.icmp_coverts.clear();
                             self.usb_hid = UsbHidResult::default();
+                            self.intel_report = IntelReport::default();
+                            self.storyline_report = None;
+                            self.intel_ui.export_status = None;
                             self.analysis_ui.reset_caches();
                             self.analysis_ui.selected_finding_idx = None;
                             self.analysis_ui.selected_webshell_idx = None;
@@ -886,6 +1042,8 @@ impl FutilewireApp {
                     dns_coverts,
                     icmp_coverts,
                     usb_hid,
+                    intel,
+                    storyline,
                 } => {
                     if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
                         continue;
@@ -902,6 +1060,8 @@ impl FutilewireApp {
                     self.dns_coverts = dns_coverts;
                     self.icmp_coverts = icmp_coverts;
                     self.usb_hid = *usb_hid;
+                    self.intel_report = *intel;
+                    self.storyline_report = Some(*storyline);
                     self.analysis_ui.reset_caches();
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
@@ -933,12 +1093,18 @@ impl FutilewireApp {
                     self.webshell_rescanning = false;
                     self.webshell_rescan_cancel = None;
                     match result {
-                        Ok(findings) => {
+                        Ok((findings, intel, storyline)) => {
                             let n = findings.len();
                             self.webshell_findings = findings;
+                            self.intel_report = *intel;
+                            self.storyline_report = Some(*storyline);
                             self.analysis_ui.selected_webshell_idx = None;
-                            self.webshell_status_msg =
-                                Some((format!("重解密完成：{n} 条 Webshell"), false));
+                            self.webshell_status_msg = Some((
+                                format!(
+                                    "重解密完成：{n} 条 Webshell（端点风险与攻击线已同步刷新）"
+                                ),
+                                false,
+                            ));
                         }
                         Err(e) => {
                             self.webshell_status_msg = Some((e, true));
@@ -960,6 +1126,21 @@ impl FutilewireApp {
                         Ok(hits) => {
                             self.clues = hits;
                             self.workbench_ui.status_msg = None;
+                            if let Some(ref cap) = self.capture {
+                                self.storyline_report = Some(build_storyline(
+                                    cap.path.display().to_string(),
+                                    cap,
+                                    &self.intel_report,
+                                    &self.web_findings,
+                                    &self.webshell_findings,
+                                    &self.tunnel_findings,
+                                    &self.sql_blinds,
+                                    &self.dns_coverts,
+                                    &self.icmp_coverts,
+                                    &self.artifacts,
+                                    &self.clues,
+                                ));
+                            }
                         }
                         Err(e) => {
                             self.workbench_ui.status_msg = Some((format!("检索失败：{e}"), true));
@@ -1418,28 +1599,47 @@ impl FutilewireApp {
             }
         }
 
-        ui.add_space(16.0);
-        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
-        ui.add_space(4.0);
-
-        Self::nav_item(
+        let intel_badge = if !self.intel_report.beacons.is_empty() {
+            Some(format!("{}", self.intel_report.beacons.len()))
+        } else {
+            None
+        };
+        if Self::nav_item(
             ui,
             &t,
             IconKind::Endpoints,
             "端点与心跳",
-            Some("M3"),
-            false,
-            false,
-        );
-        Self::nav_item(
+            intel_badge.as_deref(),
+            self.active_tab == ActiveTab::Intel,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Intel;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        let sl_badge = self
+            .storyline_report
+            .as_ref()
+            .filter(|s| !s.events.is_empty())
+            .map(|s| format!("{}", s.events.len()));
+        if Self::nav_item(
             ui,
             &t,
             IconKind::Timeline,
             "攻击线",
-            Some("M3"),
-            false,
-            false,
-        );
+            sl_badge.as_deref(),
+            self.active_tab == ActiveTab::Storyline,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Storyline;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        ui.add_space(16.0);
+        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
+        ui.add_space(4.0);
         Self::nav_item(
             ui,
             &t,
@@ -3223,6 +3423,57 @@ impl eframe::App for FutilewireApp {
                                 self.active_tab = ActiveTab::Decode;
                             }
                         }
+                    }
+                }
+                ActiveTab::Intel => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    if let Some(act) = show_intel_view(
+                        ui,
+                        &t,
+                        &cap,
+                        &self.intel_report,
+                        scanning,
+                        &mut self.intel_ui,
+                    ) {
+                        self.handle_intel_action(act, &cap);
+                    }
+                }
+                ActiveTab::Storyline => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    let fallback = StorylineReport {
+                        file: cap.path.display().to_string(),
+                        format: format!("{:?}", cap.format),
+                        stats: cap.stats.clone(),
+                        summary: "尚未完成后台扫描，点击“重新生成”即可构建攻击线。".to_string(),
+                        top_endpoints: Vec::new(),
+                        beacons: Vec::new(),
+                        scans: Vec::new(),
+                        events: Vec::new(),
+                        total_events: 0,
+                        truncated: false,
+                        total_clues: 0,
+                        clues_truncated: false,
+                        top_lists_truncated: false,
+                        packet_fallback_skipped: false,
+                        beacon_samples_truncated: false,
+                        beacon_keys_truncated: false,
+                        sni_truncated: false,
+                    };
+                    let sl = self.storyline_report.as_ref().unwrap_or(&fallback);
+                    if let Some(act) =
+                        show_storyline_view(ui, &t, &cap, sl, scanning, &mut self.intel_ui)
+                    {
+                        self.handle_intel_action(act, &cap);
                     }
                 }
             });

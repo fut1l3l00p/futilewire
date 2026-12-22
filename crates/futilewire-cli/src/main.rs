@@ -3,13 +3,14 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, ClueHit, DecodeLimits, DecodeOp, FilterError, MAX_TUNNEL_FINDINGS,
-    MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, ReassemblyConfig,
-    WebshellKeyConfig, analyze_dns_covert, analyze_icmp_covert, analyze_proxy_tunnels,
-    analyze_sql_blind, analyze_usb_hid, analyze_webshells, audit_http_transactions, auto_decode,
-    carve_polyglot_children_with_base_id, export_artifact, extract_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues, index_capture, run_decode_chain,
-    search_clues,
+    CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, ExtractedArtifact, FilterError,
+    IntelReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS,
+    ReassemblyConfig, WebshellKeyConfig, YaraMatch, analyze_dns_covert, analyze_icmp_covert,
+    analyze_intel, analyze_proxy_tunnels, analyze_sql_blind, analyze_usb_hid, analyze_webshells,
+    audit_http_transactions, auto_decode, build_storyline, carve_polyglot_children_with_base_id,
+    compile_yara_rules, export_artifact, extract_artifacts, extract_http_transactions,
+    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_yara_rules_file,
+    render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
 use futilewire_tshark::TsharkBridge;
 use serde::Serialize;
@@ -71,6 +72,12 @@ enum Commands {
         /// 保留原始文件名（默认使用哈希命名；仍会清洗危险字符）
         #[arg(long)]
         preserve_name: bool,
+        /// 使用内置或自定义 YARA 规则扫描提取产物（需 `--features yara` 编译）
+        #[arg(long)]
+        yara: bool,
+        /// 自定义 YARA 规则文件路径（留空则使用内置 rules/default.yar）
+        #[arg(long)]
+        yara_rules: Option<PathBuf>,
         /// 以 JSON 清单格式输出
         #[arg(long)]
         json: bool,
@@ -92,7 +99,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 导出预览版攻击线摘要报告（总览与默认线索；完整因果攻击线规划于 M3）
+    /// 导出离线因果攻击线报告（含端点画像、心跳周期、Web/Webshell/隧道/盲注/隐蔽信道与线索）
     Storyline {
         /// PCAP / PCAPNG / btsnoop 路径
         file: PathBuf,
@@ -177,6 +184,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 端点风险仪表盘、改进版心跳周期检测与扫描/长连接/SNI/非标端口异常分析
+    Intel {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 仅输出心跳周期候选
+        #[arg(long)]
+        beacons_only: bool,
+        /// 每类最多输出条数
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -203,18 +224,6 @@ struct FilterReport {
     expr: String,
     match_count: usize,
     sample_frames: Vec<u32>,
-}
-
-#[derive(Serialize)]
-struct StorylineReport {
-    file: String,
-    format: String,
-    stats: CaptureStats,
-    stream_count: usize,
-    meta_entries: usize,
-    http_transaction_count: usize,
-    clue_count: usize,
-    clues: Vec<ClueHit>,
 }
 
 fn normalize_components(path: &Path) -> PathBuf {
@@ -284,60 +293,6 @@ fn ensure_output_outside_capture_tree(file: &Path, out: &Path) -> Result<(), Str
         );
     }
     Ok(())
-}
-
-fn markdown_escape(text: &str) -> String {
-    text.replace('|', "\\|").replace(['\r', '\n'], " ")
-}
-
-fn render_storyline_markdown(report: &StorylineReport) -> String {
-    let mut out = String::new();
-    out.push_str("# futilewire 攻击线报告（预览摘要）\n\n");
-    out.push_str("> 注：当前版本仅汇总总览统计与默认线索；完整因果时序攻击线规划于 M3。\n\n");
-    out.push_str(&format!("- 文件：{}\n", report.file));
-    out.push_str(&format!("- 格式：{}\n", report.format));
-    out.push_str(&format!(
-        "- 包数：{} | 时长：{} ms | 流数：{} | 稀疏元数据：{}\n",
-        report.stats.packet_count,
-        report.stats.duration_ms,
-        report.stream_count,
-        report.meta_entries
-    ));
-    out.push_str(&format!(
-        "- 畸形：{} | 截断：{} | 分片丢弃：{} | HTTP 事务：{} | 线索：{}\n",
-        report.stats.malformed_count,
-        report.stats.truncated_count,
-        report.stats.fragment_drops,
-        report.http_transaction_count,
-        report.clue_count
-    ));
-    out.push_str("\n## 关键线索\n\n");
-    if report.clues.is_empty() {
-        out.push_str("未发现默认线索。\n");
-    } else {
-        out.push_str("| 类型 | 来源 | 流 | 帧 | 命中 | 上下文 |\n");
-        out.push_str("|---|---|---|---|---|---|\n");
-        for clue in &report.clues {
-            let stream = clue
-                .stream_id
-                .map(|id| id.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            let frame = clue
-                .frame_number
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "-".to_string());
-            out.push_str(&format!(
-                "| {:?} | {} | {} | {} | {} | {} |\n",
-                clue.kind,
-                markdown_escape(&clue.source),
-                stream,
-                frame,
-                markdown_escape(&clue.matched),
-                markdown_escape(&clue.snippet)
-            ));
-        }
-    }
-    out
 }
 
 fn run() -> Result<(), String> {
@@ -482,9 +437,28 @@ fn run() -> Result<(), String> {
             out,
             carve_polyglot,
             preserve_name,
+            yara,
+            yara_rules,
             json,
         } => {
             ensure_output_outside_capture_tree(&file, &out)?;
+            let compiled_yara = if yara || yara_rules.is_some() {
+                if !is_yara_enabled() {
+                    return Err(
+                        "当前二进制未启用 `yara` feature，请使用 `cargo build -p futilewire-cli --features yara` 编译"
+                            .to_string(),
+                    );
+                }
+                let src = if let Some(ref rp) = yara_rules {
+                    load_yara_rules_file(rp).map_err(|e| e.to_string())?
+                } else {
+                    DEFAULT_YARA_RULES.to_string()
+                };
+                // Compile once and fail fast even if the capture yields 0 artifacts (M10-06).
+                Some(compile_yara_rules(&src).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
 
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
@@ -502,6 +476,7 @@ fn run() -> Result<(), String> {
             }
 
             let mut exported_paths: Vec<Option<PathBuf>> = Vec::new();
+            let mut artifact_yara_hits: Vec<Option<Vec<YaraMatch>>> = Vec::new();
             let mut skipped_empty = 0usize;
             for a in &artifacts {
                 if a.truncated && a.data.is_empty() {
@@ -511,6 +486,7 @@ fn run() -> Result<(), String> {
                         a.id, a.filename
                     );
                     exported_paths.push(None);
+                    artifact_yara_hits.push(compiled_yara.as_ref().map(|_| Vec::new()));
                     continue;
                 }
                 if preserve_name && futilewire_core::extract::is_dangerous_extension(&a.filename) {
@@ -520,27 +496,72 @@ fn run() -> Result<(), String> {
                     );
                 }
                 let path = export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
+                if let Some(ref compiled) = compiled_yara {
+                    let hits = scan_bytes_with_compiled(&a.data, compiled)
+                        .map_err(|e| format!("YARA 扫描工件 #{} 失败：{e}", a.id))?;
+                    if !hits.is_empty() && !json {
+                        let names: Vec<_> = hits.iter().map(|h| h.rule.as_str()).collect();
+                        eprintln!(
+                            "YARA 命中：工件 #{} ({}) -> {}",
+                            a.id,
+                            a.filename,
+                            names.join(", ")
+                        );
+                    }
+                    artifact_yara_hits.push(Some(hits));
+                } else {
+                    artifact_yara_hits.push(None);
+                }
                 exported_paths.push(Some(path));
             }
 
             if json {
+                #[derive(Serialize)]
+                struct ExtractJsonItem<'a> {
+                    #[serde(flatten)]
+                    artifact: &'a ExtractedArtifact,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    yara_hits: Option<&'a [YaraMatch]>,
+                }
+                let items: Vec<ExtractJsonItem<'_>> = artifacts
+                    .iter()
+                    .zip(artifact_yara_hits.iter())
+                    .map(|(a, hits)| ExtractJsonItem {
+                        artifact: a,
+                        yara_hits: hits.as_deref(),
+                    })
+                    .collect();
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&artifacts).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
                 );
             } else {
                 let ok_count = exported_paths.iter().filter(|p| p.is_some()).count();
+                let yara_total_hits: usize = artifact_yara_hits
+                    .iter()
+                    .filter_map(|h| h.as_ref())
+                    .map(|v| v.len())
+                    .sum();
                 println!(
-                    "共提取 {} 个文件，导出 {ok_count} 个至 {}{}：",
+                    "共提取 {} 个文件，导出 {ok_count} 个至 {}{}{}：",
                     artifacts.len(),
                     out.display(),
                     if skipped_empty > 0 {
                         format!("（跳过 {skipped_empty} 个预算未保留正文的空制品）")
                     } else {
                         String::new()
+                    },
+                    if compiled_yara.is_some() {
+                        format!("（YARA 命中 {yara_total_hits} 条）")
+                    } else {
+                        String::new()
                     }
                 );
-                for (a, p) in artifacts.iter().zip(exported_paths.iter()) {
+                for ((a, p), yhits) in artifacts
+                    .iter()
+                    .zip(exported_paths.iter())
+                    .zip(artifact_yara_hits.iter())
+                {
                     let ord = index
                         .proto_stream_ord_for(a.stream_id)
                         .unwrap_or(a.stream_id);
@@ -566,6 +587,18 @@ fn run() -> Result<(), String> {
                         a.risks,
                         dest_str
                     );
+                    if let Some(hits) = yhits
+                        && !hits.is_empty()
+                    {
+                        let summary: Vec<String> = hits
+                            .iter()
+                            .map(|h| match &h.severity {
+                                Some(s) => format!("{} ({s})", h.rule),
+                                None => h.rule.clone(),
+                            })
+                            .collect();
+                        println!("      YARA: {}", summary.join(", "));
+                    }
                 }
             }
         }
@@ -630,17 +663,49 @@ fn run() -> Result<(), String> {
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
-            let clues = find_default_clues(&index, &txns, 500);
-            let report = StorylineReport {
-                file: file.display().to_string(),
-                format: format!("{:?}", index.format),
-                stats: index.stats.clone(),
-                stream_count: index.streams.len(),
-                meta_entries: index.meta.len(),
-                http_transaction_count: txns.len(),
-                clue_count: clues.len(),
-                clues,
+            let artifacts = extract_artifacts(&index, &txns, 32 * 1024 * 1024);
+            let clues = find_default_clues(&index, &txns, 300);
+            let web_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                audit_http_transactions(&txns, 500)
             };
+            let webshell_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_webshells(&txns, &WebshellKeyConfig::default())
+            };
+            let tunnel_findings = analyze_proxy_tunnels(&index, &txns);
+            let sql_blinds = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_sql_blind(&index, &txns)
+            };
+            let dns_coverts = analyze_dns_covert(&index);
+            let icmp_coverts = analyze_icmp_covert(&index);
+            let intel = analyze_intel(
+                &index,
+                &txns,
+                &web_findings,
+                &webshell_findings,
+                &tunnel_findings,
+                &sql_blinds,
+                &dns_coverts,
+                &icmp_coverts,
+            );
+            let report = build_storyline(
+                file.display().to_string(),
+                &index,
+                &intel,
+                &web_findings,
+                &webshell_findings,
+                &tunnel_findings,
+                &sql_blinds,
+                &dns_coverts,
+                &icmp_coverts,
+                &artifacts,
+                &clues,
+            );
             let rendered = if format == "json" {
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             } else {
@@ -1179,6 +1244,201 @@ fn run() -> Result<(), String> {
                     );
                     if !tn.indicators.is_empty() {
                         println!("      证据：{}", tn.indicators.join("；"));
+                    }
+                }
+            }
+        }
+        Commands::Intel {
+            file,
+            beacons_only,
+            limit,
+            json,
+        } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let web_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                audit_http_transactions(&txns, 500)
+            };
+            let webshell_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_webshells(&txns, &WebshellKeyConfig::default())
+            };
+            let tunnel_findings = analyze_proxy_tunnels(&index, &txns);
+            let sql_blinds = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_sql_blind(&index, &txns)
+            };
+            let dns_coverts = analyze_dns_covert(&index);
+            let icmp_coverts = analyze_icmp_covert(&index);
+            let mut intel = analyze_intel(
+                &index,
+                &txns,
+                &web_findings,
+                &webshell_findings,
+                &tunnel_findings,
+                &sql_blinds,
+                &dns_coverts,
+                &icmp_coverts,
+            );
+            let mut truncated = intel.beacons.len() > limit || intel.beacons_truncated;
+            intel.beacons.truncate(limit);
+            if !beacons_only {
+                truncated |= intel.endpoints.len() > limit
+                    || intel.endpoints_truncated
+                    || intel.scans.len() > limit
+                    || intel.scans_truncated
+                    || intel.long_conns.len() > limit
+                    || intel.long_conns_truncated
+                    || intel.rare_snis.len() > limit
+                    || intel.rare_snis_truncated
+                    || intel.port_mismatches.len() > limit
+                    || intel.port_mismatches_truncated;
+                intel.endpoints.truncate(limit);
+                intel.scans.truncate(limit);
+                intel.long_conns.truncate(limit);
+                intel.rare_snis.truncate(limit);
+                intel.port_mismatches.truncate(limit);
+            } else {
+                intel.endpoints.clear();
+                intel.total_endpoints = 0;
+                intel.endpoints_truncated = false;
+                intel.scans.clear();
+                intel.total_scans = 0;
+                intel.scans_truncated = false;
+                intel.long_conns.clear();
+                intel.total_long_conns = 0;
+                intel.long_conns_truncated = false;
+                intel.rare_snis.clear();
+                intel.total_rare_snis = 0;
+                intel.rare_snis_truncated = false;
+                intel.port_mismatches.clear();
+                intel.total_port_mismatches = 0;
+                intel.port_mismatches_truncated = false;
+            }
+            if json {
+                #[derive(Serialize)]
+                struct IntelCliOutput<'a> {
+                    limit: usize,
+                    beacons_only: bool,
+                    truncated: bool,
+                    #[serde(flatten)]
+                    report: &'a IntelReport,
+                }
+                let out = IntelCliOutput {
+                    limit,
+                    beacons_only,
+                    truncated,
+                    report: &intel,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                for note in intel.degradation_notes() {
+                    println!("提示：{note}");
+                }
+                if !beacons_only {
+                    println!(
+                        "高风险端点 ({}/{})：",
+                        intel.endpoints.len(),
+                        intel.total_endpoints
+                    );
+                    for ep in &intel.endpoints {
+                        println!(
+                            "  [{} | {:>3}] {} | ↑{} ↓{} ({:.1}x) | 告警={} | {}",
+                            ep.risk_level.label(),
+                            ep.risk_score,
+                            ep.ip,
+                            ep.bytes_sent,
+                            ep.bytes_recv,
+                            ep.upload_download_ratio,
+                            ep.alerts.total(),
+                            ep.reasons.join("；")
+                        );
+                    }
+                }
+                println!(
+                    "心跳周期候选 ({}/{})：",
+                    intel.beacons.len(),
+                    intel.total_beacons
+                );
+                for b in &intel.beacons {
+                    println!(
+                        "  [{} | {:.2}] {} -> {}:{} ({}) | {} | 间隔={:.2}s 抖动={:.3} 样本={} ({}){}",
+                        b.severity.label(),
+                        b.score,
+                        b.src_ip,
+                        b.dst_ip,
+                        b.dst_port,
+                        b.proto,
+                        b.bucket.label(),
+                        b.median_interval_ms / 1000.0,
+                        b.jitter_ratio,
+                        b.sample_count,
+                        b.source,
+                        b.note
+                            .as_deref()
+                            .map(|n| format!(" | {n}"))
+                            .unwrap_or_default()
+                    );
+                }
+                if !beacons_only {
+                    println!(
+                        "扫描 ({}/{}) 长连接 ({}/{}) 稀有SNI ({}/{}) 端口错配 ({}/{})",
+                        intel.scans.len(),
+                        intel.total_scans,
+                        intel.long_conns.len(),
+                        intel.total_long_conns,
+                        intel.rare_snis.len(),
+                        intel.total_rare_snis,
+                        intel.port_mismatches.len(),
+                        intel.total_port_mismatches
+                    );
+                    for sc in &intel.scans {
+                        println!(
+                            "  [扫描 | {}] {} {} -> {} ({} 项, 包 #{})",
+                            sc.severity.label(),
+                            sc.kind,
+                            sc.src_ip,
+                            sc.target,
+                            sc.distinct_count,
+                            sc.first_frame
+                        );
+                    }
+                    for pm in &intel.port_mismatches {
+                        println!(
+                            "  [错配 | {}] {} ({}, 包 #{})",
+                            pm.detected_proto, pm.endpoint, pm.reason, pm.first_frame
+                        );
+                    }
+                    for lc in &intel.long_conns {
+                        println!(
+                            "  [长连接] {:.1}s {} ({}, {} B, {} 包, 包 #{})",
+                            lc.duration_ms as f64 / 1000.0,
+                            lc.endpoint,
+                            lc.proto,
+                            lc.total_bytes,
+                            lc.packet_count,
+                            lc.first_frame
+                        );
+                    }
+                    for s in &intel.rare_snis {
+                        println!(
+                            "  [稀有SNI] {} ({} 次) {} -> {}:{} | {} (包 #{})",
+                            s.sni,
+                            s.count,
+                            s.src_ip,
+                            s.dst_ip,
+                            s.dst_port,
+                            s.reason,
+                            s.frame_number
+                        );
                     }
                 }
             }

@@ -44,8 +44,14 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy (with yara feature)
+        run: cargo clippy -p futilewire-core -p futilewire-cli --all-targets --features yara -- -D warnings
+
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Run tests (with yara feature)
+        run: cargo test -p futilewire-core -p futilewire-cli --features yara
 
       - name: Build release binaries
         run: cargo build --release --workspace
@@ -72,6 +78,9 @@ jobs:
 
       - name: Check workspace with MSRV
         run: cargo check --workspace --all-targets
+
+      - name: Check yara feature with MSRV
+        run: cargo check -p futilewire-core -p futilewire-cli --all-targets --features yara
 
   audit:
     name: Security Audit
