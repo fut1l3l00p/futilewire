@@ -12,19 +12,21 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    AuthLateralReport, BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel,
-    DnsDeepReport, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, ExtractedArtifact,
-    FilterError, HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport,
-    LanAnomalyReport, MailReport, NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult,
-    StorylineReport, StreamPayload, SubPcapExportReport, TlsSummary, TunnelFinding, UsbHidResult,
-    WebFinding, WebshellFinding, WebshellKeyConfig, WifiReport, WsReport, analyze_auth_lateral,
-    analyze_bluetooth_cancellable, analyze_dns_covert_cancellable, analyze_dns_deep_cancellable,
-    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_lan_anomalies,
-    analyze_mail_cancellable, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
-    analyze_tls_summary_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
-    analyze_webshells_with_extra_keys, analyze_websocket_cancellable, analyze_wifi_cancellable,
-    audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
-    build_storyline, decode_stream_segments_cancellable, default_quarantine_dir,
+    AuthLateralReport, BtReport, CaptureIndex, ClueHit, CorrelationGraph, DecodeResult,
+    DnsCovertChannel, DnsDeepReport, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput,
+    ExtractedArtifact, FilterError, GraphBuildInput, HttpPathNode, HttpTransaction,
+    IcmpCovertResult, IndexProgress, IntelReport, LanAnomalyReport, MailReport, NO_STREAM,
+    PacketDetail, ReassemblyConfig, Severity, SqlBlindResult, StorylineReport, StreamPayload,
+    SubPcapExportReport, TimeWindow, TimelineHistogram, TlsSummary, TunnelFinding, UsbHidResult,
+    WebFinding, WebshellConfidence, WebshellFinding, WebshellKeyConfig, WifiReport, WsReport,
+    analyze_auth_lateral, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
+    analyze_dns_deep_cancellable, analyze_icmp_covert_cancellable, analyze_intel_cancellable,
+    analyze_lan_anomalies, analyze_mail_cancellable, analyze_proxy_tunnels_cancellable,
+    analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
+    analyze_webshells_cancellable, analyze_webshells_with_extra_keys,
+    analyze_websocket_cancellable, analyze_wifi_cancellable, audit_http_transactions_cancellable,
+    auto_decode_cancellable, build_correlation_graph, build_http_path_tree, build_storyline,
+    build_timeline_histogram, decode_stream_segments_cancellable, default_quarantine_dir,
     export_evidence_bundle, export_subpcap_by_indices, extend_storyline_with_m4,
     extract_candidate_keys_from_artifacts, filter_packets, find_default_clues_cancellable,
     index_capture_cancellable, load_noise_whitelist_file, load_webshell_key_file, proto,
@@ -43,11 +45,15 @@ use futilewire_tshark::{
 use crate::analysis_ui::{AnalysisAction, AnalysisUiState, show_analysis_view};
 use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
 use crate::fonts::LoadedFonts;
+use crate::graph_ui::GraphUiState;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
 use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline_view};
 use crate::lateral_ui::{LateralAction, LateralUiState, show_lateral_view};
-use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
+use crate::overview::{
+    OverviewAction, OverviewStats, OverviewUiState, TimelineBrushState, TimelineWidgetAction,
+    show_overview_dashboard, show_time_window_banner,
+};
 use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
 use crate::tls_ui::{TlsAction, TlsUiState, show_tls_view};
@@ -448,7 +454,13 @@ pub struct FutilewireApp {
     filter_engine: FilterEngine,
     filter_error: Option<String>,
     filter_running: bool,
+    filter_matched_indices: Vec<u32>,
     visible_indices: Vec<u32>,
+    time_window: Option<TimeWindow>,
+    timeline_histogram: TimelineHistogram,
+    timeline_brush: TimelineBrushState,
+    correlation_graph: CorrelationGraph,
+    graph_ui: GraphUiState,
 
     // Resizable Wireshark split ratios
     packet_split_ratio: f32,
@@ -584,7 +596,13 @@ impl FutilewireApp {
             filter_engine: FilterEngine::None,
             filter_error: None,
             filter_running: false,
+            filter_matched_indices: Vec::new(),
             visible_indices: Vec::new(),
+            time_window: None,
+            timeline_histogram: TimelineHistogram::default(),
+            timeline_brush: TimelineBrushState::default(),
+            correlation_graph: CorrelationGraph::default(),
+            graph_ui: GraphUiState::default(),
             selected_frame_idx: None,
             selected_detail: None,
             detail_error: None,
@@ -1501,6 +1519,13 @@ impl FutilewireApp {
                 self.active_tab = ActiveTab::Packets;
                 self.apply_filter();
             }
+            IntelAction::ApplyFilterExpr(expr) => {
+                self.filter_input = expr;
+                self.active_tab = ActiveTab::Packets;
+                self.apply_filter();
+            }
+            IntelAction::SetTimeWindow(tw) => self.set_time_window(Some(tw)),
+            IntelAction::ClearTimeWindow => self.set_time_window(None),
             IntelAction::Rescan => self.spawn_workbench_scan(),
             IntelAction::ExportStorylineMd | IntelAction::ExportStorylineJson => {
                 let is_json = matches!(action, IntelAction::ExportStorylineJson);
@@ -1604,7 +1629,9 @@ impl FutilewireApp {
 
                 let filter_expr =
                     (!self.applied_filter.is_empty()).then(|| self.applied_filter.clone());
-                let matched_packets = (!self.applied_filter.is_empty() && !self.filter_running)
+                let matched_packets = ((!self.applied_filter.is_empty()
+                    || self.time_window.is_some())
+                    && !self.filter_running)
                     .then_some(self.visible_indices.len());
                 let storyline = sl.clone();
                 let intel = self.intel_report.clone();
@@ -1719,6 +1746,177 @@ impl FutilewireApp {
         });
     }
 
+    fn set_time_window(&mut self, window: Option<TimeWindow>) {
+        self.time_window = window;
+        self.recompute_visible_indices();
+    }
+
+    fn recompute_visible_indices(&mut self) {
+        let Some(cap) = &self.capture else {
+            self.visible_indices.clear();
+            return;
+        };
+        let Some(tw) = self.time_window else {
+            self.visible_indices = self.filter_matched_indices.clone();
+            return;
+        };
+        self.visible_indices = self
+            .filter_matched_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let i = idx as usize;
+                if i >= cap.packets.len() || !cap.packet_has_timestamp(i) {
+                    return false;
+                }
+                let abs_ts = cap.base_ts_us.saturating_add(cap.packets[i].ts_rel_us);
+                tw.contains(abs_ts)
+            })
+            .collect();
+    }
+
+    fn rebuild_timeline_and_graph(&mut self) {
+        let Some(cap) = self.capture.clone() else {
+            self.timeline_histogram = TimelineHistogram::default();
+            self.correlation_graph = CorrelationGraph::default();
+            return;
+        };
+        let frame_ts = |frame_no: u32| -> Option<i64> {
+            let idx = frame_no.checked_sub(1)? as usize;
+            let rec = cap.packets.get(idx)?;
+            if !cap.packet_has_timestamp(idx) {
+                return None;
+            }
+            Some(cap.base_ts_us.saturating_add(rec.ts_rel_us))
+        };
+
+        let mut alerts: Vec<(i64, bool)> = Vec::new();
+        for f in &self.web_findings {
+            if let Some(fno) = f.frame_number
+                && let Some(ts) = frame_ts(fno)
+            {
+                alerts.push((
+                    ts,
+                    matches!(f.severity, Severity::High | Severity::Critical),
+                ));
+            }
+        }
+        for f in &self.webshell_findings {
+            if let Some(fno) = f.frame_number
+                && let Some(ts) = frame_ts(fno)
+            {
+                alerts.push((
+                    ts,
+                    matches!(
+                        f.confidence,
+                        WebshellConfidence::High | WebshellConfidence::Confirmed
+                    ),
+                ));
+            }
+        }
+        for f in &self.tunnel_findings {
+            if let Some(fno) = f.frame_number
+                && let Some(ts) = frame_ts(fno)
+            {
+                alerts.push((
+                    ts,
+                    matches!(
+                        f.confidence,
+                        WebshellConfidence::High | WebshellConfidence::Confirmed
+                    ),
+                ));
+            }
+        }
+        for ev in &self.auth_lateral_report.events {
+            if matches!(ev.outcome, futilewire_core::AuthOutcome::Failure)
+                && let Some(ts) = frame_ts(ev.frame_number)
+            {
+                alerts.push((ts, true));
+            }
+        }
+        for hint in &self.auth_lateral_report.lateral_hints {
+            if let Some(ts) = frame_ts(hint.first_frame) {
+                alerts.push((ts, true));
+            }
+        }
+        for a in &self.lan_anomaly_report.arp_anomalies {
+            if a.is_spoof_suspected
+                && let Some(ts) = frame_ts(a.first_frame)
+            {
+                alerts.push((ts, true));
+            }
+        }
+        if self.lan_anomaly_report.rogue_dhcp_suspected {
+            for d in &self.lan_anomaly_report.dhcp_servers {
+                if let Some(ts) = frame_ts(d.first_frame) {
+                    alerts.push((ts, true));
+                }
+            }
+        }
+        for r in &self.lan_anomaly_report.icmp_redirects {
+            if let Some(ts) = frame_ts(r.first_frame) {
+                alerts.push((ts, false));
+            }
+        }
+        for nx in &self.dns_deep_report.nxdomain_bursts {
+            if let Some(ts) = frame_ts(nx.first_frame) {
+                alerts.push((ts, true));
+            }
+        }
+        for dga in &self.dns_deep_report.dga_candidates {
+            if let Some(ts) = frame_ts(dga.first_frame) {
+                alerts.push((ts, true));
+            }
+        }
+        for ff in &self.dns_deep_report.fast_flux_domains {
+            if let Some(ts) = frame_ts(ff.first_frame) {
+                alerts.push((ts, true));
+            }
+        }
+        for doh in &self.dns_deep_report.doh_dot_endpoints {
+            if let Some(ts) = frame_ts(doh.first_frame) {
+                alerts.push((ts, false));
+            }
+        }
+        if let Some(ref sl) = self.storyline_report {
+            for ev in &sl.events {
+                // Skip modules already counted directly from granular reports above.
+                if matches!(
+                    ev.source_module.as_str(),
+                    "web_audit" | "webshell" | "tunnel" | "auth_lateral" | "lan_anomaly"
+                ) {
+                    continue;
+                }
+                let ts_opt = ev.frame_number.and_then(frame_ts).or_else(|| {
+                    ev.ts_rel_ms
+                        .map(|ms| cap.base_ts_us.saturating_add(ms.saturating_mul(1_000)))
+                });
+                if let Some(ts) = ts_opt {
+                    alerts.push((
+                        ts,
+                        matches!(ev.severity, Severity::High | Severity::Critical),
+                    ));
+                }
+            }
+        }
+        self.timeline_histogram = build_timeline_histogram(&cap, &alerts, 80);
+
+        let g_input = GraphBuildInput {
+            index: &cap,
+            http_txns: &self.http_txns,
+            tls_summary: Some(&self.tls_summary),
+            artifacts: &self.artifacts,
+            web_findings: &self.web_findings,
+            webshell_findings: &self.webshell_findings,
+            tunnel_findings: &self.tunnel_findings,
+            intel: Some(&self.intel_report),
+            auth_lateral: Some(&self.auth_lateral_report),
+            dns_deep: Some(&self.dns_deep_report),
+            mail: Some(&self.mail_report),
+        };
+        self.correlation_graph = build_correlation_graph(&g_input);
+    }
+
     fn apply_filter(&mut self) {
         let Some(cap) = self.capture.clone() else {
             return;
@@ -1731,7 +1929,8 @@ impl FutilewireApp {
 
         if expr.is_empty() {
             self.filter_running = false;
-            self.visible_indices = (0..cap.packets.len() as u32).collect();
+            self.filter_matched_indices = (0..cap.packets.len() as u32).collect();
+            self.recompute_visible_indices();
             self.applied_filter.clear();
             self.filter_engine = FilterEngine::None;
             return;
@@ -1896,7 +2095,11 @@ impl FutilewireApp {
                             };
                             self.overview_stats = stats;
                             self.overview_ui.reset_caches();
-                            self.visible_indices = (0..index.packets.len() as u32).collect();
+                            self.time_window = None;
+                            self.timeline_brush = TimelineBrushState::default();
+                            self.graph_ui.reset_for_new_capture();
+                            self.filter_matched_indices = (0..index.packets.len() as u32).collect();
+                            self.visible_indices = self.filter_matched_indices.clone();
                             let has_packets = !index.packets.is_empty();
                             self.http_txns = Arc::new(Vec::new());
                             self.http_paths.clear();
@@ -1935,6 +2138,7 @@ impl FutilewireApp {
                             self.workbench_scanning_gen = None;
                             self.clues_searching = false;
                             self.capture = Some(Arc::new(index));
+                            self.rebuild_timeline_and_graph();
                             if has_packets {
                                 self.select_packet(0);
                             }
@@ -2023,6 +2227,7 @@ impl FutilewireApp {
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
+                        self.rebuild_timeline_and_graph();
                     }
                     ctx.request_repaint();
                 }
@@ -2187,6 +2392,7 @@ impl FutilewireApp {
                             self.intel_report = *intel;
                             self.storyline_report = Some(*storyline);
                             self.analysis_ui.selected_webshell_idx = None;
+                            self.rebuild_timeline_and_graph();
                             let extra_note = if kf_count > 0 || auto_count > 0 {
                                 format!("（字典 {kf_count} 条，上传包候选 {auto_count} 条）")
                             } else {
@@ -2234,6 +2440,7 @@ impl FutilewireApp {
                                     &self.clues,
                                 ));
                             }
+                            self.rebuild_timeline_and_graph();
                         }
                         Err(e) => {
                             self.workbench_ui.status_msg = Some((format!("检索失败：{e}"), true));
@@ -2253,7 +2460,8 @@ impl FutilewireApp {
                     match result {
                         Ok(matched) => {
                             self.filter_running = false;
-                            self.visible_indices = matched;
+                            self.filter_matched_indices = matched;
+                            self.recompute_visible_indices();
                             self.applied_filter = expr;
                             self.filter_engine = FilterEngine::RustCore;
                             self.filter_error = None;
@@ -2314,11 +2522,12 @@ impl FutilewireApp {
                                 .as_ref()
                                 .map(|c| c.packets.len() as u32)
                                 .unwrap_or(0);
-                            self.visible_indices = frames
+                            self.filter_matched_indices = frames
                                 .into_iter()
                                 .filter_map(|f| f.checked_sub(1))
                                 .filter(|&idx| idx < max_len)
                                 .collect();
+                            self.recompute_visible_indices();
                             self.filter_engine = FilterEngine::TsharkFallback;
                             self.filter_error = None;
                         }
@@ -3531,9 +3740,16 @@ impl FutilewireApp {
         };
         let t = self.tokens;
 
-        if let Some(act) =
-            show_overview_dashboard(ui, &t, &cap, &self.overview_stats, &mut self.overview_ui)
-        {
+        if let Some(act) = show_overview_dashboard(
+            ui,
+            &t,
+            &cap,
+            &self.overview_stats,
+            &self.timeline_histogram,
+            self.time_window,
+            &mut self.timeline_brush,
+            &mut self.overview_ui,
+        ) {
             match act {
                 OverviewAction::ApplyFilter(expr) => {
                     self.filter_input = expr;
@@ -3546,6 +3762,8 @@ impl FutilewireApp {
                 OverviewAction::GoToPackets => {
                     self.active_tab = ActiveTab::Packets;
                 }
+                OverviewAction::SetTimeWindow(tw) => self.set_time_window(Some(tw)),
+                OverviewAction::ClearTimeWindow => self.set_time_window(None),
             }
         }
     }
@@ -3660,6 +3878,15 @@ impl FutilewireApp {
                         if ui.add(chip).clicked() {
                             self.filter_input = preset.to_string();
                             self.apply_filter();
+                        }
+                    }
+                    if let Some(ref cap) = self.capture
+                        && let Some(tw_act) =
+                            show_time_window_banner(ui, &t, self.time_window, cap.base_ts_us)
+                    {
+                        match tw_act {
+                            TimelineWidgetAction::SetWindow(tw) => self.set_time_window(Some(tw)),
+                            TimelineWidgetAction::ClearWindow => self.set_time_window(None),
                         }
                     }
                     if let Some(err) = &self.filter_error {
@@ -4926,6 +5153,8 @@ impl eframe::App for FutilewireApp {
                         &t,
                         &cap,
                         &self.intel_report,
+                        &self.correlation_graph,
+                        &mut self.graph_ui,
                         scanning,
                         &mut self.intel_ui,
                     ) {
@@ -4959,9 +5188,17 @@ impl eframe::App for FutilewireApp {
                         sni_truncated: false,
                     };
                     let sl = self.storyline_report.as_ref().unwrap_or(&fallback);
-                    if let Some(act) =
-                        show_storyline_view(ui, &t, &cap, sl, scanning, &mut self.intel_ui)
-                    {
+                    if let Some(act) = show_storyline_view(
+                        ui,
+                        &t,
+                        &cap,
+                        sl,
+                        &self.timeline_histogram,
+                        self.time_window,
+                        &mut self.timeline_brush,
+                        scanning,
+                        &mut self.intel_ui,
+                    ) {
                         self.handle_intel_action(act, &cap);
                     }
                 }

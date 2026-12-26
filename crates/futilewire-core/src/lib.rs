@@ -4,15 +4,18 @@ pub mod auth_lateral;
 pub mod bluetooth;
 pub mod ctf;
 pub mod decode;
+pub mod diff_pcap;
 pub mod dns_deep;
 pub mod error;
 pub mod evidence;
 pub mod extract;
 pub mod filter;
+pub mod graph;
 pub mod http;
 pub mod intel;
 pub mod lan_anomaly;
 pub mod mail;
+pub mod merge_pcap;
 pub mod model;
 pub mod noise;
 pub mod preview;
@@ -21,6 +24,7 @@ pub mod reader;
 pub mod reassembly;
 pub mod search;
 pub mod subpcap;
+pub mod timeline;
 pub mod tls;
 pub mod web_audit;
 pub mod webshell;
@@ -56,6 +60,11 @@ pub use decode::{
     builtin_decode_presets, decode_stream_segments, decode_stream_segments_cancellable,
     run_decode_chain, run_decode_chain_cancellable,
 };
+pub use diff_pcap::{
+    DiffAlertCategoryDelta, DiffCaptureOverview, DiffEndpointItem, DiffNewAlert, DiffOverviewDelta,
+    DiffPortItem, DiffSection, DiffStringItem, MAX_DIFF_ITEMS, MAX_DIFF_RAW_KEYS, PcapDiffReport,
+    diff_captures_cancellable,
+};
 pub use dns_deep::{
     DNS_FAST_FLUX_MIN_IPS, DNS_FAST_FLUX_TTL_SECS, DgaCandidate, DnsDeepReport, DohDotEndpoint,
     FastFluxDomain, MAX_DNS_DOH_ENDPOINTS, MAX_DNS_FINDINGS, MAX_DNS_IPS_PER_DOMAIN,
@@ -76,6 +85,11 @@ pub use extract::{
     try_is_inside_capture_tree, try_is_same_or_inside_dir, write_quarantined_artifact,
 };
 pub use filter::filter_packets;
+pub use graph::{
+    CorrelationGraph, GraphBuildInput, GraphEdge, GraphNode, GraphNodeKind, MAX_GRAPH_EDGES,
+    MAX_GRAPH_LAYOUT_ITERS, MAX_GRAPH_NODES, MAX_GRAPH_RAW_EDGES, MAX_GRAPH_RAW_NODES,
+    build_correlation_graph,
+};
 pub use http::{
     HttpPathNode, HttpTransaction, MultipartFile, build_http_path_tree, decode_chunked,
     decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
@@ -102,6 +116,11 @@ pub use mail::{
     MAX_MAIL_MIME_PARTS, MAX_MAIL_RECEIVED_HOPS, MAX_MAIL_TOTAL_BYTES, MAX_MAIL_URLS,
     MailAttachment, MailAuthVerdicts, MailMessage, MailReport, analyze_mail,
     analyze_mail_cancellable, decode_rfc2047,
+};
+pub use merge_pcap::{
+    MAX_MERGE_INPUTS, MAX_MERGE_INTERFACES, MAX_MERGE_PACKET_BYTES, MIN_MERGE_INPUTS,
+    MergeInputSummary, MergeOffset, MergePcapReport, merge_captures_cancellable,
+    parse_merge_offset,
 };
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
@@ -131,6 +150,10 @@ pub use subpcap::{
     DEFAULT_MAX_SUBPCAP_PACKETS, MAX_FRAME_NUMBER, MAX_FRAME_RANGE_SEGMENTS, MAX_FRAME_SPEC_LEN,
     MAX_SUBPCAP_PACKET_BYTES, SubPcapExportReport, export_subpcap_by_filter,
     export_subpcap_by_indices, export_subpcap_by_ranges, parse_frame_ranges,
+};
+pub use timeline::{
+    MAX_TIMELINE_BUCKETS, MIN_TIMELINE_BUCKETS, TimeWindow, TimelineBucket, TimelineHistogram,
+    build_timeline_histogram, format_relative_ts_us,
 };
 pub use tls::{
     Ja3Fingerprint, MAX_JA3_ENTRIES, MAX_JA3_RAW_LEN, MAX_JA3S_ENTRIES, MAX_TLS_ALPN_ENTRIES,

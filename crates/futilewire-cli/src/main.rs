@@ -357,6 +357,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 只读对比两份抓包文件（新增/消失端点、域名、JA3/JA3S、端口与告警增量）
+    DiffPcap {
+        /// 基线抓包文件路径（严格只读）
+        baseline: PathBuf,
+        /// 目标抓包文件路径（严格只读）
+        target: PathBuf,
+        /// 每类最多输出条数（1..=500）
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 多分片抓包流式合并为标准 PCAPNG（支持 --offset 时钟偏移校准，默认剔除 DSB）
+    MergePcap {
+        /// 待合并的抓包文件列表（2..=64 个，严格只读）
+        #[arg(required = true, num_args = 2..=64)]
+        files: Vec<PathBuf>,
+        /// 输出 PCAPNG 路径（禁止位于任何输入目录树内，禁止覆盖）
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// 按 1-based 输入序号指定毫秒级时钟偏移，可重复（如 --offset 2=+1500）
+        #[arg(long = "offset", value_name = "IDX=MS")]
+        offsets: Vec<String>,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -1935,8 +1963,187 @@ fn run() -> Result<(), String> {
         Commands::Dns { file, limit, json } => {
             cmd_dns(&file, limit, json)?;
         }
+        Commands::DiffPcap {
+            baseline,
+            target,
+            limit,
+            json,
+        } => {
+            cmd_diff_pcap(&baseline, &target, limit, json)?;
+        }
+        Commands::MergePcap {
+            files,
+            out,
+            offsets,
+            json,
+        } => {
+            cmd_merge_pcap(&files, &out, &offsets, json)?;
+        }
     }
 
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_diff_pcap(baseline: &Path, target: &Path, limit: usize, json: bool) -> Result<(), String> {
+    let report = futilewire_core::diff_captures_cancellable(
+        baseline,
+        target,
+        &ReassemblyConfig::default(),
+        limit,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "双抓包基线对比：\n  基线：{}\n  目标：{}",
+        report.baseline.path, report.target.path
+    );
+    println!(
+        "  包数：{} -> {} ({:+}) | 字节：{} -> {} ({:+}) | 流：{} -> {} ({:+}) | 时长(ms)：{} -> {} ({:+})",
+        report.baseline.packet_count,
+        report.target.packet_count,
+        report.delta.packets_delta,
+        report.baseline.total_wire_bytes,
+        report.target.total_wire_bytes,
+        report.delta.bytes_delta,
+        report.baseline.stream_count,
+        report.target.stream_count,
+        report.delta.streams_delta,
+        report.baseline.duration_ms,
+        report.target.duration_ms,
+        report.delta.duration_ms_delta,
+    );
+    println!(
+        "  协议增量：TCP {:+} | UDP {:+} | ICMP {:+} | ARP {:+} | HTTP {:+} | DNS {:+} | TLS {:+}",
+        report.delta.tcp_delta,
+        report.delta.udp_delta,
+        report.delta.icmp_delta,
+        report.delta.arp_delta,
+        report.delta.http_delta,
+        report.delta.dns_delta,
+        report.delta.tls_delta,
+    );
+    println!(
+        "  端点：新增 {} / 消失 {}（展示 {}/{}）",
+        report.endpoints.total_added,
+        report.endpoints.total_removed,
+        report.endpoints.added.len(),
+        report.endpoints.removed.len()
+    );
+    for e in report.endpoints.added.iter().take(20) {
+        println!("    + {} ({} 包 / {} B)", e.ip, e.packets, e.bytes);
+    }
+    println!(
+        "  域名/SNI/Host：新增 {} / 消失 {}",
+        report.domains.total_added, report.domains.total_removed
+    );
+    for d in report.domains.added.iter().take(20) {
+        println!(
+            "    + {} ({} 次)",
+            futilewire_core::sanitize_terminal_inline(&d.value),
+            d.count
+        );
+    }
+    println!(
+        "  JA3 新增 {} / 消失 {} | JA3S 新增 {} / 消失 {}",
+        report.ja3.total_added,
+        report.ja3.total_removed,
+        report.ja3s.total_added,
+        report.ja3s.total_removed
+    );
+    println!(
+        "  端口：新增 {} / 消失 {}",
+        report.ports.total_added, report.ports.total_removed
+    );
+    for p in report.ports.added.iter().take(20) {
+        println!(
+            "    + {}/{} ({} 流 / {} B)",
+            p.proto, p.port, p.stream_count, p.bytes
+        );
+    }
+    println!("  告警增量：");
+    for a in &report.alert_deltas {
+        println!(
+            "    {:<14} {} -> {} ({:+})",
+            a.category, a.baseline_count, a.target_count, a.delta
+        );
+    }
+    if !report.new_high_alerts.is_empty() {
+        println!("  新增高危告警（{} 条）：", report.new_high_alerts.len());
+        for na in report.new_high_alerts.iter().take(30) {
+            println!(
+                "    [{} | {}] {}",
+                na.category,
+                na.severity,
+                futilewire_core::sanitize_terminal_inline(&na.summary)
+            );
+        }
+    }
+    for note in &report.notes {
+        println!("  提示：{note}");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_merge_pcap(
+    files: &[PathBuf],
+    out: &Path,
+    offset_specs: &[String],
+    json: bool,
+) -> Result<(), String> {
+    let mut parsed_offsets = Vec::with_capacity(offset_specs.len());
+    for spec in offset_specs {
+        let off =
+            futilewire_core::parse_merge_offset(spec, files.len()).map_err(|e| e.to_string())?;
+        parsed_offsets.push(off);
+    }
+    let report = futilewire_core::merge_captures_cancellable(files, out, &parsed_offsets, None)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "多包流式合并完成：{}\n  写入 {} 包 | 跳过 {} 包（其中无时间戳 SPB {} 包）| 剔除 DSB {} 个 | 时钟钳制 {} 次 | 接口 {} 个\n  大小 {} B | SHA-256 {}",
+        futilewire_core::sanitize_terminal_inline(&report.output_path),
+        report.total_packets_written,
+        report.total_packets_skipped,
+        report.total_skipped_untimestamped_spb,
+        report.total_dsb_stripped,
+        report.total_clamped_timestamps,
+        report.interface_count,
+        report.output_bytes,
+        report.output_sha256,
+    );
+    for note in &report.notes {
+        println!(
+            "  [提示] {}",
+            futilewire_core::sanitize_terminal_inline(note)
+        );
+    }
+    for inp in &report.inputs {
+        println!(
+            "  [{}] {} ({}, offset={:+}ms): 写入 {} / 跳过 {} / DSB 剔除 {}",
+            inp.index,
+            futilewire_core::sanitize_terminal_inline(&inp.path),
+            inp.format,
+            inp.offset_ms,
+            inp.packets_written,
+            inp.packets_skipped,
+            inp.dsb_stripped
+        );
+    }
     Ok(())
 }
 
@@ -3208,7 +3415,33 @@ fn format_decrypted_http_row_line(row: &futilewire_tshark::TlsDecryptedHttpRow) 
 }
 
 fn main() -> ExitCode {
-    match run() {
+    // Windows defaults the main thread stack to 1 MiB, which debug builds of the
+    // full CLI dispatch table can exceed. Match Linux's 8 MiB default stack.
+    let result = match std::thread::Builder::new()
+        .name("futilewire-cli-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)
+    {
+        Ok(handle) => match handle.join() {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "未知 panic 载荷".to_string()
+                };
+                eprintln!("错误：CLI 主执行线程发生内部 panic：{msg}");
+                return ExitCode::from(101);
+            }
+        },
+        Err(err) => {
+            eprintln!("警告：无法创建 8 MiB 执行线程（{err}），回退到当前线程运行");
+            run()
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("错误：{msg}");

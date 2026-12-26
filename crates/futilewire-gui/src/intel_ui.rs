@@ -3,16 +3,24 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    BEACON_STREAM_MIN_SAMPLES, BeaconCandidate, CaptureIndex, IntelReport, MAX_STORYLINE_CLUES,
-    MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, Severity, StorylineReport, StorylineStage,
+    BEACON_STREAM_MIN_SAMPLES, BeaconCandidate, CaptureIndex, CorrelationGraph, IntelReport,
+    MAX_STORYLINE_CLUES, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, Severity, StorylineReport,
+    StorylineStage, TimeWindow, TimelineHistogram,
 };
 
+use crate::graph_ui::{GraphAction, GraphUiState, show_graph_view};
+use crate::overview::{
+    TimelineBrushState, TimelineWidgetAction, paint_interactive_timeline, show_time_window_banner,
+};
 use crate::theme::ThemeTokens;
 
 pub enum IntelAction {
     FollowStream(u32),
     JumpPacket(u32),
     FilterIp(String),
+    ApplyFilterExpr(String),
+    SetTimeWindow(TimeWindow),
+    ClearTimeWindow,
     Rescan,
     ExportStorylineMd,
     ExportStorylineJson,
@@ -24,6 +32,7 @@ pub enum IntelSubTab {
     Endpoints,
     Beacons,
     Anomalies,
+    Graph,
 }
 
 pub struct IntelUiState {
@@ -105,11 +114,14 @@ fn fmt_bytes(b: u64) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_intel_view(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
     intel: &IntelReport,
+    graph: &CorrelationGraph,
+    graph_ui: &mut GraphUiState,
     scanning: bool,
     state: &mut IntelUiState,
 ) -> Option<IntelAction> {
@@ -193,6 +205,11 @@ pub fn show_intel_view(
                 IntelSubTab::Anomalies,
                 format!("扫描 / 长连接 / SNI / 错配 ({anom_total})"),
             );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                IntelSubTab::Graph,
+                format!("拓扑关联图 ({} / {})", graph.nodes.len(), graph.edges.len()),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if scanning {
                     ui.label(RichText::new("分析中...").small().color(t.warn));
@@ -215,6 +232,15 @@ pub fn show_intel_view(
         }
         IntelSubTab::Anomalies => {
             action = show_anomalies_subtab(ui, t, cap, intel).or(action);
+        }
+        IntelSubTab::Graph => {
+            if let Some(gact) = show_graph_view(ui, t, cap, graph, graph_ui) {
+                action = Some(match gact {
+                    GraphAction::ApplyFilter(expr) => IntelAction::ApplyFilterExpr(expr),
+                    GraphAction::FollowStream(sid) => IntelAction::FollowStream(sid),
+                    GraphAction::JumpPacket(idx) => IntelAction::JumpPacket(idx),
+                });
+            }
         }
     }
 
@@ -860,11 +886,15 @@ fn show_anomalies_subtab(
     action
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_storyline_view(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
     storyline: &StorylineReport,
+    histogram: &TimelineHistogram,
+    active_window: Option<TimeWindow>,
+    brush: &mut TimelineBrushState,
     scanning: bool,
     state: &mut IntelUiState,
 ) -> Option<IntelAction> {
@@ -919,6 +949,28 @@ pub fn show_storyline_view(
             );
         }
         ui.add_space(6.0);
+        if let Some(tw_act) = show_time_window_banner(ui, t, active_window, cap.base_ts_us) {
+            action = Some(match tw_act {
+                TimelineWidgetAction::SetWindow(w) => IntelAction::SetTimeWindow(w),
+                TimelineWidgetAction::ClearWindow => IntelAction::ClearTimeWindow,
+            });
+        }
+        if let Some(tw_act) = paint_interactive_timeline(
+            ui,
+            t,
+            egui::Id::unique("storyline_timeline_brush"),
+            histogram,
+            cap.base_ts_us,
+            active_window,
+            brush,
+            72.0,
+        ) {
+            action = Some(match tw_act {
+                TimelineWidgetAction::SetWindow(w) => IntelAction::SetTimeWindow(w),
+                TimelineWidgetAction::ClearWindow => IntelAction::ClearTimeWindow,
+            });
+        }
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut state.stage_filter,
@@ -954,10 +1006,34 @@ pub fn show_storyline_view(
     ui.add_space(8.0);
 
     let q = state.storyline_search.trim().to_ascii_lowercase();
+    let mut time_hidden = 0usize;
     let all_visible: Vec<_> = storyline
         .events
         .iter()
         .filter(|e| state.stage_filter.is_none_or(|f| e.stage == f))
+        .filter(|e| {
+            let Some(tw) = active_window else {
+                return true;
+            };
+            let matches = if let Some(fno) = e.frame_number
+                && let Some(idx) = fno.checked_sub(1).map(|v| v as usize)
+                && idx < cap.packets.len()
+                && cap.packet_has_timestamp(idx)
+            {
+                let abs_ts = cap.base_ts_us.saturating_add(cap.packets[idx].ts_rel_us);
+                tw.contains(abs_ts)
+            } else if let Some(ms) = e.ts_rel_ms {
+                let start = cap.base_ts_us.saturating_add(ms.saturating_mul(1_000));
+                let end = start.saturating_add(999);
+                tw.overlaps(start, end)
+            } else {
+                false
+            };
+            if !matches {
+                time_hidden += 1;
+            }
+            matches
+        })
         .filter(|e| {
             q.is_empty()
                 || e.title.to_ascii_lowercase().contains(&q)
@@ -976,6 +1052,7 @@ pub fn show_storyline_view(
     let visible: Vec<_> = all_visible.into_iter().take(300).collect();
     let deg_notes = storyline.degradation_notes();
     if visible_total > visible.len()
+        || time_hidden > 0
         || storyline.truncated
         || storyline.clues_truncated
         || storyline.top_lists_truncated
@@ -988,6 +1065,9 @@ pub fn show_storyline_view(
                 visible.len(),
                 visible_total
             ));
+        }
+        if time_hidden > 0 {
+            notes.push(format!("时间窗已隐藏 {time_hidden} 条事件"));
         }
         if storyline.truncated {
             notes.push(format!(

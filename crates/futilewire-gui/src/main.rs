@@ -4,6 +4,7 @@ mod analysis_ui;
 mod app;
 mod decode_ui;
 mod fonts;
+mod graph_ui;
 mod hex;
 mod icons;
 mod intel_ui;

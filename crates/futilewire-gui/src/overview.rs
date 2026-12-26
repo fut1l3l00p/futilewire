@@ -3,7 +3,10 @@ use std::net::IpAddr;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, pos2, vec2};
 use egui_extras::{Column, TableBuilder};
-use futilewire_core::{CaptureIndex, NO_STREAM, TransportProto, proto};
+use futilewire_core::{
+    CaptureIndex, NO_STREAM, TimeWindow, TimelineHistogram, TransportProto, format_relative_ts_us,
+    proto,
+};
 
 use crate::theme::ThemeTokens;
 
@@ -129,14 +132,6 @@ pub struct LengthBucket {
     pub byte_pct: f32,
 }
 
-#[derive(Clone)]
-pub struct TimelineBin {
-    pub start_s: f64,
-    pub end_s: f64,
-    pub packets: u64,
-    pub bytes: u64,
-}
-
 /// All Overview / Wireshark Statistics aggregates computed once per capture load.
 #[derive(Clone, Default)]
 pub struct OverviewStats {
@@ -151,9 +146,6 @@ pub struct OverviewStats {
     pub conversations: Vec<ConvRow>,
     pub ports: Vec<PortRow>,
     pub length_buckets: Vec<LengthBucket>,
-    pub timeline: Vec<TimelineBin>,
-    pub max_bin_packets: u64,
-    pub max_bin_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -161,6 +153,321 @@ pub enum OverviewAction {
     ApplyFilter(String),
     FollowStream(u32),
     GoToPackets,
+    SetTimeWindow(TimeWindow),
+    ClearTimeWindow,
+}
+
+/// Interactive brush-selection state shared between Overview and Storyline timelines.
+#[derive(Clone, Debug)]
+pub struct TimelineBrushState {
+    pub dragging: bool,
+    pub anchor_x_frac: f32,
+    pub current_x_frac: f32,
+    pub by_bytes: bool,
+}
+
+impl Default for TimelineBrushState {
+    fn default() -> Self {
+        Self {
+            dragging: false,
+            anchor_x_frac: 0.0,
+            current_x_frac: 0.0,
+            by_bytes: true,
+        }
+    }
+}
+
+/// Action emitted by [`paint_interactive_timeline`] or [`show_time_window_banner`].
+#[derive(Clone, Copy, Debug)]
+pub enum TimelineWidgetAction {
+    SetWindow(TimeWindow),
+    ClearWindow,
+}
+
+/// Shared status banner shown whenever a timeline brush window is active.
+pub fn show_time_window_banner(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    active_window: Option<TimeWindow>,
+    base_ts_us: i64,
+) -> Option<TimelineWidgetAction> {
+    let tw = active_window?;
+    let mut act = None;
+    Frame::new()
+        .fill(t.ok_bg)
+        .stroke(Stroke::new(1.0, t.primary))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "当前时间窗：{} – {}（跨度 {:.3}s）",
+                        format_relative_ts_us(tw.start_ts_us, base_ts_us),
+                        format_relative_ts_us(tw.end_ts_us, base_ts_us),
+                        tw.span_us() as f64 / 1_000_000.0
+                    ))
+                    .size(11.3)
+                    .strong()
+                    .color(t.primary),
+                );
+                if ui.small_button("重置时间窗").clicked() {
+                    act = Some(TimelineWidgetAction::ClearWindow);
+                }
+            });
+        });
+    act
+}
+
+/// Pure-offline interactive timeline histogram with packet/byte bars, red alert
+/// overlay bars, hover tooltip, and mouse drag-to-brush time-window selection.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_interactive_timeline(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    id: egui::Id,
+    hist: &TimelineHistogram,
+    base_ts_us: i64,
+    active_window: Option<TimeWindow>,
+    brush: &mut TimelineBrushState,
+    height: f32,
+) -> Option<TimelineWidgetAction> {
+    let mut action = None;
+    let chart_w = ui.available_width().max(180.0);
+    let chart_h = height.max(64.0);
+    let (chart_rect, resp) =
+        ui.allocate_exact_size(vec2(chart_w, chart_h), egui::Sense::click_and_drag());
+    let painter = ui.painter_at(chart_rect);
+
+    painter.rect_filled(chart_rect, CornerRadius::same(6), t.bg_elevated);
+    painter.rect_stroke(
+        chart_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, t.border),
+        egui::StrokeKind::Inside,
+    );
+
+    if hist.is_empty() {
+        painter.text(
+            chart_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "暂无带时间戳的数据包",
+            egui::FontId::proportional(11.5),
+            t.text_muted,
+        );
+        return None;
+    }
+
+    let bin_count = hist.buckets.len();
+    let step = chart_w / bin_count as f32;
+    let gap_x = 1.0f32.min(step * 0.25);
+    let bar_w = (step - gap_x).max(1.0);
+    let max_val = if brush.by_bytes {
+        hist.max_total_bytes.max(1) as f32
+    } else {
+        hist.max_packet_count.max(1) as f32
+    };
+    let max_alert = hist.max_alert_count.max(1) as f32;
+    let usable_h = (chart_h - 10.0).max(20.0);
+
+    // Highlight active window and dim regions outside it.
+    if let Some(tw) = active_window {
+        let (x0, x1) = if hist.max_ts_us == hist.min_ts_us || hist.buckets.len() == 1 {
+            (chart_rect.left(), chart_rect.right())
+        } else {
+            let span = ((hist.max_ts_us as i128) - (hist.min_ts_us as i128)).max(1) as f64;
+            let f0 = (((tw.start_ts_us as i128 - hist.min_ts_us as i128) as f64) / span)
+                .clamp(0.0, 1.0) as f32;
+            let f1 = (((tw.end_ts_us as i128 - hist.min_ts_us as i128) as f64) / span)
+                .clamp(0.0, 1.0) as f32;
+            let x0 = chart_rect.left() + f0 * chart_w;
+            let x1 = (chart_rect.left() + f1 * chart_w).max(x0 + 2.0);
+            (x0, x1)
+        };
+        let dim = Color32::from_black_alpha(64);
+        if x0 > chart_rect.left() {
+            painter.rect_filled(
+                egui::Rect::from_min_max(chart_rect.min, pos2(x0, chart_rect.bottom())),
+                0.0,
+                dim,
+            );
+        }
+        if x1 < chart_rect.right() {
+            painter.rect_filled(
+                egui::Rect::from_min_max(pos2(x1, chart_rect.top()), chart_rect.max),
+                0.0,
+                dim,
+            );
+        }
+        painter.rect_filled(
+            egui::Rect::from_min_max(pos2(x0, chart_rect.top()), pos2(x1, chart_rect.bottom())),
+            0.0,
+            t.primary.linear_multiply(0.14),
+        );
+        painter.line_segment(
+            [pos2(x0, chart_rect.top()), pos2(x0, chart_rect.bottom())],
+            Stroke::new(1.5, t.primary),
+        );
+        painter.line_segment(
+            [pos2(x1, chart_rect.top()), pos2(x1, chart_rect.bottom())],
+            Stroke::new(1.5, t.primary),
+        );
+    }
+
+    let hover_pos = resp.hover_pos();
+    let mut hovered_bucket = None;
+    for (i, bucket) in hist.buckets.iter().enumerate() {
+        let val = if brush.by_bytes {
+            bucket.total_bytes as f32
+        } else {
+            bucket.packet_count as f32
+        };
+        let x0 = chart_rect.left() + i as f32 * step + gap_x * 0.5;
+        let hit_rect = egui::Rect::from_min_max(
+            pos2(x0, chart_rect.top()),
+            pos2(x0 + bar_w, chart_rect.bottom()),
+        );
+        let is_hover = hover_pos.is_some_and(|p| hit_rect.contains(p));
+        if is_hover {
+            hovered_bucket = Some(bucket);
+            painter.rect_filled(hit_rect, 0.0, t.bg_selected.linear_multiply(0.45));
+        }
+        if val > 0.0 {
+            let bh = ((val / max_val).clamp(0.0, 1.0) * usable_h).max(2.0);
+            let rect = egui::Rect::from_min_max(
+                pos2(x0, chart_rect.bottom() - bh - 2.0),
+                pos2(x0 + bar_w, chart_rect.bottom() - 2.0),
+            );
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(1),
+                if is_hover {
+                    t.ok
+                } else {
+                    t.primary.linear_multiply(0.82)
+                },
+            );
+        }
+        if bucket.alert_count > 0 {
+            let ah = ((bucket.alert_count as f32 / max_alert).clamp(0.0, 1.0) * (usable_h * 0.65))
+                .max(4.0);
+            let aw = (bar_w * 0.65).max(2.0);
+            let ax = x0 + (bar_w - aw) * 0.5;
+            let alert_rect = egui::Rect::from_min_max(
+                pos2(ax, chart_rect.bottom() - ah - 2.0),
+                pos2(ax + aw, chart_rect.bottom() - 2.0),
+            );
+            let col = if bucket.high_alert_count > 0 {
+                t.err
+            } else {
+                t.warn
+            };
+            painter.rect_filled(alert_rect, CornerRadius::same(1), col.linear_multiply(0.9));
+        }
+    }
+
+    // Track drag-to-brush state keyed to avoid cross-widget interference.
+    let active_drag_id = id.with("brush_active");
+    let mut this_dragging = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(active_drag_id).unwrap_or(false));
+    if this_dragging && !resp.dragged() && !resp.drag_started() && !resp.drag_stopped() {
+        brush.dragging = false;
+        this_dragging = false;
+        ui.ctx().data_mut(|d| d.insert_temp(active_drag_id, false));
+    }
+
+    if resp.drag_started()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        let frac = ((p.x - chart_rect.left()) / chart_w).clamp(0.0, 1.0);
+        brush.dragging = true;
+        brush.anchor_x_frac = frac;
+        brush.current_x_frac = frac;
+        ui.ctx().data_mut(|d| d.insert_temp(active_drag_id, true));
+    }
+    if resp.dragged()
+        && this_dragging
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        brush.current_x_frac = ((p.x - chart_rect.left()) / chart_w).clamp(0.0, 1.0);
+    }
+    if this_dragging {
+        let lo = brush.anchor_x_frac.min(brush.current_x_frac);
+        let hi = brush.anchor_x_frac.max(brush.current_x_frac);
+        let x0 = chart_rect.left() + lo * chart_w;
+        let x1 = chart_rect.left() + hi * chart_w;
+        painter.rect_filled(
+            egui::Rect::from_min_max(pos2(x0, chart_rect.top()), pos2(x1, chart_rect.bottom())),
+            0.0,
+            t.primary.linear_multiply(0.25),
+        );
+        painter.rect_stroke(
+            egui::Rect::from_min_max(pos2(x0, chart_rect.top()), pos2(x1, chart_rect.bottom())),
+            0.0,
+            Stroke::new(1.5, t.primary),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if resp.drag_stopped() && this_dragging {
+        brush.dragging = false;
+        ui.ctx().data_mut(|d| d.insert_temp(active_drag_id, false));
+        let px_span = (brush.current_x_frac - brush.anchor_x_frac).abs() * chart_w;
+        if px_span >= 4.0
+            && let Some(tw) = hist.window_from_fracs(brush.anchor_x_frac, brush.current_x_frac)
+        {
+            action = Some(TimelineWidgetAction::SetWindow(tw));
+        }
+    } else if resp.clicked()
+        && let Some(bucket) = hovered_bucket
+        && (bucket.packet_count > 0 || bucket.alert_count > 0)
+    {
+        action = Some(TimelineWidgetAction::SetWindow(TimeWindow::normalized(
+            bucket.start_ts_us,
+            bucket.end_ts_us,
+        )));
+    }
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if let Some(bucket) = hovered_bucket {
+        resp.on_hover_text(format!(
+            "{} – {}（拖拽框选时间窗，单击选单桶）\n{} 包  |  {}\n告警：{} 条（高危 {} 条）",
+            format_relative_ts_us(bucket.start_ts_us, base_ts_us),
+            format_relative_ts_us(bucket.end_ts_us, base_ts_us),
+            bucket.packet_count,
+            fmt_bytes(bucket.total_bytes),
+            bucket.alert_count,
+            bucket.high_alert_count
+        ));
+    }
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format_relative_ts_us(hist.min_ts_us, base_ts_us))
+                .size(10.2)
+                .color(t.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{}  |  峰值 {}  |  告警共 {} 条",
+                    format_relative_ts_us(hist.max_ts_us, base_ts_us),
+                    if brush.by_bytes {
+                        fmt_bytes(hist.max_total_bytes)
+                    } else {
+                        format!("{} 包", hist.max_packet_count)
+                    },
+                    hist.total_alerts
+                ))
+                .size(10.2)
+                .color(t.text_muted),
+            );
+        });
+    });
+
+    action
 }
 
 impl OverviewStats {
@@ -195,34 +502,6 @@ impl OverviewStats {
             "1024–1514 B",
             "1515+ B",
         ];
-
-        const BINS: usize = 60;
-        let mut min_ts = i64::MAX;
-        let mut max_ts = i64::MIN;
-        for (idx, rec) in index.packets.iter().enumerate() {
-            if index.packet_has_timestamp(idx) {
-                min_ts = min_ts.min(rec.ts_rel_us);
-                max_ts = max_ts.max(rec.ts_rel_us);
-            }
-        }
-        let has_valid_ts = max_ts != i64::MIN && min_ts != i64::MAX;
-        let span_us = if has_valid_ts && max_ts > min_ts {
-            max_ts - min_ts
-        } else {
-            1_000_000
-        };
-        let mut timeline: Vec<TimelineBin> = (0..BINS)
-            .map(|i| {
-                let s = (span_us as f64 * (i as f64 / BINS as f64)) / 1_000_000.0;
-                let e = (span_us as f64 * ((i + 1) as f64 / BINS as f64)) / 1_000_000.0;
-                TimelineBin {
-                    start_s: s,
-                    end_s: e,
-                    packets: 0,
-                    bytes: 0,
-                }
-            })
-            .collect();
 
         // Stream wire byte accumulator & per-endpoint accumulator
         let mut stream_wire_bytes: Vec<u64> = vec![0; index.streams.len()];
@@ -321,17 +600,6 @@ impl OverviewStats {
             };
             len_counts[bucket].0 += 1;
             len_counts[bucket].1 += b;
-
-            if index.packet_has_timestamp(idx) {
-                let bin_idx = if has_valid_ts && max_ts > min_ts {
-                    let rel = (rec.ts_rel_us - min_ts) as f64 / span_us as f64;
-                    ((rel * BINS as f64) as usize).min(BINS - 1)
-                } else {
-                    0
-                };
-                timeline[bin_idx].packets += 1;
-                timeline[bin_idx].bytes += b;
-            }
 
             if rec.stream_id != NO_STREAM
                 && let Some(&pos) = stream_id_to_pos.get(&rec.stream_id)
@@ -543,8 +811,6 @@ impl OverviewStats {
             })
             .collect();
 
-        let max_bin_packets = timeline.iter().map(|b| b.packets).max().unwrap_or(1).max(1);
-        let max_bin_bytes = timeline.iter().map(|b| b.bytes).max().unwrap_or(1).max(1);
         let dur_s = index.stats.duration_ms as f64 / 1000.0;
 
         Self {
@@ -571,9 +837,6 @@ impl OverviewStats {
             conversations,
             ports,
             length_buckets,
-            timeline,
-            max_bin_packets,
-            max_bin_bytes,
         }
     }
 }
@@ -638,7 +901,6 @@ fn well_known_service(port: u16) -> &'static str {
 
 pub struct OverviewUiState {
     pub stats_tab: StatsSubTab,
-    pub timeline_by_bytes: bool,
     pub search: String,
     pub ep_sort: EndpointSort,
     pub ep_desc: bool,
@@ -658,7 +920,6 @@ impl Default for OverviewUiState {
     fn default() -> Self {
         Self {
             stats_tab: StatsSubTab::Endpoints,
-            timeline_by_bytes: true,
             search: String::new(),
             ep_sort: EndpointSort::Bytes,
             ep_desc: true,
@@ -783,11 +1044,15 @@ fn sort_header_btn<T: Copy + Eq>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_overview_dashboard(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
     stats: &OverviewStats,
+    histogram: &TimelineHistogram,
+    active_window: Option<TimeWindow>,
+    brush: &mut TimelineBrushState,
     state: &mut OverviewUiState,
 ) -> Option<OverviewAction> {
     let mut action = None;
@@ -1075,106 +1340,52 @@ pub fn show_overview_dashboard(
                             // Timeline header
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("流量时间轴（I/O 脉冲）")
-                                        .size(14.0)
+                                    RichText::new("流量与告警时间轴（拖拽框选时间窗）")
+                                        .size(13.2)
                                         .strong()
                                         .color(t.text_primary),
                                 );
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.selectable_value(&mut state.timeline_by_bytes, false, "包数");
-                                    ui.selectable_value(&mut state.timeline_by_bytes, true, "字节");
+                                    ui.selectable_value(&mut brush.by_bytes, false, "包数");
+                                    ui.selectable_value(&mut brush.by_bytes, true, "字节");
                                 });
                             });
-                            ui.add_space(4.0);
-
-                            // Interactive 60-bin bar chart
-                            let chart_w = ui.available_width().max(160.0);
-                            let chart_h = 88.0;
-                            let (chart_rect, chart_resp) =
-                                ui.allocate_exact_size(vec2(chart_w, chart_h), egui::Sense::click());
-                            ui.painter().rect_filled(chart_rect, CornerRadius::same(6), t.bg_elevated);
-
-                            let bin_count = stats.timeline.len().max(1);
-                            let step = chart_w / bin_count as f32;
-                            let gap_x = 1.2f32.min(step * 0.25);
-                            let bar_w = (step - gap_x).max(1.0);
-                            let max_val = if state.timeline_by_bytes {
-                                stats.max_bin_bytes as f32
-                            } else {
-                                stats.max_bin_packets as f32
-                            };
-
-                            let hover_pos = chart_resp.hover_pos();
-                            let mut hovered_bin = None;
-                            for (i, bin) in stats.timeline.iter().enumerate() {
-                                let val = if state.timeline_by_bytes {
-                                    bin.bytes as f32
-                                } else {
-                                    bin.packets as f32
-                                };
-                                let h_frac = (val / max_val).clamp(0.0, 1.0);
-                                let bh = if val > 0.0 {
-                                    (h_frac * (chart_h - 14.0)).max(3.0)
-                                } else {
-                                    0.0
-                                };
-                                let x0 = chart_rect.left() + i as f32 * step + gap_x * 0.5;
-                                let hit_rect = egui::Rect::from_min_max(
-                                    pos2(x0, chart_rect.top()),
-                                    pos2(x0 + bar_w, chart_rect.bottom()),
-                                );
-                                let is_hover = hover_pos.is_some_and(|p| hit_rect.contains(p));
-                                if is_hover {
-                                    hovered_bin = Some(bin);
-                                    ui.painter().rect_filled(hit_rect, 0.0, t.bg_selected);
-                                }
-                                if bh > 0.0 {
-                                    let rect = egui::Rect::from_min_max(
-                                        pos2(x0, chart_rect.bottom() - bh - 3.0),
-                                        pos2(x0 + bar_w, chart_rect.bottom() - 3.0),
-                                    );
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(2),
-                                        if is_hover { t.ok } else { t.primary },
-                                    );
-                                }
-                            }
-                            if let Some(bin) = hovered_bin {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                if chart_resp.clicked() {
-                                    action = Some(OverviewAction::ApplyFilter(format!(
-                                        "frame.time_relative >= {:.3} && frame.time_relative <= {:.3}",
-                                        bin.start_s, bin.end_s
-                                    )));
-                                }
-                                chart_resp.on_hover_text(format!(
-                                    "{:.2}s – {:.2}s（点击过滤该时段）\n{} 包  |  {}",
-                                    bin.start_s,
-                                    bin.end_s,
-                                    bin.packets,
-                                    fmt_bytes(bin.bytes)
-                                ));
-                            }
-
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("0.0s").size(10.5).color(t.text_muted));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.2}s  |  峰值 {}",
-                                            cap.stats.duration_ms as f64 / 1000.0,
-                                            if state.timeline_by_bytes {
-                                                fmt_bytes(stats.max_bin_bytes)
-                                            } else {
-                                                format!("{} 包", stats.max_bin_packets)
-                                            }
-                                        ))
-                                        .size(10.5)
-                                        .color(t.text_muted),
-                                    );
+                            if let Some(tw_act) = show_time_window_banner(
+                                ui,
+                                t,
+                                active_window,
+                                cap.base_ts_us,
+                            ) {
+                                action = Some(match tw_act {
+                                    TimelineWidgetAction::SetWindow(w) => {
+                                        OverviewAction::SetTimeWindow(w)
+                                    }
+                                    TimelineWidgetAction::ClearWindow => {
+                                        OverviewAction::ClearTimeWindow
+                                    }
                                 });
-                            });
+                            }
+                            ui.add_space(3.0);
+
+                            if let Some(tw_act) = paint_interactive_timeline(
+                                ui,
+                                t,
+                                egui::Id::unique("overview_timeline_brush"),
+                                histogram,
+                                cap.base_ts_us,
+                                active_window,
+                                brush,
+                                88.0,
+                            ) {
+                                action = Some(match tw_act {
+                                    TimelineWidgetAction::SetWindow(w) => {
+                                        OverviewAction::SetTimeWindow(w)
+                                    }
+                                    TimelineWidgetAction::ClearWindow => {
+                                        OverviewAction::ClearTimeWindow
+                                    }
+                                });
+                            }
 
                             ui.add_space(6.0);
                             ui.separator();
