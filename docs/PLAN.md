@@ -8,7 +8,7 @@
 - **目标版本**：`v0.3.0`（首批覆盖批次 A / C / D；批次 B 列为 `M4` 顺延）
 - **架构约束**：`futilewire-core`（无 UI 核心引擎）/ `futilewire-tshark`（可选增强）/ `futilewire-cli` / `futilewire-gui`
 - **协作分工**：编码实现派发 `Gemini Helium (High)` 子代理；独立盲审采用 `Gemini Helium (Medium)` + `Gemini Neon (Medium)`（**`Neon (Medium)` 仅在第 1 轮与第 3 轮双审时使用**，第 2/4/5 轮仅用 `Helium (Medium)` 单审；后续若配置可用 DeepSeek API 可按需并入）；**严禁使用任何 GLM 模型**；所有经确认的 `P0–P3` 审计问题全修。
-- **状态**：已批准开工（2026-12-25，首批推进 `M1` → `M2` → `M3`）。
+- **状态**：已全部交付（`v0.3.0`，`M1`–`M5` 全部完成并收口）。
 
 ## 1. 背景与目标
 
@@ -93,7 +93,7 @@ cargo build --release --workspace
 | M2 | 批次 C：子 PCAP、证据包与 ATT&CK | 子 PCAP/PCAPNG 导出、离线证据包（HTML/JSON/CSV/MD/`SHA256SUMS.txt`）+ `--redact`、`Storyline` ATT&CK 映射 | M1（可独立开发，联合验收） | 子 PCAP 可复读；HTML 零外链零 XSS；CSV 防公式注入；`--redact` 脱敏一致；拒绝覆盖与抓包目录写入 | 已完成 |
 | M3 | 批次 D：预览、提密、GUI YARA 与桌面加固 | Artifact 内联预览、Webshell `--key-file`/上传包提密、GUI 可选 `yara-x`、防误关/隔离区清理提示/便携 `data/`、`write_quarantined_artifact` `hard_link` 加固 | M1–M2 | 畸形 PE/大图不 panic 且有界；字典上限生效；GUI `--features yara` 编译测试通过；退出与隔离提示正常 | 已完成 |
 | M4 | 批次 B：认证爆破与内网异常 | 明文/Token/可选 `tshark` 认证与横向移动聚合 + ARP/DHCP/ICMP Redirect 异常 | M1–M3 | 合成暴力破解/横向/ARP/DHCP/ICMP 准确识别，零明文口令/令牌落盘，无 `tshark` 优雅降级 | 已完成 |
-| M5 | `v0.3.0` 审计收口与发布 | 第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审，其余轮次 `Helium (Medium)` 单审（禁 GLM）、全修 `P0–P3`、`Cargo.toml` 升 `0.3.0`、`release-check`、便携同步、`tag/push` | M1–M4 | 全部 CI 命令 exit 0、审计闭环、无脱敏阻断、远端 `v0.3.0` tag 发布 | 进行中 |
+| M5 | `v0.3.0` 审计收口与发布 | 第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审，其余轮次 `Helium (Medium)` 单审（禁 GLM）、全修 `P0–P3`、`Cargo.toml` 升 `0.3.0`、`release-check`、便携同步、`tag/push` | M1–M4 | 全部 CI 命令 exit 0、审计闭环、无脱敏阻断、远端 `v0.3.0` tag 发布 | 已完成 |
 
 ### 可勾选验收清单
 - [x] M1：提供 `--keylog` 文件与含 DSB 的合成 PCAPNG 时，可通过可选 `tshark` 解密回灌主分析流程，且无 `tshark` 时提示明确并正常降级至元数据模式
@@ -107,7 +107,7 @@ cargo build --release --workspace
 - [x] M3：GUI `--features yara` 接入 `yara-x`（无 `protoc`），规则扫描可取消且有界；防误关确认、隔离区退出清理提示与便携同级 `data/` 生效
 - [x] M3：`write_quarantined_artifact` 在 Windows 下改为 `hard_link` 优先（仅 `ErrorKind::Unsupported` 回退 `rename`），消除窄 TOCTOU 窗口
 - [x] M4：完成认证爆破/横向移动聚合（HTTP/FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis + 可选 `tshark` NTLM/Kerberos/SMB2-3/HTTP2-QUIC）与 L2–L3 内网异常（ARP 欺骗/Rogue DHCP/ICMP Redirect），零明文口令/令牌存储
-- [ ] M5：完成第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审与必要复审（禁 GLM），全部确认 `P0–P3` 修复并通过全部 CI 命令、`release-check` 与便携同步后打 `v0.3.0` tag 并推送
+- [x] M5：完成第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审与必要复审（禁 GLM），全部确认 `P0–P3` 修复并通过全部 CI 命令、`release-check` 与便携同步后打 `v0.3.0` tag 并推送
 
 ## 8. 调度与审计策略
 
