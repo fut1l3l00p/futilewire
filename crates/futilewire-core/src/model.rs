@@ -123,6 +123,10 @@ pub struct CaptureStats {
     #[serde(default)]
     pub unsupported_linktype_count: u64,
     pub dsb_count: u64,
+    #[serde(default)]
+    pub pcapng_dsb_count: u64,
+    #[serde(default)]
+    pub tls_dsb_count: u64,
     pub has_wireless: bool,
     pub has_bluetooth: bool,
     pub duration_ms: u64,
@@ -141,6 +145,10 @@ pub struct PacketMeta {
     pub dns_qname: Option<String>,
     pub tls_sni: Option<String>,
     pub tls_alpn: Option<String>,
+    #[serde(default)]
+    pub tls_ja3: Option<String>,
+    #[serde(default)]
+    pub tls_ja3s: Option<String>,
     pub tcp_flags: u8,
     pub is_b2a: bool,
 }

@@ -17,6 +17,26 @@ pub const FIELD_FALLBACKS: &[(&str, &[&str])] = &[
             "ssl.handshake.extensions_server_name",
         ],
     ),
+    (
+        "tls_alpn",
+        &[
+            "tls.handshake.extensions_alpn_str",
+            "ssl.handshake.extensions_alpn_str",
+        ],
+    ),
+    (
+        "tls_record_version",
+        &["tls.record.version", "ssl.record.version"],
+    ),
+    (
+        "tls_handshake_type",
+        &["tls.handshake.type", "ssl.handshake.type"],
+    ),
+    ("http2_method", &["http2.headers.method"]),
+    ("http2_authority", &["http2.headers.authority"]),
+    ("http2_path", &["http2.headers.path"]),
+    ("http2_status", &["http2.headers.status"]),
+    ("http2_content_type", &["http2.headers.content_type"]),
     ("wifi_ssid", &["wlan.ssid", "wlan_mgt.ssid"]),
     (
         "eapol_key_info",

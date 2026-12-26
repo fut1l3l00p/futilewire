@@ -12,16 +12,17 @@ use futilewire_core::{
     BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact,
     FilterError, HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport,
     NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload,
-    TunnelFinding, UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig, WifiReport,
-    analyze_bluetooth_cancellable, analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable,
-    analyze_intel_cancellable, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
-    analyze_usb_hid_cancellable, analyze_webshells_cancellable, analyze_wifi_cancellable,
-    audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
-    build_storyline, decode_stream_segments_cancellable, default_quarantine_dir, filter_packets,
+    TlsSummary, TunnelFinding, UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig,
+    WifiReport, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
+    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
+    analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
+    analyze_webshells_cancellable, analyze_wifi_cancellable, audit_http_transactions_cancellable,
+    auto_decode_cancellable, build_http_path_tree, build_storyline,
+    decode_stream_segments_cancellable, default_quarantine_dir, filter_packets,
     find_default_clues_cancellable, index_capture_cancellable, proto, render_storyline_markdown,
     run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
 };
-use futilewire_tshark::{TsharkBridge, TsharkError, TsharkStatus};
+use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus};
 
 use crate::analysis_ui::{AnalysisAction, AnalysisUiState, show_analysis_view};
 use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
@@ -32,6 +33,7 @@ use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline
 use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
 use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
+use crate::tls_ui::{TlsAction, TlsUiState, show_tls_view};
 use crate::wireless_ui::{WirelessAction, WirelessUiState, show_wireless_view};
 use crate::workbench::{Bookmark, WorkbenchAction, WorkbenchState, show_workbench};
 
@@ -45,6 +47,7 @@ enum ActiveTab {
     Analysis,
     Intel,
     Storyline,
+    Tls,
     Wireless,
 }
 
@@ -166,7 +169,13 @@ enum WorkerEvent {
         storyline: Box<StorylineReport>,
         wifi: Box<WifiReport>,
         bt: Box<BtReport>,
+        tls_summary: Box<TlsSummary>,
         wireless_err: Option<String>,
+    },
+    TlsDecryptDone {
+        capture_gen: u64,
+        decrypt_gen: u64,
+        result: Result<TlsDecryptReport, String>,
     },
     WifiDecryptDone {
         capture_gen: u64,
@@ -307,6 +316,9 @@ pub struct FutilewireApp {
     storyline_report: Option<StorylineReport>,
     wifi_report: WifiReport,
     bt_report: BtReport,
+    tls_summary: TlsSummary,
+    tls_ui: TlsUiState,
+    tls_decrypt_gen: u64,
     wireless_ui: WirelessUiState,
     origin_capture_path: Option<PathBuf>,
     pending_origin_path: Option<PathBuf>,
@@ -412,6 +424,9 @@ impl FutilewireApp {
             storyline_report: None,
             wifi_report: WifiReport::default(),
             bt_report: BtReport::default(),
+            tls_summary: TlsSummary::default(),
+            tls_ui: TlsUiState::default(),
+            tls_decrypt_gen: 0,
             wireless_ui: WirelessUiState::default(),
             origin_capture_path: None,
             pending_origin_path: None,
@@ -484,8 +499,10 @@ impl FutilewireApp {
         self.webshell_rescan_gen = self.webshell_rescan_gen.wrapping_add(1);
         self.webshell_status_msg = None;
         self.decrypt_gen = self.decrypt_gen.wrapping_add(1);
+        self.tls_decrypt_gen = self.tls_decrypt_gen.wrapping_add(1);
         self.bt_enrich_gen = self.bt_enrich_gen.wrapping_add(1);
         self.pending_bt_enrich = None;
+        self.tls_ui.decrypting = false;
         self.wireless_ui.decrypting = false;
         self.wireless_ui.enriching_bt = false;
     }
@@ -658,6 +675,10 @@ impl FutilewireApp {
                         }
                     }
                 }
+                let tls_summary = analyze_tls_summary_cancellable(&cap, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let storyline = build_storyline(
                     cap.path.display().to_string(),
                     &cap,
@@ -694,6 +715,7 @@ impl FutilewireApp {
                     storyline: Box::new(storyline),
                     wifi: Box::new(wifi),
                     bt: Box::new(bt),
+                    tls_summary: Box::new(tls_summary),
                     wireless_err,
                 })
             }));
@@ -1269,6 +1291,8 @@ impl FutilewireApp {
                             self.storyline_report = None;
                             self.wifi_report = WifiReport::default();
                             self.bt_report = BtReport::default();
+                            self.tls_summary = TlsSummary::default();
+                            self.tls_ui.reset_for_new_capture();
                             self.wireless_ui.reset_for_new_capture(
                                 index.stats.has_wireless,
                                 index.stats.has_bluetooth,
@@ -1329,6 +1353,7 @@ impl FutilewireApp {
                     storyline,
                     wifi,
                     bt,
+                    tls_summary,
                     wireless_err,
                 } => {
                     if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
@@ -1350,6 +1375,7 @@ impl FutilewireApp {
                     self.storyline_report = Some(*storyline);
                     self.wifi_report = *wifi;
                     self.bt_report = *bt;
+                    self.tls_summary = *tls_summary;
                     if let Some((enrich_cap_gen, outcome)) = self.pending_bt_enrich.as_ref()
                         && *enrich_cap_gen == capture_gen
                     {
@@ -1362,6 +1388,40 @@ impl FutilewireApp {
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::TlsDecryptDone {
+                    capture_gen,
+                    decrypt_gen,
+                    result,
+                } => {
+                    if decrypt_gen != self.tls_decrypt_gen || capture_gen != self.capture_gen {
+                        if decrypt_gen == self.tls_decrypt_gen {
+                            self.tls_ui.decrypting = false;
+                        }
+                        continue;
+                    }
+                    self.tls_ui.decrypting = false;
+                    match result {
+                        Ok(rep) => {
+                            let msg = if !rep.tshark_available {
+                                "未检测到可用 tshark，已降级保留纯 Rust JA3/JA3S 指纹".to_string()
+                            } else {
+                                format!(
+                                    "tshark 解密回灌完成：HTTP {} 行，TLS 元数据 {} 行",
+                                    rep.decrypted_http_rows.len(),
+                                    rep.tls_metadata.len()
+                                )
+                            };
+                            let is_warn = !rep.tshark_available;
+                            self.tls_ui.decrypt_report = Some(rep);
+                            self.tls_ui.status_msg = Some((msg, is_warn));
+                        }
+                        Err(err) => {
+                            self.tls_ui.status_msg =
+                                Some((format!("TLS 解密回灌失败：{err}"), true));
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1990,6 +2050,28 @@ impl FutilewireApp {
             true,
         ) {
             self.active_tab = ActiveTab::Storyline;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        let tls_badge = if self.tls_summary.tls_packets > 0 || self.tls_summary.tls_dsb_count > 0 {
+            Some(format!(
+                "{}",
+                self.tls_summary.ja3_top.len() + self.tls_summary.ja3s_top.len()
+            ))
+        } else {
+            None
+        };
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Search,
+            "TLS / JA3",
+            tls_badge.as_deref(),
+            self.active_tab == ActiveTab::Tls,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Tls;
             if !self.sidebar_pinned {
                 self.sidebar_hover_open = false;
             }
@@ -3871,6 +3953,79 @@ impl eframe::App for FutilewireApp {
                         show_storyline_view(ui, &t, &cap, sl, scanning, &mut self.intel_ui)
                     {
                         self.handle_intel_action(act, &cap);
+                    }
+                }
+                ActiveTab::Tls => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    if let Some(act) = show_tls_view(
+                        ui,
+                        &t,
+                        &self.tls_summary,
+                        &self.tshark,
+                        scanning,
+                        &mut self.tls_ui,
+                    ) {
+                        match act {
+                            TlsAction::ApplyFilter(expr) => {
+                                self.filter_input = expr;
+                                self.apply_filter();
+                                self.active_tab = ActiveTab::Packets;
+                            }
+                            TlsAction::Rescan => self.spawn_workbench_scan(),
+                            TlsAction::PickKeylogFile => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("TLS Key Log", &["log", "txt", "keylog"])
+                                    .pick_file()
+                                {
+                                    self.tls_ui.keylog_path = path.display().to_string();
+                                }
+                            }
+                            TlsAction::DecryptWithTshark { keylog_path } => {
+                                let capture_gen = self.capture_gen;
+                                self.tls_decrypt_gen = self.tls_decrypt_gen.wrapping_add(1);
+                                let decrypt_gen = self.tls_decrypt_gen;
+                                let src = cap.path.clone();
+                                let evidence_src = self.evidence_capture_path(&cap).clone();
+                                let extra_forbidden = (evidence_src != src).then_some(evidence_src);
+                                let bridge = self.tshark.clone();
+                                let pcapng_dsb = self.tls_summary.pcapng_dsb_count;
+                                let tls_dsb = self.tls_summary.tls_dsb_count;
+                                let tx = self.tx.clone();
+                                self.tls_ui.decrypting = true;
+                                self.tls_ui.status_msg =
+                                    Some(("正在调用 tshark 进行 TLS 解密回灌...".to_string(), false));
+                                thread::spawn(move || {
+                                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            bridge
+                                                .decrypt_tls_summary_with_evidence(
+                                                    &src,
+                                                    extra_forbidden.as_deref(),
+                                                    keylog_path.as_deref(),
+                                                    pcapng_dsb,
+                                                    tls_dsb,
+                                                    None,
+                                                    500,
+                                                )
+                                                .map_err(|e| e.to_string())
+                                        },
+                                    ))
+                                    .unwrap_or_else(|_| {
+                                        Err("TLS 解密后台线程发生内部异常".to_string())
+                                    });
+                                    let _ = tx.send(WorkerEvent::TlsDecryptDone {
+                                        capture_gen,
+                                        decrypt_gen,
+                                        result: res,
+                                    });
+                                });
+                            }
+                        }
                     }
                 }
                 ActiveTab::Wireless => {

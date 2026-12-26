@@ -13,6 +13,7 @@ pub mod protocols;
 pub mod reader;
 pub mod reassembly;
 pub mod search;
+pub mod tls;
 pub mod web_audit;
 pub mod webshell;
 pub mod wifi;
@@ -77,6 +78,12 @@ pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStr
 pub use search::{
     ClueHit, ClueKind, find_default_clues, find_default_clues_cancellable, search_clues,
     search_clues_cancellable, search_clues_decoded, search_clues_decoded_cancellable,
+};
+pub use tls::{
+    Ja3Fingerprint, MAX_JA3_ENTRIES, MAX_JA3_RAW_LEN, MAX_JA3S_ENTRIES, MAX_TLS_ALPN_ENTRIES,
+    MAX_TLS_SNI_ENTRIES, MAX_TLS_VERSION_ENTRIES, PCAPNG_DSB_TYPE_TLSK, TlsClientHelloInfo,
+    TlsCountEntry, TlsServerHelloInfo, TlsSummary, analyze_tls_summary,
+    analyze_tls_summary_cancellable, format_tls_version, is_grease_value, parse_tls_handshake_info,
 };
 pub use web_audit::{
     DEFAULT_MAX_SURFACE_BYTES, Severity, WebFinding, WebVulnCategory, audit_http_transactions,

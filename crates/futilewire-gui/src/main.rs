@@ -10,6 +10,7 @@ mod intel_ui;
 mod overview;
 mod prefs;
 mod theme;
+mod tls_ui;
 mod wireless_ui;
 mod workbench;
 

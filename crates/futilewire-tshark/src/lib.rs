@@ -12,7 +12,10 @@ mod bridge;
 mod discovery;
 mod fields;
 
-pub use bridge::{TsharkBridge, TsharkBtAttRow, TsharkBtObexRow, escape_uat_value};
+pub use bridge::{
+    MAX_KEYLOG_BYTES, MAX_TLS_FOLLOW_BYTES, TlsDecryptReport, TlsDecryptedHttpRow, TlsMetadataRow,
+    TsharkBridge, TsharkBtAttRow, TsharkBtObexRow, escape_uat_value,
+};
 pub use fields::{FIELD_FALLBACKS, FieldMap};
 
 /// Errors produced by tshark discovery and execution.

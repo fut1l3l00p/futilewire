@@ -879,6 +879,25 @@ pub fn show_overview_dashboard(
                 );
             });
 
+            if cap.stats.tls_dsb_count > 0 || cap.stats.pcapng_dsb_count > 0 {
+                ui.add_space(8.0);
+                Frame::new()
+                    .fill(t.ok_bg)
+                    .stroke(Stroke::new(1.0, t.ok))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "检测到 PCAPNG 解密密钥块：DSB 总计 {} 个（TLSK {} 个）（请在左侧「TLS / JA3」视图查看指纹并按需调用 tshark 解密回灌）",
+                                cap.stats.pcapng_dsb_count, cap.stats.tls_dsb_count
+                            ))
+                            .color(t.text_primary)
+                            .size(12.0),
+                        );
+                    });
+            }
+
             if cap.stats.has_wireless || cap.stats.has_bluetooth {
                 ui.add_space(8.0);
                 Frame::new()

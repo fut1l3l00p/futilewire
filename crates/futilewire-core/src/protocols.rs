@@ -38,6 +38,10 @@ pub struct ParsedPacket {
     pub dns_qname: Option<String>,
     pub tls_sni: Option<String>,
     pub tls_alpn: Option<String>,
+    pub tls_ja3: Option<String>,
+    pub tls_ja3_raw: Option<String>,
+    pub tls_ja3s: Option<String>,
+    pub tls_ja3s_raw: Option<String>,
     pub ftp_line: Option<String>,
     pub smtp_line: Option<String>,
     pub summary: String,
@@ -1603,21 +1607,70 @@ fn detect_application(
             tls_port && payload.first().is_some_and(|b| matches!(b, 0x14..=0x18));
         if looks_like_tls(payload) || looks_like_other_tls_record {
             out.proto_flags |= proto::TLS;
-            let (sni, alpn) = parse_tls_client_hello_metadata(payload);
+            let (ch_opt, sh_opt) = crate::tls::parse_tls_handshake_info(payload);
             let mut fields = Vec::new();
+            let (sni, alpn) = if ch_opt.is_some() || sh_opt.is_some() {
+                let s = ch_opt.as_ref().and_then(|c| c.sni.clone());
+                let a = ch_opt
+                    .as_ref()
+                    .and_then(|c| c.alpn.clone())
+                    .or_else(|| sh_opt.as_ref().and_then(|sh| sh.alpn.clone()));
+                (s, a)
+            } else {
+                parse_tls_client_hello_metadata(payload)
+            };
             if let Some(sni) = &sni {
                 field(&mut fields, "tls.handshake.extensions_server_name", sni);
             }
             if let Some(alpn) = &alpn {
                 field(&mut fields, "tls.alpn", alpn);
             }
+            let mut ja3_hash = None;
+            if let Some(ch) = &ch_opt
+                && let Some(ja3) = &ch.ja3
+            {
+                field(&mut fields, "tls.ja3", &ja3.hash);
+                field(&mut fields, "tls.ja3_str", &ja3.raw);
+                ja3_hash = Some(ja3.hash.clone());
+                out.tls_ja3_raw = Some(ja3.raw.clone());
+            }
+            let mut ja3s_hash = None;
+            if let Some(sh) = &sh_opt
+                && let Some(ja3s) = &sh.ja3s
+            {
+                field(&mut fields, "tls.ja3s", &ja3s.hash);
+                field(&mut fields, "tls.ja3s_str", &ja3s.raw);
+                field(
+                    &mut fields,
+                    "tls.handshake.ciphersuite",
+                    format!("0x{:04x}", sh.selected_cipher),
+                );
+                ja3s_hash = Some(ja3s.hash.clone());
+                out.tls_ja3s_raw = Some(ja3s.raw.clone());
+            }
             out.tls_sni = sni.clone();
             out.tls_alpn = alpn.clone();
-            out.summary = match (&sni, &alpn) {
-                (Some(s), Some(a)) => format!("TLS ClientHello SNI={s} ALPN={a}"),
-                (Some(s), None) => format!("TLS ClientHello SNI={s}"),
-                (None, Some(a)) => format!("TLS ClientHello ALPN={a}"),
-                (None, None) => "TLS".to_string(),
+            out.tls_ja3 = ja3_hash;
+            out.tls_ja3s = ja3s_hash;
+            out.summary = if ch_opt.is_some() {
+                match (&sni, &alpn) {
+                    (Some(s), Some(a)) => format!("TLS ClientHello SNI={s} ALPN={a}"),
+                    (Some(s), None) => format!("TLS ClientHello SNI={s}"),
+                    (None, Some(a)) => format!("TLS ClientHello ALPN={a}"),
+                    (None, None) => "TLS ClientHello".to_string(),
+                }
+            } else if sh_opt.is_some() {
+                match &alpn {
+                    Some(a) => format!("TLS ServerHello ALPN={a}"),
+                    None => "TLS ServerHello".to_string(),
+                }
+            } else {
+                match (&sni, &alpn) {
+                    (Some(s), Some(a)) => format!("TLS ClientHello SNI={s} ALPN={a}"),
+                    (Some(s), None) => format!("TLS ClientHello SNI={s}"),
+                    (None, Some(a)) => format!("TLS ClientHello ALPN={a}"),
+                    (None, None) => "TLS".to_string(),
+                }
             };
             push_layer(out, "TLS", fields);
             return;

@@ -5,15 +5,16 @@ use clap::{Parser, Subcommand};
 use futilewire_core::{
     BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, ExtractedArtifact,
     FilterError, IntelReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
-    MAX_WEBSHELL_KEYS, ReassemblyConfig, WebshellKeyConfig, WifiReport, YaraMatch,
+    MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary, WebshellKeyConfig, WifiReport, YaraMatch,
     analyze_bluetooth, analyze_dns_covert, analyze_icmp_covert, analyze_intel,
-    analyze_proxy_tunnels, analyze_sql_blind, analyze_usb_hid, analyze_webshells, analyze_wifi,
-    audit_http_transactions, auto_decode, build_storyline, compile_yara_rules, export_artifact,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
-    index_capture, is_yara_enabled, load_yara_rules_file, render_hc22000,
-    render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
+    analyze_proxy_tunnels, analyze_sql_blind, analyze_tls_summary, analyze_usb_hid,
+    analyze_webshells, analyze_wifi, audit_http_transactions, auto_decode, build_storyline,
+    compile_yara_rules, export_artifact, extract_artifacts, extract_http_transactions,
+    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_yara_rules_file,
+    render_hc22000, render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled,
+    search_clues,
 };
-use futilewire_tshark::{TsharkBridge, TsharkError};
+use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -224,6 +225,26 @@ enum Commands {
         /// 当本机 tshark 可用时对蓝牙 ATT/OBEX 做交叉字段补全统计
         #[arg(long)]
         tshark_enrich: bool,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 纯 Rust JA3/JA3S 指纹汇总与可选 tshark TLS Key Log / PCAPNG DSB 解密回灌
+    Tls {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// NSS Key Log Format 文件路径（仅用于 tshark 解密回灌；禁止位于抓包目录树内）
+        #[arg(long)]
+        keylog: Option<PathBuf>,
+        /// 使用 tshark 解密（提供 --keylog 或检测到 PCAPNG TLS DSB 时生效）
+        #[arg(long)]
+        tshark_decrypt: bool,
+        /// 预览指定 TCP 流的 TLS 解密明文（需配合 --tshark-decrypt 或 --keylog）
+        #[arg(long)]
+        follow_stream: Option<u32>,
+        /// 每类结果最多输出条数
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
         /// 以 JSON 格式输出
         #[arg(long)]
         json: bool,
@@ -1966,9 +1987,206 @@ fn run() -> Result<(), String> {
                 }
             }
         }
+        Commands::Tls {
+            file,
+            keylog,
+            tshark_decrypt,
+            follow_stream,
+            limit,
+            json,
+        } => {
+            if follow_stream.is_some() && !tshark_decrypt && keylog.is_none() {
+                return Err(
+                    "参数冲突：--follow-stream 需要配合 --tshark-decrypt 或 --keylog 使用"
+                        .to_string(),
+                );
+            }
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let mut summary: TlsSummary = analyze_tls_summary(&index);
+            let mut warnings: Vec<String> = Vec::new();
+            let mut decrypt_report: Option<TlsDecryptReport> = None;
+
+            let should_invoke_tshark = keylog.is_some()
+                || (tshark_decrypt && (summary.tls_dsb_count > 0 || follow_stream.is_some()));
+
+            if should_invoke_tshark {
+                let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                let rep = bridge
+                    .decrypt_tls_summary(
+                        &file,
+                        keylog.as_deref(),
+                        summary.pcapng_dsb_count,
+                        summary.tls_dsb_count,
+                        follow_stream,
+                        limit,
+                    )
+                    .map_err(|e| e.to_string())?;
+                warnings.extend(rep.warnings.iter().cloned());
+                decrypt_report = Some(rep);
+            } else if tshark_decrypt {
+                warnings.push(
+                    "未检测到 PCAPNG TLS DSB（TLSK）且未提供 --keylog，已跳过 tshark 解密回灌。"
+                        .to_string(),
+                );
+            }
+
+            let ja3_total = summary.ja3_top.len();
+            let ja3s_total = summary.ja3s_top.len();
+            let sni_total = summary.sni_top.len();
+            let alpn_total = summary.alpn_top.len();
+            let version_total = summary.version_top.len();
+            let display_truncated = summary.truncated
+                || ja3_total > limit
+                || ja3s_total > limit
+                || sni_total > limit
+                || alpn_total > limit
+                || version_total > limit;
+            summary.ja3_top.truncate(limit);
+            summary.ja3s_top.truncate(limit);
+            summary.sni_top.truncate(limit);
+            summary.alpn_top.truncate(limit);
+            summary.version_top.truncate(limit);
+
+            if json {
+                #[derive(Serialize)]
+                struct TlsCliOutput<'a> {
+                    file: String,
+                    limit: usize,
+                    truncated: bool,
+                    ja3_total: usize,
+                    ja3s_total: usize,
+                    sni_total: usize,
+                    alpn_total: usize,
+                    version_total: usize,
+                    summary: &'a TlsSummary,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    tshark_decrypt: Option<&'a TlsDecryptReport>,
+                    warnings: &'a [String],
+                }
+                let out = TlsCliOutput {
+                    file: file.display().to_string(),
+                    limit,
+                    truncated: display_truncated,
+                    ja3_total,
+                    ja3s_total,
+                    sni_total,
+                    alpn_total,
+                    version_total,
+                    summary: &summary,
+                    tshark_decrypt: decrypt_report.as_ref(),
+                    warnings: &warnings,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "TLS 汇总：TLS包={} | ClientHello={} | ServerHello={} | PCAPNG DSB={} (TLSK={})",
+                    summary.tls_packets,
+                    summary.client_hello_count,
+                    summary.server_hello_count,
+                    summary.pcapng_dsb_count,
+                    summary.tls_dsb_count
+                );
+                if display_truncated {
+                    println!("提示：部分统计结果已按上限或 --limit {limit} 截断。");
+                }
+                println!("JA3 指纹（显示 {}/{ja3_total}）：", summary.ja3_top.len());
+                for row in &summary.ja3_top {
+                    let sni = row
+                        .sample_sni
+                        .as_deref()
+                        .map(futilewire_core::sanitize_terminal_inline)
+                        .unwrap_or_default();
+                    println!(
+                        "  {} | 次数={} | 首帧=#{} | SNI={}",
+                        row.value,
+                        row.count,
+                        row.first_frame,
+                        if sni.is_empty() { "—" } else { &sni }
+                    );
+                }
+                println!(
+                    "JA3S 指纹（显示 {}/{ja3s_total}）：",
+                    summary.ja3s_top.len()
+                );
+                for row in &summary.ja3s_top {
+                    println!(
+                        "  {} | 次数={} | 首帧=#{}",
+                        row.value, row.count, row.first_frame
+                    );
+                }
+                if !summary.sni_top.is_empty() {
+                    println!("SNI（显示 {}/{sni_total}）：", summary.sni_top.len());
+                    for row in &summary.sni_top {
+                        println!(
+                            "  {} | 次数={} | 首帧=#{}",
+                            futilewire_core::sanitize_terminal_inline(&row.value),
+                            row.count,
+                            row.first_frame
+                        );
+                    }
+                }
+                if !summary.alpn_top.is_empty() {
+                    println!("ALPN（显示 {}/{alpn_total}）：", summary.alpn_top.len());
+                    for row in &summary.alpn_top {
+                        println!(
+                            "  {} | 次数={}",
+                            futilewire_core::sanitize_terminal_inline(&row.value),
+                            row.count
+                        );
+                    }
+                }
+                for n in &summary.notes {
+                    println!("  [说明] {}", futilewire_core::sanitize_terminal_inline(n));
+                }
+                if let Some(ref rep) = decrypt_report {
+                    println!(
+                        "tshark 解密回灌：可用={} | 版本={} | keylog={} | DSB={} | TLS元数据={} | 解密HTTP={}",
+                        rep.tshark_available,
+                        rep.tshark_version.as_deref().unwrap_or("—"),
+                        rep.used_keylog,
+                        rep.detected_dsb,
+                        rep.tls_metadata.len(),
+                        rep.decrypted_http_rows.len()
+                    );
+                    if rep.metadata_truncated || rep.http_truncated || rep.preview_truncated {
+                        println!("  [提示] tshark 解密输出已触发条数或字节上限截断。");
+                    }
+                    for row in &rep.decrypted_http_rows {
+                        println!("{}", format_decrypted_http_row_line(row));
+                    }
+                    if let Some(ref preview) = rep.stream_preview {
+                        println!("--- TLS 流明文预览 ---");
+                        println!("{}", futilewire_core::sanitize_terminal_text(preview, true));
+                    }
+                }
+                for w in &warnings {
+                    println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+fn format_decrypted_http_row_line(row: &futilewire_tshark::TlsDecryptedHttpRow) -> String {
+    format!(
+        "  [{}] #{} stream={} {} -> {} | {} {}{} | 状态={} 类型={}",
+        futilewire_core::sanitize_terminal_inline(&row.proto),
+        row.frame_number,
+        futilewire_core::sanitize_terminal_inline(&row.stream),
+        futilewire_core::sanitize_terminal_inline(&row.src),
+        futilewire_core::sanitize_terminal_inline(&row.dst),
+        futilewire_core::sanitize_terminal_inline(&row.method),
+        futilewire_core::sanitize_terminal_inline(&row.host),
+        futilewire_core::sanitize_terminal_inline(&row.uri),
+        futilewire_core::sanitize_terminal_inline(&row.status),
+        futilewire_core::sanitize_terminal_inline(&row.content_type),
+    )
 }
 
 fn main() -> ExitCode {
@@ -1978,5 +2196,40 @@ fn main() -> ExitCode {
             eprintln!("错误：{msg}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_decrypted_http_row_line;
+    use futilewire_tshark::TlsDecryptedHttpRow;
+
+    #[test]
+    fn tls_decrypted_http_line_uses_stream_label_and_sanitizes_fields() {
+        let row = TlsDecryptedHttpRow {
+            frame_number: 42,
+            proto: "http\x1b[31m".to_string(),
+            src: "10.0.0.1\n".to_string(),
+            dst: "10.0.0.2\r".to_string(),
+            stream: "7\x1b]0;title\x07".to_string(),
+            method: "GET".to_string(),
+            host: "example.test".to_string(),
+            uri: "/secret".to_string(),
+            status: "200".to_string(),
+            content_type: "text/plain".to_string(),
+        };
+        let line = format_decrypted_http_row_line(&row);
+        assert!(line.contains("stream="), "line={line}");
+        assert!(line.contains("10.0.0.1"), "line={line}");
+        assert!(line.contains("-> 10.0.0.2"), "line={line}");
+        assert!(
+            !line.contains("10.0.0.1:7") && !line.contains("10.0.0.2:7"),
+            "must not print stream ID in port slots: {line}"
+        );
+        assert!(!line.contains('\x1b'), "must sanitize ANSI escapes: {line}");
+        assert!(
+            !line.contains('\n') && !line.contains('\r'),
+            "must sanitize control chars: {line}"
+        );
     }
 }

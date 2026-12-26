@@ -472,7 +472,9 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                 .saturating_add(parsed.http_host.as_ref().map_or(0, String::len))
                 .saturating_add(parsed.dns_qname.as_ref().map_or(0, String::len))
                 .saturating_add(parsed.tls_sni.as_ref().map_or(0, String::len))
-                .saturating_add(parsed.tls_alpn.as_ref().map_or(0, String::len));
+                .saturating_add(parsed.tls_alpn.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.tls_ja3.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.tls_ja3s.as_ref().map_or(0, String::len));
             if self.meta.len() >= MAX_INDEX_META_ENTRIES
                 || self.meta_bytes.saturating_add(est_bytes) > max_meta_bytes
             {
@@ -488,6 +490,8 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     dns_qname: parsed.dns_qname.clone(),
                     tls_sni: parsed.tls_sni.clone(),
                     tls_alpn: parsed.tls_alpn.clone(),
+                    tls_ja3: parsed.tls_ja3.clone(),
+                    tls_ja3s: parsed.tls_ja3s.clone(),
                     tcp_flags: parsed.tcp_flags,
                     is_b2a,
                 };
@@ -540,7 +544,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         stats.file_size = self.file_size;
         stats.duration_ms = duration_ms;
         stats.fragment_drops = self.fragments.drops();
-        stats.dsb_count = self.secrets.len() as u64;
+        stats.dsb_count = stats.pcapng_dsb_count;
         let max_global_bytes = self.config.max_global_bytes;
         CaptureIndex {
             path: PathBuf::from(path),
@@ -883,6 +887,46 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             tf.discard(rem)?;
             break;
         }
+        // For DSB (block type 10), inspect only its 8-byte header and discard secret bytes
+        // so raw decryption secrets are never buffered in memory.
+        if block_type == 10 {
+            if body_len < 8 {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                tf.discard(body_len as u64)?;
+                let mut tr = [0u8; 4];
+                let got = tf.read_full(&mut tr)?;
+                if got < 4 || read_u32(&tr, 0, le) as u64 != total_len {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    break;
+                }
+                continue;
+            }
+            let mut dsb_hdr = [0u8; 8];
+            let got_hdr = tf.read_full(&mut dsb_hdr)?;
+            if got_hdr < 8 {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
+            let remaining_body = (body_len - 8) as u64;
+            tf.discard(remaining_body)?;
+            let mut tr = [0u8; 4];
+            let got = tf.read_full(&mut tr)?;
+            if got < 4 || read_u32(&tr, 0, le) as u64 != total_len {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
+            let secret_type = read_u32(&dsb_hdr, 0, le);
+            let secret_len = read_u32(&dsb_hdr, 4, le) as u64;
+            if 8u64.saturating_add(secret_len) > body_len as u64 {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                continue;
+            }
+            builder.stats.pcapng_dsb_count = builder.stats.pcapng_dsb_count.saturating_add(1);
+            if secret_type == crate::tls::PCAPNG_DSB_TYPE_TLSK {
+                builder.stats.tls_dsb_count = builder.stats.tls_dsb_count.saturating_add(1);
+            }
+            continue;
+        }
         if body_len > builder.config.max_packet_bytes {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(body_len as u64)?;
@@ -895,7 +939,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             continue;
         }
 
-        let (body, trailing) = if matches!(block_type, 1 | 3 | 6 | 10) {
+        let (body, trailing) = if matches!(block_type, 1 | 3 | 6) {
             let body = tf.read_vec(body_len)?;
             let mut tr = [0u8; 4];
             let got = tf.read_full(&mut tr)?;
@@ -1009,36 +1053,6 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         bytes_read,
                         None,
                     );
-                }
-            }
-            10 => {
-                const MAX_DSB_COUNT: usize = 256;
-                const MAX_DSB_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-                if let Some(body) = body {
-                    if body.len() < 8 {
-                        builder.stats.malformed_count =
-                            builder.stats.malformed_count.saturating_add(1);
-                        continue;
-                    }
-                    let secret_type = read_u32(&body, 0, le);
-                    let secret_len = read_u32(&body, 4, le) as usize;
-                    if secret_len > builder.config.max_packet_bytes
-                        || 8usize.saturating_add(secret_len) > body.len()
-                    {
-                        builder.stats.malformed_count =
-                            builder.stats.malformed_count.saturating_add(1);
-                        continue;
-                    }
-                    let used_bytes: usize = builder.secrets.iter().map(|s| s.data.len()).sum();
-                    if builder.secrets.len() >= MAX_DSB_COUNT
-                        || used_bytes.saturating_add(secret_len) > MAX_DSB_TOTAL_BYTES
-                    {
-                        builder.stats.truncated_count =
-                            builder.stats.truncated_count.saturating_add(1);
-                        continue;
-                    }
-                    let data = body[8..8 + secret_len].to_vec();
-                    builder.secrets.push(DecryptionSecret { secret_type, data });
                 }
             }
             _ => {}
@@ -1862,9 +1876,12 @@ mod tests {
         assert_eq!(index.format, CaptureFormat::PcapNg);
         assert_eq!(index.packets.len(), 3);
         assert_eq!(index.stats.dsb_count, 1);
-        assert_eq!(index.secrets.len(), 1);
-        assert_eq!(index.secrets[0].secret_type, 1);
-        assert_eq!(index.secrets[0].data, secret);
+        assert_eq!(index.stats.pcapng_dsb_count, 1);
+        assert_eq!(index.stats.tls_dsb_count, 0);
+        assert!(
+            index.secrets.is_empty(),
+            "raw DSB secret bytes must not be buffered in memory"
+        );
         assert_eq!(index.base_ts_us, 1_700_000_000_000_000);
         assert_eq!(index.packets[0].ts_rel_us, 0);
         assert_eq!(index.packets[1].ts_rel_us, 1_500_000);
@@ -2168,5 +2185,66 @@ mod tests {
             vec![2]
         );
         assert_eq!(filter_packets(&index, "icmp").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn pcapng_dsb_counts_tlsk_le_and_be_and_skips_malformed() {
+        let mut ng = Vec::new();
+        // Little-endian section: 1 TLSK DSB + 1 non-TLS DSB + 1 malformed DSB (secret_len > body)
+        ng.extend_from_slice(&pcapng_shb(true));
+        ng.extend_from_slice(&pcapng_idb(true, 1, 65535, None));
+        ng.extend_from_slice(&pcapng_dsb(
+            true,
+            crate::tls::PCAPNG_DSB_TYPE_TLSK,
+            b"CLIENT_RANDOM 00 11\n",
+        ));
+        ng.extend_from_slice(&pcapng_dsb(true, 0x5747_4b4c, b"wg-dummy"));
+        // Malformed DSB declaring secret_len = 256 inside an 8-byte body
+        let mut bad_body = Vec::new();
+        bad_body.extend_from_slice(&crate::tls::PCAPNG_DSB_TYPE_TLSK.to_le_bytes());
+        bad_body.extend_from_slice(&256u32.to_le_bytes());
+        let bad_total = (bad_body.len() + 12) as u32;
+        ng.extend_from_slice(&10u32.to_le_bytes());
+        ng.extend_from_slice(&bad_total.to_le_bytes());
+        ng.extend_from_slice(&bad_body);
+        ng.extend_from_slice(&bad_total.to_le_bytes());
+
+        // Big-endian section: 1 TLSK DSB
+        ng.extend_from_slice(&pcapng_shb(false));
+        ng.extend_from_slice(&pcapng_idb(false, 1, 65535, None));
+        ng.extend_from_slice(&pcapng_dsb(
+            false,
+            crate::tls::PCAPNG_DSB_TYPE_TLSK,
+            b"SERVER_HANDSHAKE_TRAFFIC_SECRET 22 33\n",
+        ));
+
+        let temp = TempCapture::new("dsb_tlsk", &ng);
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.stats.pcapng_dsb_count, 3);
+        assert_eq!(index.stats.tls_dsb_count, 2);
+        assert_eq!(index.stats.dsb_count, 3);
+        assert!(index.stats.malformed_count >= 1);
+        assert!(index.secrets.is_empty());
+    }
+
+    #[test]
+    fn pcapng_dsb_unaligned_total_len_rejected_as_malformed() {
+        let mut ng = Vec::new();
+        ng.extend_from_slice(&pcapng_shb(true));
+        ng.extend_from_slice(&pcapng_idb(true, 1, 65535, None));
+        // Unaligned DSB (total_len = 21, not a multiple of 4).
+        let unaligned_total = 21u32;
+        ng.extend_from_slice(&10u32.to_le_bytes());
+        ng.extend_from_slice(&unaligned_total.to_le_bytes());
+        ng.extend_from_slice(&crate::tls::PCAPNG_DSB_TYPE_TLSK.to_le_bytes());
+        ng.extend_from_slice(&1u32.to_le_bytes());
+        ng.push(b'x');
+        ng.extend_from_slice(&unaligned_total.to_le_bytes());
+
+        let temp = TempCapture::new("dsb_unaligned", &ng);
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.stats.pcapng_dsb_count, 0);
+        assert_eq!(index.stats.tls_dsb_count, 0);
+        assert!(index.stats.malformed_count >= 1);
     }
 }

@@ -37,6 +37,34 @@ fn ast_needs_raw(expr: &Expr) -> bool {
     }
 }
 
+fn field_uses_meta(field: FieldId) -> bool {
+    matches!(
+        field,
+        FieldId::HttpRequestMethod
+            | FieldId::HttpRequestUri
+            | FieldId::HttpRequestFullUri
+            | FieldId::HttpResponseCode
+            | FieldId::HttpHost
+            | FieldId::DnsQryName
+            | FieldId::TlsSni
+            | FieldId::TlsAlpn
+            | FieldId::TlsJa3
+            | FieldId::TlsJa3s
+    )
+}
+
+fn ast_uses_meta(expr: &Expr) -> bool {
+    match expr {
+        Expr::Or(a, b) | Expr::And(a, b) => ast_uses_meta(a) || ast_uses_meta(b),
+        Expr::Not(a) => ast_uses_meta(a),
+        Expr::Has(field)
+        | Expr::Compare { field, .. }
+        | Expr::Contains { field, .. }
+        | Expr::Matches { field, .. }
+        | Expr::In { field, .. } => field_uses_meta(*field),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldId {
     Frame,
@@ -89,6 +117,8 @@ enum FieldId {
     Tls,
     TlsSni,
     TlsAlpn,
+    TlsJa3,
+    TlsJa3s,
     Ftp,
     Smtp,
     Wlan,
@@ -229,6 +259,8 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
         "tls" => FieldId::Tls,
         "tls.handshake.extensions_server_name" => FieldId::TlsSni,
         "tls.alpn" => FieldId::TlsAlpn,
+        "tls.ja3" => FieldId::TlsJa3,
+        "tls.ja3s" => FieldId::TlsJa3s,
         "ftp" => FieldId::Ftp,
         "smtp" => FieldId::Smtp,
         "wlan" => FieldId::Wlan,
@@ -811,6 +843,18 @@ impl<'a> PacketCtx<'a> {
             .or_else(|| self.meta.and_then(|m| m.tls_alpn.as_deref()))
     }
 
+    fn tls_ja3(&self) -> Option<&str> {
+        self.parsed
+            .and_then(|p| p.tls_ja3.as_deref())
+            .or_else(|| self.meta.and_then(|m| m.tls_ja3.as_deref()))
+    }
+
+    fn tls_ja3s(&self) -> Option<&str> {
+        self.parsed
+            .and_then(|p| p.tls_ja3s.as_deref())
+            .or_else(|| self.meta.and_then(|m| m.tls_ja3s.as_deref()))
+    }
+
     fn tcp_flags(&self) -> Option<u8> {
         if self.flags() & proto::TCP != 0 {
             self.tcp_flags_fast
@@ -1136,6 +1180,14 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
             .tls_alpn()
             .map(|s| vec![Scalar::Str(s.to_string())])
             .unwrap_or_default(),
+        FieldId::TlsJa3 => ctx
+            .tls_ja3()
+            .map(|s| vec![Scalar::Str(s.to_string())])
+            .unwrap_or_default(),
+        FieldId::TlsJa3s => ctx
+            .tls_ja3s()
+            .map(|s| vec![Scalar::Str(s.to_string())])
+            .unwrap_or_default(),
         FieldId::Ftp => {
             if flags & proto::FTP != 0 {
                 vec![Scalar::Num(1)]
@@ -1393,7 +1445,7 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
         return Ok((0..index.packets.len() as u32).collect());
     }
     let ast = parse_filter(trimmed)?;
-    let needs_raw = ast_needs_raw(&ast);
+    let needs_raw = ast_needs_raw(&ast) || (index.stats.meta_dropped > 0 && ast_uses_meta(&ast));
 
     let mut tcp_stream_ord = HashMap::new();
     let mut udp_stream_ord = HashMap::new();
@@ -1749,6 +1801,169 @@ mod tests {
         assert_eq!(
             filter_packets(&index, r#"ip.addr == "10.0.0.0/8""#).unwrap(),
             vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn filters_tls_ja3_and_ja3s_fields() {
+        let mut index = empty_index();
+        index.packets = vec![
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 0,
+                caplen: 100,
+                origlen: 100,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP | proto::TLS,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 100,
+                ts_rel_us: 1000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP | proto::TLS,
+                link_type: 1,
+            },
+        ];
+        index.dir_b2a = vec![0u8; 1];
+        index.ts_missing = vec![0u8; 1];
+        index.meta.insert(
+            0,
+            PacketMeta {
+                summary: "TLS ClientHello".to_string(),
+                tls_ja3: Some("0123456789abcdef0123456789abcdef".to_string()),
+                ..Default::default()
+            },
+        );
+        index.meta.insert(
+            1,
+            PacketMeta {
+                summary: "TLS ServerHello".to_string(),
+                tls_ja3s: Some("fedcba9876543210fedcba9876543210".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            filter_packets(&index, r#"tls.ja3 == "0123456789abcdef0123456789abcdef""#).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, r#"tls.ja3s == "fedcba9876543210fedcba9876543210""#).unwrap(),
+            vec![1]
+        );
+        assert_eq!(filter_packets(&index, "tls.ja3").unwrap(), vec![0]);
+        assert_eq!(filter_packets(&index, "tls.ja3s").unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn filters_tls_ja3_and_ja3s_via_raw_fallback_when_meta_dropped() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let build_tls_frame = |tls_payload: &[u8], sport: u16, dport: u16| -> Vec<u8> {
+            let tcp_len = 20 + tls_payload.len();
+            let ip_len = 20 + tcp_len;
+            let mut pkt = Vec::with_capacity(14 + ip_len);
+            // Ethernet
+            pkt.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08, 0x00]);
+            // IPv4
+            pkt.extend_from_slice(&[0x45, 0x00]);
+            pkt.extend_from_slice(&(ip_len as u16).to_be_bytes());
+            pkt.extend_from_slice(&[0, 1, 0, 0, 64, 6, 0, 0]);
+            pkt.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            // TCP
+            pkt.extend_from_slice(&sport.to_be_bytes());
+            pkt.extend_from_slice(&dport.to_be_bytes());
+            pkt.extend_from_slice(&[0; 8]);
+            pkt.extend_from_slice(&[0x50, 0x18, 0x20, 0x00, 0, 0, 0, 0]);
+            pkt.extend_from_slice(tls_payload);
+            pkt
+        };
+
+        // Minimal ClientHello
+        let ch_body = {
+            let mut b = vec![0x03, 0x03];
+            b.extend_from_slice(&[0x11; 32]);
+            b.push(0); // session_id_len
+            b.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher
+            b.extend_from_slice(&[0x01, 0x00]); // compression
+            b.extend_from_slice(&[0x00, 0x00]); // empty extensions
+            b
+        };
+        let mut ch_rec = vec![0x16, 0x03, 0x03];
+        ch_rec.extend_from_slice(&((ch_body.len() + 4) as u16).to_be_bytes());
+        ch_rec.push(0x01);
+        ch_rec.extend_from_slice(&[0, 0, ch_body.len() as u8]);
+        ch_rec.extend_from_slice(&ch_body);
+
+        // Minimal ServerHello
+        let sh_body = {
+            let mut b = vec![0x03, 0x03];
+            b.extend_from_slice(&[0x22; 32]);
+            b.push(0); // session_id_len
+            b.extend_from_slice(&[0x13, 0x01]); // cipher
+            b.push(0x00); // compression
+            b.extend_from_slice(&[0x00, 0x00]); // empty extensions
+            b
+        };
+        let mut sh_rec = vec![0x16, 0x03, 0x03];
+        sh_rec.extend_from_slice(&((sh_body.len() + 4) as u16).to_be_bytes());
+        sh_rec.push(0x02);
+        sh_rec.extend_from_slice(&[0, 0, sh_body.len() as u8]);
+        sh_rec.extend_from_slice(&sh_body);
+
+        let f0 = build_tls_frame(&ch_rec, 50000, 443);
+        let f1 = build_tls_frame(&sh_rec, 443, 50000);
+
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&1u32.to_le_bytes());
+        for (sec, f) in [(1u32, &f0), (2u32, &f1)] {
+            pcap.extend_from_slice(&sec.to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(f);
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "futilewire_ja3_fallback_{}_{}.pcap",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(path.clone());
+        std::fs::write(&path, &pcap).expect("write temp pcap");
+
+        let mut index =
+            crate::reader::index_capture(&path, &crate::model::ReassemblyConfig::default(), |_| {})
+                .expect("index temp pcap");
+        let expected_ja3 = index.meta.get(&0).and_then(|m| m.tls_ja3.clone()).unwrap();
+        let expected_ja3s = index.meta.get(&1).and_then(|m| m.tls_ja3s.clone()).unwrap();
+
+        // Simulate metadata eviction so filter_packets must take the raw-packet fallback path.
+        index.meta.clear();
+        index.stats.meta_dropped = 2;
+
+        assert_eq!(
+            filter_packets(&index, &format!("tls.ja3 == \"{expected_ja3}\"")).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, &format!("tls.ja3s == \"{expected_ja3s}\"")).unwrap(),
+            vec![1]
         );
     }
 }

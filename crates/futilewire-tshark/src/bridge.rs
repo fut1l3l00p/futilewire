@@ -11,6 +11,397 @@ const DEFAULT_FILTER_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_DETAIL_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_DECRYPT_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Maximum allowed size for an NSS Key Log file (16 MiB).
+pub const MAX_KEYLOG_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum retained byte length for an optional `follow,tls,ascii` preview.
+pub const MAX_TLS_FOLLOW_BYTES: usize = 64 * 1024;
+
+/// One TLS handshake metadata row extracted via `tshark -T fields`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsMetadataRow {
+    pub frame_number: u32,
+    pub record_version: String,
+    pub sni: String,
+    pub alpn: String,
+}
+
+/// One decrypted HTTP/1.x or HTTP/2 transaction row extracted via `tshark -T fields`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsDecryptedHttpRow {
+    pub frame_number: u32,
+    pub proto: String,
+    pub src: String,
+    pub dst: String,
+    pub stream: String,
+    pub method: String,
+    pub host: String,
+    pub uri: String,
+    pub status: String,
+    pub content_type: String,
+}
+
+/// Honest structured report returned by [`TsharkBridge::decrypt_tls_summary`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsDecryptReport {
+    pub tshark_available: bool,
+    pub tshark_version: Option<String>,
+    /// Indicates whether a validated keylog file was staged (never exposes contents).
+    pub used_keylog: bool,
+    pub detected_dsb: bool,
+    pub pcapng_dsb_count: u64,
+    pub tls_dsb_count: u64,
+    pub tls_metadata: Vec<TlsMetadataRow>,
+    pub decrypted_http_rows: Vec<TlsDecryptedHttpRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_preview: Option<String>,
+    pub metadata_truncated: bool,
+    pub http_truncated: bool,
+    pub preview_truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PrivateTempDir(std::path::PathBuf);
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn keylog_staging_candidates_from(
+    temp_dir: std::path::PathBuf,
+    private_dir: Option<std::path::PathBuf>,
+    keylog_path: &Path,
+    home_dir: Option<std::path::PathBuf>,
+    var_tmp: Option<std::path::PathBuf>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    let mut push_unique = |p: std::path::PathBuf| {
+        if !p.as_os_str().is_empty() && p.is_absolute() && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    push_unique(temp_dir);
+    if let Some(dir) = private_dir {
+        push_unique(dir);
+    }
+    if let Some(parent) = keylog_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        push_unique(parent.to_path_buf());
+    }
+    if let Some(dir) = home_dir {
+        push_unique(dir);
+    }
+    if let Some(dir) = var_tmp {
+        push_unique(dir);
+    }
+    candidates
+}
+
+fn keylog_staging_candidates(keylog_path: &Path) -> Vec<std::path::PathBuf> {
+    #[cfg(unix)]
+    let private_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let private_dir = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    #[cfg(not(any(unix, windows)))]
+    let private_dir: Option<std::path::PathBuf> = None;
+
+    #[cfg(unix)]
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(windows)]
+    let home_dir = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    #[cfg(not(any(unix, windows)))]
+    let home_dir: Option<std::path::PathBuf> = None;
+
+    #[cfg(unix)]
+    let var_tmp = Some(std::path::PathBuf::from("/var/tmp"));
+    #[cfg(not(unix))]
+    let var_tmp = None;
+
+    keylog_staging_candidates_from(
+        std::env::temp_dir(),
+        private_dir,
+        keylog_path,
+        home_dir,
+        var_tmp,
+    )
+}
+
+fn has_control_path_chars(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains('\r') || s.contains('\n') || s.contains('\0')
+}
+
+fn ensure_path_outside_captures(
+    captures: &[&Path],
+    target_path: &Path,
+    err_msg: &str,
+) -> Result<(), TsharkError> {
+    let target_parent = target_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let target_dir = resolve_dir_fail_closed(target_parent)?;
+    for capture in captures {
+        let raw_cap_parent = capture
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let raw_cap_dir = resolve_dir_fail_closed(raw_cap_parent)?;
+        let canon_cap_dir = std::fs::canonicalize(capture)
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        let inside_raw = target_dir == raw_cap_dir || target_dir.starts_with(&raw_cap_dir);
+        let inside_canon = canon_cap_dir
+            .as_ref()
+            .is_some_and(|cd| target_dir == *cd || target_dir.starts_with(cd));
+        if inside_raw || inside_canon {
+            return Err(TsharkError::ExecutionFailed(err_msg.to_string()));
+        }
+    }
+    Ok(())
+}
+
+fn create_private_temp_dir_from_candidates(
+    captures: &[&Path],
+    candidates: &[std::path::PathBuf],
+    prefix: &str,
+) -> Result<PrivateTempDir, TsharkError> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir_name = format!(".{prefix}_{}_{}_{}", std::process::id(), ts_ns, seq);
+
+    for parent in candidates {
+        if !parent.is_dir() {
+            continue;
+        }
+        let candidate = parent.join(&dir_name);
+        let staged_keylog = candidate.join("keylog.txt");
+        if has_control_path_chars(&staged_keylog) {
+            continue;
+        }
+        if ensure_path_outside_captures(captures, &candidate, "keylog 暂存目录位于抓包目录树内")
+            .is_err()
+            || ensure_path_outside_captures(
+                captures,
+                &staged_keylog,
+                "keylog 暂存文件位于抓包目录树内",
+            )
+            .is_err()
+        {
+            continue;
+        }
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut db = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            db.mode(0o700);
+        }
+        if db.create(&candidate).is_ok() {
+            return Ok(PrivateTempDir(candidate));
+        }
+    }
+    Err(TsharkError::ExecutionFailed(
+        "安全拒绝：无法在原始抓包目录树之外找到安全的 keylog 临时暂存目录".to_string(),
+    ))
+}
+
+fn validate_keylog_file(
+    captures: &[&Path],
+    keylog_path: &Path,
+) -> Result<std::fs::Metadata, TsharkError> {
+    let meta = std::fs::symlink_metadata(keylog_path).map_err(|e| {
+        TsharkError::ExecutionFailed(format!(
+            "无法读取 keylog 文件元数据（{}）：{e}",
+            keylog_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(TsharkError::ExecutionFailed(
+            "安全拒绝：keylog 文件不得为符号链接".to_string(),
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(TsharkError::ExecutionFailed(
+            "安全拒绝：keylog 路径必须是常规文件".to_string(),
+        ));
+    }
+    if meta.len() > MAX_KEYLOG_BYTES {
+        return Err(TsharkError::ExecutionFailed(format!(
+            "安全拒绝：keylog 文件大小超过上限 {} MiB",
+            MAX_KEYLOG_BYTES / (1024 * 1024)
+        )));
+    }
+    // Ensure keylog itself is not inside any forbidden capture directory tree.
+    ensure_path_outside_captures(
+        captures,
+        keylog_path,
+        "安全拒绝：keylog 文件不得位于原始抓包目录或其子目录内",
+    )?;
+    Ok(meta)
+}
+
+fn open_and_stage_keylog_with_candidates(
+    captures: &[&Path],
+    keylog_path: &Path,
+    meta: &std::fs::Metadata,
+    candidates: &[std::path::PathBuf],
+) -> Result<(PrivateTempDir, std::path::PathBuf), TsharkError> {
+    // Open via a single file handle and verify identity did not change after metadata check.
+    let src_file = std::fs::File::open(keylog_path)
+        .map_err(|e| TsharkError::ExecutionFailed(format!("无法打开 keylog 文件：{e}")))?;
+    let open_meta = src_file.metadata()?;
+    if !open_meta.file_type().is_file() || open_meta.len() > MAX_KEYLOG_BYTES {
+        return Err(TsharkError::ExecutionFailed(
+            "安全拒绝：keylog 文件在打开后不再符合常规文件或大小上限要求".to_string(),
+        ));
+    }
+    // On Unix, compare (dev, ino) to detect path-swap TOCTOU between symlink_metadata()
+    // and File::open(). On Windows, safe handle-based volume/file-index verification
+    // would require unsafe Win32 API calls (GetFileInformationByHandle), so this check
+    // is intentionally Unix-only; non-symlink, regular-file, and bounded-read checks
+    // still run on all platforms.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            return Err(TsharkError::ExecutionFailed(
+                "安全拒绝：keylog 文件在校验后发生替换".to_string(),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+
+    let priv_dir =
+        create_private_temp_dir_from_candidates(captures, candidates, "futilewire_tls_keylog")?;
+    let staged_path = priv_dir.0.join("keylog.txt");
+    if has_control_path_chars(&staged_path) {
+        return Err(TsharkError::ExecutionFailed(
+            "安全拒绝：暂存 keylog 路径包含非法控制字符".to_string(),
+        ));
+    }
+    let mut out_opts = std::fs::OpenOptions::new();
+    out_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        out_opts.mode(0o600);
+    }
+    let mut dst_file = out_opts
+        .open(&staged_path)
+        .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建临时 keylog 副本：{e}")))?;
+    use std::io::{Read as _, Write as _};
+    let copied = std::io::copy(&mut src_file.take(MAX_KEYLOG_BYTES + 1), &mut dst_file)
+        .and_then(|n| {
+            dst_file.flush()?;
+            Ok(n)
+        })
+        .map_err(|e| TsharkError::ExecutionFailed(format!("复制 keylog 文件失败：{e}")))?;
+    if copied > MAX_KEYLOG_BYTES {
+        return Err(TsharkError::ExecutionFailed(format!(
+            "安全拒绝：keylog 文件在读取过程中超过上限 {} MiB",
+            MAX_KEYLOG_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok((priv_dir, staged_path))
+}
+
+#[cfg(test)]
+fn stage_keylog_file(
+    capture: &Path,
+    keylog_path: &Path,
+) -> Result<(PrivateTempDir, std::path::PathBuf), TsharkError> {
+    let captures = [capture];
+    let meta = validate_keylog_file(&captures, keylog_path)?;
+    let candidates = keylog_staging_candidates(keylog_path);
+    open_and_stage_keylog_with_candidates(&captures, keylog_path, &meta, &candidates)
+}
+
+fn parse_tls_metadata_row(line: &str) -> Result<Option<TlsMetadataRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Exact 4 fields: frame.number, record_version, sni, alpn
+    if cols.len() != 4 {
+        return Err("检测到包含异常制表符或列数不匹配的 TLS 元数据行，已跳过以避免列错位");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    Ok(Some(TlsMetadataRow {
+        frame_number,
+        record_version: cols[1].trim().to_string(),
+        sni: cols[2].trim().to_string(),
+        alpn: cols[3].trim().to_string(),
+    }))
+}
+
+fn parse_decrypted_http_row(
+    line: &str,
+    proto: &str,
+) -> Result<Option<TlsDecryptedHttpRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Exact 11 fields:
+    // 0: frame.number, 1: ip.src, 2: ipv6.src, 3: ip.dst, 4: ipv6.dst,
+    // 5: tcp.stream, 6: method, 7: host/authority, 8: uri/path, 9: status, 10: content_type
+    if cols.len() != 11 {
+        return Err("检测到包含异常制表符或列数不匹配的解密 HTTP 行，已跳过以避免列错位");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let method = cols[6].trim().to_string();
+    let host = cols[7].trim().to_string();
+    let uri = cols[8].trim().to_string();
+    let status = cols[9].trim().to_string();
+    let content_type = cols[10].trim().to_string();
+    if method.is_empty() && status.is_empty() && uri.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TlsDecryptedHttpRow {
+        frame_number,
+        proto: proto.to_string(),
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        stream: cols[5].trim().to_string(),
+        method,
+        host,
+        uri,
+        status,
+        content_type,
+    }))
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+fn pick_non_empty<'a>(a: &'a str, b: &'a str) -> String {
+    let ta = a.trim();
+    if !ta.is_empty() {
+        ta.to_string()
+    } else {
+        b.trim().to_string()
+    }
+}
+
 /// One Bluetooth ATT packet row extracted via tshark for cross-enrichment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TsharkBtAttRow {
@@ -392,6 +783,7 @@ impl TsharkBridge {
         // Choose a private 0700 staging directory outside the capture tree:
         // prefer system temp_dir; if the capture sits at temp root or user home root,
         // fall back to a private sibling directory next to `out_pcap` (already validated outside).
+        #[derive(Debug)]
         struct PrivateTempDir(std::path::PathBuf);
         impl Drop for PrivateTempDir {
             fn drop(&mut self) {
@@ -785,6 +1177,417 @@ impl TsharkBridge {
         }
         Ok((rows, hit_cap))
     }
+
+    fn tls_protocol_filter(&self) -> &'static str {
+        let has_tls = self.has_field("tls.record.version");
+        let has_ssl = self.has_field("ssl.record.version");
+        match (has_tls, has_ssl) {
+            (true, true) => "(tls || ssl)",
+            (true, false) => "tls",
+            (false, true) => "ssl",
+            (false, false) => "tls",
+        }
+    }
+
+    /// Decrypt TLS traffic via optional `tshark` using a validated NSS Key Log file
+    /// and/or embedded PCAPNG TLS DSB blocks.
+    ///
+    /// - Validates `keylog_path` strictly (regular non-symlink file, `<= 16 MiB`,
+    ///   outside capture directory tree) before checking `tshark` availability.
+    /// - Defers copying raw keylog secrets into a private RAII temp directory until
+    ///   `tshark` is confirmed available and at least one extraction step will run.
+    /// - Never prints, logs, or returns raw keylog contents.
+    /// - Degrades gracefully (returning `Ok(report)` with `tshark_available: false`
+    ///   and explicit warnings) when `tshark` is unavailable.
+    pub fn decrypt_tls_summary(
+        &self,
+        capture: &Path,
+        keylog_path: Option<&Path>,
+        pcapng_dsb_count: u64,
+        tls_dsb_count: u64,
+        follow_stream: Option<u32>,
+        limit: usize,
+    ) -> Result<TlsDecryptReport, TsharkError> {
+        self.decrypt_tls_summary_with_evidence(
+            capture,
+            None,
+            keylog_path,
+            pcapng_dsb_count,
+            tls_dsb_count,
+            follow_stream,
+            limit,
+        )
+    }
+
+    /// Same as [`Self::decrypt_tls_summary`], while additionally enforcing that
+    /// `keylog_path` and its staged temp directory stay outside `extra_forbidden_capture`
+    /// (for example, the original encrypted 802.11 evidence file after Wi-Fi decryption).
+    #[allow(clippy::too_many_arguments)]
+    pub fn decrypt_tls_summary_with_evidence(
+        &self,
+        capture: &Path,
+        extra_forbidden_capture: Option<&Path>,
+        keylog_path: Option<&Path>,
+        pcapng_dsb_count: u64,
+        tls_dsb_count: u64,
+        follow_stream: Option<u32>,
+        limit: usize,
+    ) -> Result<TlsDecryptReport, TsharkError> {
+        let mut forbidden_captures = vec![capture];
+        if let Some(extra) = extra_forbidden_capture
+            && extra != capture
+        {
+            forbidden_captures.push(extra);
+        }
+
+        // Validate keylog first so invalid keylog paths always fail loudly even without tshark.
+        let validated_keylog = if let Some(kp) = keylog_path {
+            Some((kp, validate_keylog_file(&forbidden_captures, kp)?))
+        } else {
+            None
+        };
+
+        let mut report = TlsDecryptReport {
+            used_keylog: false,
+            detected_dsb: tls_dsb_count > 0,
+            pcapng_dsb_count,
+            tls_dsb_count,
+            ..TlsDecryptReport::default()
+        };
+
+        let info = match &self.status {
+            TsharkStatus::Available(info) => info,
+            _ => {
+                report.tshark_available = false;
+                report.warnings.push(format!(
+                    "未启用 tshark 解密回灌（{}）；已降级为纯 Rust JA3/JA3S 元数据模式。",
+                    self.summary_line()
+                ));
+                return Ok(report);
+            }
+        };
+
+        report.tshark_available = true;
+        report.tshark_version = Some(format!(
+            "{}.{}.{}",
+            info.version.major, info.version.minor, info.version.patch
+        ));
+
+        if limit == 0 && follow_stream.is_none() {
+            return Ok(report);
+        }
+
+        // Defer creating the private temp directory and copying secret bytes until
+        // tshark is available and at least one extraction step will execute.
+        let staged_keylog = if let Some((kp, ref meta)) = validated_keylog {
+            let candidates = keylog_staging_candidates(kp);
+            Some(open_and_stage_keylog_with_candidates(
+                &forbidden_captures,
+                kp,
+                meta,
+                &candidates,
+            )?)
+        } else {
+            None
+        };
+        report.used_keylog = staged_keylog.is_some();
+
+        let keylog_opt = if let Some((_, ref p)) = staged_keylog {
+            if has_control_path_chars(p) {
+                return Err(TsharkError::ExecutionFailed(
+                    "安全拒绝：暂存 keylog 路径包含非法控制字符".to_string(),
+                ));
+            }
+            Some(format!("tls.keylog_file:{}", p.display()))
+        } else {
+            None
+        };
+
+        if limit > 0 {
+            let tls_proto = self.tls_protocol_filter();
+
+            // 1) TLS Handshake metadata (version, SNI, ALPN)
+            let sni_field = self
+                .resolve_field("tls_sni")
+                .unwrap_or("tls.handshake.extensions_server_name");
+            let alpn_field = self
+                .resolve_field("tls_alpn")
+                .unwrap_or("tls.handshake.extensions_alpn_str");
+            let ver_field = self
+                .resolve_field("tls_record_version")
+                .unwrap_or("tls.record.version");
+            let hs_type_field = self
+                .resolve_field("tls_handshake_type")
+                .unwrap_or("tls.handshake.type");
+            let hs_filter = format!("{hs_type_field} == 1 || {hs_type_field} == 2");
+            let mut meta_args: Vec<&str> = Vec::new();
+            if let Some(ref opt) = keylog_opt {
+                meta_args.push("-o");
+                meta_args.push(opt.as_str());
+            }
+            meta_args.extend([
+                "-Y",
+                hs_filter.as_str(),
+                "-T",
+                "fields",
+                "-E",
+                "separator=/t",
+                "-E",
+                "occurrence=f",
+                "-e",
+                "frame.number",
+                "-e",
+                ver_field,
+                "-e",
+                sni_field,
+                "-e",
+                alpn_field,
+            ]);
+            match self.run_on_capture_limited(
+                capture,
+                &meta_args,
+                Some(limit),
+                self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
+            ) {
+                Ok((stdout, trunc)) => {
+                    report.metadata_truncated = trunc;
+                    let mut skipped_meta = 0usize;
+                    for line in stdout.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if report.tls_metadata.len() >= limit {
+                            report.metadata_truncated = true;
+                            break;
+                        }
+                        match parse_tls_metadata_row(line) {
+                            Ok(Some(row)) => report.tls_metadata.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped_meta += 1,
+                        }
+                    }
+                    if skipped_meta > 0 {
+                        report.warnings.push(format!(
+                            "TLS 元数据输出中有 {skipped_meta} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    report
+                        .warnings
+                        .push(format!("tshark 提取 TLS 元数据失败：{err}"));
+                }
+            }
+
+            // 2) Decrypted HTTP/1.x header frames only (scoped to TLS/SSL layer)
+            let http_filter = format!(
+                "{tls_proto} && (http.request.method || http.response.code || http.request.uri)"
+            );
+            let mut http_args: Vec<&str> = Vec::new();
+            if let Some(ref opt) = keylog_opt {
+                http_args.push("-o");
+                http_args.push(opt.as_str());
+            }
+            http_args.extend([
+                "-Y",
+                http_filter.as_str(),
+                "-T",
+                "fields",
+                "-E",
+                "separator=/t",
+                "-E",
+                "occurrence=f",
+                "-e",
+                "frame.number",
+                "-e",
+                "ip.src",
+                "-e",
+                "ipv6.src",
+                "-e",
+                "ip.dst",
+                "-e",
+                "ipv6.dst",
+                "-e",
+                "tcp.stream",
+                "-e",
+                "http.request.method",
+                "-e",
+                "http.host",
+                "-e",
+                "http.request.uri",
+                "-e",
+                "http.response.code",
+                "-e",
+                "http.content_type",
+            ]);
+            match self.run_on_capture_limited(
+                capture,
+                &http_args,
+                Some(limit),
+                self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
+            ) {
+                Ok((stdout, trunc)) => {
+                    report.http_truncated |= trunc;
+                    let mut skipped_malformed = 0usize;
+                    for line in stdout.lines() {
+                        if report.decrypted_http_rows.len() >= limit {
+                            report.http_truncated = true;
+                            break;
+                        }
+                        match parse_decrypted_http_row(line, "http") {
+                            Ok(Some(row)) => report.decrypted_http_rows.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped_malformed += 1,
+                        }
+                    }
+                    if skipped_malformed > 0 {
+                        report.warnings.push(format!(
+                            "HTTP/1.x 解密输出中有 {skipped_malformed} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    report
+                        .warnings
+                        .push(format!("tshark 提取解密 HTTP/1.x 失败：{err}"));
+                }
+            }
+
+            // 3) Decrypted HTTP/2 header frames only (only if supported by detected field map)
+            let remaining_http = limit.saturating_sub(report.decrypted_http_rows.len());
+            if remaining_http > 0
+                && let Some(h2_method) = self.resolve_field("http2_method")
+            {
+                let h2_authority = self
+                    .resolve_field("http2_authority")
+                    .unwrap_or("http2.headers.authority");
+                let h2_path = self
+                    .resolve_field("http2_path")
+                    .unwrap_or("http2.headers.path");
+                let h2_status = self
+                    .resolve_field("http2_status")
+                    .unwrap_or("http2.headers.status");
+                let h2_content_type = self
+                    .resolve_field("http2_content_type")
+                    .unwrap_or("http2.headers.content_type");
+                let h2_filter = format!("{tls_proto} && ({h2_method} || {h2_status} || {h2_path})");
+                let mut h2_args: Vec<&str> = Vec::new();
+                if let Some(ref opt) = keylog_opt {
+                    h2_args.push("-o");
+                    h2_args.push(opt.as_str());
+                }
+                h2_args.extend([
+                    "-Y",
+                    h2_filter.as_str(),
+                    "-T",
+                    "fields",
+                    "-E",
+                    "separator=/t",
+                    "-E",
+                    "occurrence=f",
+                    "-e",
+                    "frame.number",
+                    "-e",
+                    "ip.src",
+                    "-e",
+                    "ipv6.src",
+                    "-e",
+                    "ip.dst",
+                    "-e",
+                    "ipv6.dst",
+                    "-e",
+                    "tcp.stream",
+                    "-e",
+                    h2_method,
+                    "-e",
+                    h2_authority,
+                    "-e",
+                    h2_path,
+                    "-e",
+                    h2_status,
+                    "-e",
+                    h2_content_type,
+                ]);
+                match self.run_on_capture_limited(
+                    capture,
+                    &h2_args,
+                    Some(remaining_http),
+                    self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
+                ) {
+                    Ok((stdout, trunc)) => {
+                        report.http_truncated |= trunc;
+                        let mut skipped_malformed = 0usize;
+                        for line in stdout.lines() {
+                            if report.decrypted_http_rows.len() >= limit {
+                                report.http_truncated = true;
+                                break;
+                            }
+                            match parse_decrypted_http_row(line, "http2") {
+                                Ok(Some(row)) => report.decrypted_http_rows.push(row),
+                                Ok(None) => {}
+                                Err(_) => skipped_malformed += 1,
+                            }
+                        }
+                        if skipped_malformed > 0 {
+                            report.warnings.push(format!(
+                                "HTTP/2 解密输出中有 {skipped_malformed} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        report
+                            .warnings
+                            .push(format!("tshark 提取解密 HTTP/2 失败：{err}"));
+                    }
+                }
+            }
+        }
+
+        // 4) Optional bounded `follow,tls,ascii,<stream>` preview (runs even when limit == 0)
+        if let Some(stream_id) = follow_stream {
+            let follow_spec = format!("follow,tls,ascii,{stream_id}");
+            let mut f_args: Vec<&str> = Vec::new();
+            if let Some(ref opt) = keylog_opt {
+                f_args.push("-o");
+                f_args.push(opt.as_str());
+            }
+            f_args.extend(["-q", "-z", follow_spec.as_str()]);
+            match self.run_on_capture_limited(
+                capture,
+                &f_args,
+                None,
+                self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
+            ) {
+                Ok((stdout, trunc)) => {
+                    let (preview, byte_trunc) = truncate_utf8_bytes(&stdout, MAX_TLS_FOLLOW_BYTES);
+                    report.preview_truncated = trunc || byte_trunc;
+                    report.stream_preview = Some(preview);
+                }
+                Err(err) => {
+                    report
+                        .warnings
+                        .push(format!("tshark follow,tls 流预览失败：{err}"));
+                }
+            }
+        }
+
+        if limit > 0 {
+            if report.decrypted_http_rows.is_empty() && (report.used_keylog || report.detected_dsb)
+            {
+                report.warnings.push(
+                    "未提取到解密后的 HTTP/1.x 或 HTTP/2 记录（可能密钥不匹配、流量非 HTTP、会话已复用缺少主密钥，或目标启用了 ECH）。"
+                        .to_string(),
+                );
+            } else if report.tls_metadata.is_empty() {
+                report.warnings.push(
+                    "未提取到 TLS 握手元数据（若抓包启用了 ECH，SNI/ALPN 可能不可见）。"
+                        .to_string(),
+                );
+            }
+        }
+
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -932,5 +1735,329 @@ mod tests {
         // Target validation passes; empty wpa list is the next rejection.
         let err = res.expect_err("empty wpa list rejected after target check");
         assert!(err.to_string().contains("wpa-pwd"), "err={err}");
+    }
+
+    #[test]
+    fn keylog_validation_rejects_bad_paths_and_stages_safely() {
+        let (_root, capture, out_dir) = setup_capture();
+
+        // Missing file
+        let missing = out_dir.join("missing.keylog");
+        let err = stage_keylog_file(&capture, &missing).expect_err("missing keylog must fail");
+        assert!(err.to_string().contains("keylog"), "err={err}");
+
+        // Directory
+        let dir = out_dir.join("keylog_dir");
+        std::fs::create_dir_all(&dir).expect("create keylog dir");
+        let err = stage_keylog_file(&capture, &dir).expect_err("dir keylog must fail");
+        assert!(err.to_string().contains("常规文件"), "err={err}");
+
+        // Inside capture directory tree
+        let inside = capture.parent().expect("cap parent").join("sslkeylog.txt");
+        std::fs::write(&inside, b"CLIENT_RANDOM 00 11\n").expect("write inside keylog");
+        let err =
+            stage_keylog_file(&capture, &inside).expect_err("keylog inside capture dir must fail");
+        assert!(err.to_string().contains("安全拒绝"), "err={err}");
+
+        // Oversize (> 16 MiB)
+        let big = out_dir.join("oversize.keylog");
+        let f = std::fs::File::create(&big).expect("create big keylog");
+        f.set_len(MAX_KEYLOG_BYTES + 1).expect("set len");
+        drop(f);
+        let err = stage_keylog_file(&capture, &big).expect_err("oversize keylog must fail");
+        assert!(err.to_string().contains("上限"), "err={err}");
+
+        // Symlink (Unix always; Windows best effort)
+        let valid = out_dir.join("valid.keylog");
+        std::fs::write(&valid, b"CLIENT_RANDOM aabb ccdd\n").expect("write valid keylog");
+        let link = out_dir.join("link.keylog");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&valid, &link).expect("create symlink");
+            let err = stage_keylog_file(&capture, &link).expect_err("symlink keylog must fail");
+            assert!(err.to_string().contains("符号链接"), "err={err}");
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_file(&valid, &link).is_ok() {
+                let err = stage_keylog_file(&capture, &link).expect_err("symlink keylog must fail");
+                assert!(err.to_string().contains("符号链接"), "err={err}");
+            }
+        }
+
+        // Valid keylog stages inside private dir and cleans up on drop
+        let (guard, staged_path) =
+            stage_keylog_file(&capture, &valid).expect("valid keylog should stage");
+        assert!(staged_path.is_file());
+        assert_eq!(
+            std::fs::read(&staged_path).expect("read staged"),
+            b"CLIENT_RANDOM aabb ccdd\n"
+        );
+        let parent_dir = guard.0.clone();
+        drop(guard);
+        assert!(
+            !parent_dir.exists(),
+            "RAII guard must remove staged temp dir on drop"
+        );
+    }
+
+    #[test]
+    fn decrypt_tls_summary_degrades_gracefully_without_tshark() {
+        let (_root, capture, out_dir) = setup_capture();
+        let valid = out_dir.join("valid.keylog");
+        std::fs::write(&valid, b"CLIENT_RANDOM 01 02\n").expect("write keylog");
+
+        let bridge = TsharkBridge::undetected();
+        let report = bridge
+            .decrypt_tls_summary(&capture, Some(&valid), 2, 1, None, 10)
+            .expect("missing tshark should degrade gracefully");
+        assert!(!report.tshark_available);
+        // Keylog is validated, not staged, when tshark is unavailable (H-04).
+        assert!(!report.used_keylog);
+        assert!(report.detected_dsb);
+        assert_eq!(report.pcapng_dsb_count, 2);
+        assert_eq!(report.tls_dsb_count, 1);
+        assert!(!report.warnings.is_empty());
+        assert!(
+            report.warnings.iter().all(|w| !w.contains("CLIENT_RANDOM")),
+            "warnings must never leak keylog contents"
+        );
+
+        // Invalid keylog inside capture tree still errors even when tshark is unavailable (H-04).
+        let bad_keylog = capture.parent().expect("cap parent").join("inside.keylog");
+        std::fs::write(&bad_keylog, b"CLIENT_RANDOM aa bb\n").expect("write bad keylog");
+        let err = bridge
+            .decrypt_tls_summary(&capture, Some(&bad_keylog), 0, 0, None, 10)
+            .expect_err("invalid keylog must fail even without tshark");
+        assert!(err.to_string().contains("安全拒绝"), "err={err}");
+    }
+
+    #[test]
+    fn keylog_staging_falls_back_when_first_candidate_is_inside_capture_tree() {
+        let (root, capture, out_dir) = setup_capture();
+        let cap_dir = capture.parent().expect("capture parent").to_path_buf();
+        let fallback_dir = root.path.join("safe_fallback");
+        std::fs::create_dir_all(&fallback_dir).expect("create fallback dir");
+        let valid = out_dir.join("valid.keylog");
+        std::fs::write(&valid, b"CLIENT_RANDOM 11 22\n").expect("write keylog");
+
+        // Simulate capture residing directly in primary temp dir (H-01).
+        let meta = validate_keylog_file(&[&capture], &valid).expect("valid keylog");
+        let (guard, staged) = open_and_stage_keylog_with_candidates(
+            &[&capture],
+            &valid,
+            &meta,
+            &[cap_dir.clone(), fallback_dir.clone()],
+        )
+        .expect("should fall back outside capture tree");
+        assert!(staged.starts_with(&fallback_dir), "staged={staged:?}");
+        assert_eq!(
+            std::fs::read(&staged).expect("read staged"),
+            b"CLIENT_RANDOM 11 22\n"
+        );
+        let dir_to_clean = guard.0.clone();
+        drop(guard);
+        assert!(!dir_to_clean.exists());
+
+        // When no candidate lies outside the forbidden capture tree(s), return an accurate error.
+        let err = open_and_stage_keylog_with_candidates(&[&capture], &valid, &meta, &[cap_dir])
+            .expect_err("must reject when no safe staging dir exists");
+        assert!(err.to_string().contains("keylog 临时暂存目录"), "err={err}");
+
+        // Dual capture containment (N-05): reject keylog inside extra forbidden evidence dir.
+        let evidence_root = TempDir::new("evidence_root");
+        let evidence_cap = evidence_root.path.join("orig_wifi.pcap");
+        std::fs::write(&evidence_cap, b"wifi").expect("write evidence");
+        let kl_in_evidence = evidence_root.path.join("keylog.txt");
+        std::fs::write(&kl_in_evidence, b"CLIENT_RANDOM 33 44\n").expect("write kl");
+        let err = dummy_bridge()
+            .decrypt_tls_summary_with_evidence(
+                &capture,
+                Some(&evidence_cap),
+                Some(&kl_in_evidence),
+                0,
+                0,
+                None,
+                10,
+            )
+            .expect_err("keylog inside extra evidence dir must be rejected");
+        assert!(err.to_string().contains("安全拒绝"), "err={err}");
+    }
+
+    #[test]
+    fn decrypt_tls_limit_zero_skips_staging_without_follow_and_runs_follow_when_requested() {
+        let (_root, capture, out_dir) = setup_capture();
+        let valid = out_dir.join("valid.keylog");
+        std::fs::write(&valid, b"CLIENT_RANDOM 55 66\n").expect("write keylog");
+
+        // limit == 0 && follow_stream == None -> no staging, no tshark execution.
+        let report_skip = dummy_bridge()
+            .decrypt_tls_summary(&capture, Some(&valid), 0, 0, None, 0)
+            .expect("limit=0 without follow should succeed");
+        assert!(report_skip.tshark_available);
+        assert!(!report_skip.used_keylog);
+        assert!(report_skip.warnings.is_empty());
+
+        // limit == 0 && follow_stream == Some(0) -> still stages & runs follow,tls (N-04(2)).
+        let report_follow = dummy_bridge()
+            .decrypt_tls_summary(&capture, Some(&valid), 0, 0, Some(0), 0)
+            .expect("limit=0 with follow should run step 4");
+        assert!(report_follow.used_keylog);
+        assert!(
+            report_follow
+                .warnings
+                .iter()
+                .any(|w| w.contains("follow,tls")),
+            "warnings={:?}",
+            report_follow.warnings
+        );
+        assert!(
+            report_follow
+                .warnings
+                .iter()
+                .all(|w| !w.contains("未提取到解密后的 HTTP")),
+            "warnings={:?}",
+            report_follow.warnings
+        );
+    }
+
+    #[test]
+    fn keylog_staging_candidates_order_prefers_private_dir_before_keylog_parent() {
+        let base = std::env::temp_dir();
+        let tmp = base.join("tmp-cand");
+        let priv_dir = base.join("run-user-cand");
+        let kl_parent = base.join("shared-cand");
+        let keylog = kl_parent.join("sslkeylog.txt");
+        let home = base.join("home-cand");
+        let var_tmp = base.join("var-tmp-cand");
+
+        let candidates = keylog_staging_candidates_from(
+            tmp.clone(),
+            Some(priv_dir.clone()),
+            &keylog,
+            Some(home.clone()),
+            Some(var_tmp.clone()),
+        );
+        assert_eq!(
+            candidates,
+            vec![tmp, priv_dir.clone(), kl_parent.clone(), home, var_tmp]
+        );
+
+        // Deduplicate identical slots and skip empty / relative candidates (R3H-01, R3H-02).
+        let dedup_and_filter = keylog_staging_candidates_from(
+            PathBuf::new(),
+            Some(priv_dir.clone()),
+            Path::new("relative/dir/sslkeylog.txt"),
+            Some(PathBuf::from("relative/dir")),
+            Some(priv_dir.clone()),
+        );
+        assert_eq!(dedup_and_filter, vec![priv_dir]);
+
+        // Also verify real environment wrapper obeys ordering when vars are present.
+        let real_candidates = keylog_staging_candidates(&keylog);
+        let parent_pos = real_candidates
+            .iter()
+            .position(|p| p == &kl_parent)
+            .expect("keylog parent should be present");
+        #[cfg(unix)]
+        {
+            if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+                let priv_pos = real_candidates
+                    .iter()
+                    .position(|p| p == &PathBuf::from(&dir))
+                    .expect("XDG_RUNTIME_DIR should be present");
+                assert!(priv_pos < parent_pos, "candidates={real_candidates:?}");
+            }
+            if let Some(dir) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                let home_pos = real_candidates
+                    .iter()
+                    .position(|p| p == &PathBuf::from(&dir))
+                    .expect("HOME should be present");
+                assert!(parent_pos < home_pos, "candidates={real_candidates:?}");
+            }
+            let var_tmp_pos = real_candidates
+                .iter()
+                .position(|p| p == Path::new("/var/tmp"))
+                .expect("/var/tmp should be present");
+            assert!(parent_pos < var_tmp_pos, "candidates={real_candidates:?}");
+        }
+        #[cfg(windows)]
+        {
+            if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+                let priv_pos = real_candidates
+                    .iter()
+                    .position(|p| p == &PathBuf::from(&dir))
+                    .expect("LOCALAPPDATA should be present");
+                assert!(priv_pos < parent_pos, "candidates={real_candidates:?}");
+            }
+            if let Some(dir) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+                let home_pos = real_candidates
+                    .iter()
+                    .position(|p| p == &PathBuf::from(&dir))
+                    .expect("USERPROFILE should be present");
+                assert!(parent_pos < home_pos, "candidates={real_candidates:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_tls_metadata_row_rejects_embedded_tabs_without_shifting() {
+        let ok_line = "7\t0x0303\texample.test\th2";
+        let row = parse_tls_metadata_row(ok_line)
+            .expect("valid 4-col row")
+            .expect("non-empty row");
+        assert_eq!(row.frame_number, 7);
+        assert_eq!(row.record_version, "0x0303");
+        assert_eq!(row.sni, "example.test");
+        assert_eq!(row.alpn, "h2");
+
+        // Embedded tab inside SNI creates 5 columns -> must return Err instead of shifting ALPN.
+        let shifted = "7\t0x0303\texample.test\tinjected\th2";
+        assert!(
+            parse_tls_metadata_row(shifted).is_err(),
+            "embedded tab metadata row must not silently shift columns"
+        );
+    }
+
+    #[test]
+    fn parse_decrypted_http_row_rejects_embedded_tabs_without_shifting() {
+        let ok_line = "12\t10.0.0.1\t\t10.0.0.2\t\t3\tGET\texample.test\t/a\t200\ttext/plain";
+        let row = parse_decrypted_http_row(ok_line, "http")
+            .expect("valid 11-col row")
+            .expect("non-empty row");
+        assert_eq!(row.frame_number, 12);
+        assert_eq!(row.src, "10.0.0.1");
+        assert_eq!(row.dst, "10.0.0.2");
+        assert_eq!(row.stream, "3");
+        assert_eq!(row.method, "GET");
+        assert_eq!(row.host, "example.test");
+        assert_eq!(row.uri, "/a");
+        assert_eq!(row.status, "200");
+        assert_eq!(row.content_type, "text/plain");
+
+        // Embedded tab inside URI creates 12 columns -> must return Err instead of shifting status.
+        let shifted =
+            "12\t10.0.0.1\t\t10.0.0.2\t\t3\tGET\texample.test\t/a\tinjected\t200\ttext/plain";
+        assert!(
+            parse_decrypted_http_row(shifted, "http").is_err(),
+            "embedded tab row must not silently shift columns"
+        );
+    }
+
+    #[test]
+    fn tls_protocol_filter_matches_available_fields() {
+        let make_bridge = |fields_out: &str| TsharkBridge {
+            status: TsharkStatus::NotFound,
+            fields: FieldMap::parse(fields_out),
+            timeout_secs: None,
+        };
+        let v34 = make_bridge(
+            "F\tVersion\ttls.record.version\tFT_UINT16\ttls\nF\tVersion\tssl.record.version\tFT_UINT16\tssl\n",
+        );
+        assert_eq!(v34.tls_protocol_filter(), "(tls || ssl)");
+        let v50 = make_bridge("F\tVersion\ttls.record.version\tFT_UINT16\ttls\n");
+        assert_eq!(v50.tls_protocol_filter(), "tls");
+        let legacy = make_bridge("F\tVersion\tssl.record.version\tFT_UINT16\tssl\n");
+        assert_eq!(legacy.tls_protocol_filter(), "ssl");
     }
 }
