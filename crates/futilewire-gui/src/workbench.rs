@@ -4,14 +4,15 @@ use std::path::PathBuf;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    HttpTransaction, MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
+    ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExternalToolConfig,
+    ExtractedArtifact, HttpPathNode, HttpTransaction, IocMatchReport, MAX_CARVED_GLOBAL_BYTES,
+    MAX_EXTERNAL_TOOLS, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_PIXELS,
     MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, NoiseDecision, NoiseSafetySignals,
     NoiseWhitelistConfig, PePreview, WebFinding, WebshellFinding, YaraMatch,
     carve_polyglot_children_with_budget, default_quarantine_dir, inspect_image_metadata,
-    is_dangerous_extension, parse_pe_sections, preview_hex_page, preview_text,
-    sanitize_terminal_inline, web_audit::Severity, write_quarantined_artifact,
+    is_dangerous_extension, normalize_external_tools, parse_pe_sections, preview_hex_page,
+    preview_text, sanitize_terminal_inline, web_audit::Severity, write_quarantined_artifact,
 };
 
 use crate::theme::ThemeTokens;
@@ -78,6 +79,14 @@ pub enum WorkbenchAction {
     CancelYaraScan,
     NoiseWhitelistChanged,
     ImportNoiseRules,
+    ImportIocRules,
+    ClearIocRules,
+    ExportHandoffBundle,
+    ExternalToolsChanged,
+    RequestLaunchExternalTool {
+        tool_idx: usize,
+        target_file: Option<PathBuf>,
+    },
 }
 
 pub(crate) struct DecodedImagePayload {
@@ -128,6 +137,12 @@ pub struct WorkbenchState {
     pub clues_is_regex: bool,
 
     pub bookmarks: Vec<Bookmark>,
+
+    pub handoff_exporting: bool,
+    pub ext_tools_editor_open: bool,
+    pub ext_tool_name_input: String,
+    pub ext_tool_exe_input: String,
+    pub ext_tool_args_input: String,
 }
 
 impl Default for WorkbenchState {
@@ -162,6 +177,11 @@ impl Default for WorkbenchState {
             clue_regex_input: String::new(),
             clues_is_regex: false,
             bookmarks: Vec::new(),
+            handoff_exporting: false,
+            ext_tools_editor_open: false,
+            ext_tool_name_input: String::new(),
+            ext_tool_exe_input: String::new(),
+            ext_tool_args_input: String::new(),
         }
     }
 }
@@ -361,6 +381,10 @@ pub fn show_workbench(
     web_findings: &[WebFinding],
     webshell_findings: &[WebshellFinding],
     noise_whitelist: &mut NoiseWhitelistConfig,
+    external_tools: &mut Vec<ExternalToolConfig>,
+    ioc_report: Option<&IocMatchReport>,
+    last_handoff_dir: Option<&std::path::Path>,
+    handoff_redact: &mut bool,
     clues: &[ClueHit],
     scanning: bool,
     state: &mut WorkbenchState,
@@ -423,8 +447,19 @@ pub fn show_workbench(
 
     match state.sub_tab {
         WorkbenchSubTab::Artifacts => {
-            action =
-                show_artifacts_tab(ui, t, cap, evidence_capture_path, artifacts, state).or(action);
+            action = show_artifacts_tab(
+                ui,
+                t,
+                cap,
+                evidence_capture_path,
+                artifacts,
+                external_tools,
+                ioc_report,
+                last_handoff_dir,
+                handoff_redact,
+                state,
+            )
+            .or(action);
         }
         WorkbenchSubTab::HttpTree => {
             action = show_http_tree_tab(
@@ -456,12 +491,17 @@ fn format_stream_ord(cap: &CaptureIndex, stream_id: u32) -> u32 {
     cap.proto_stream_ord_for(stream_id).unwrap_or(stream_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_artifacts_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
     evidence_capture_path: &std::path::Path,
     artifacts: &mut Vec<ExtractedArtifact>,
+    external_tools: &mut Vec<ExternalToolConfig>,
+    ioc_report: Option<&IocMatchReport>,
+    last_handoff_dir: Option<&std::path::Path>,
+    handoff_redact: &mut bool,
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
     let capture_path = evidence_capture_path;
@@ -634,8 +674,195 @@ fn show_artifacts_tab(
                 {
                     ui.label(RichText::new("未启用 yara 特性").size(10.8).color(t.text_muted));
                 }
+                ui.separator();
+                ui.checkbox(handoff_redact, "脱敏导出 (--redact)")
+                    .on_hover_text("导出交接包时对 IP/域名/凭据/路径/规则文件名等敏感字段执行确定性脱敏");
+                if ui
+                    .add_enabled(
+                        !state.handoff_exporting,
+                        egui::Button::new("导出交接包 (接口 B)").small(),
+                    )
+                    .on_hover_text("原子导出安全命名 Artifact + handoff_manifest.json + SHA256SUMS.txt")
+                    .clicked()
+                {
+                    action = Some(WorkbenchAction::ExportHandoffBundle);
+                }
+                if state.handoff_exporting {
+                    ui.spinner();
+                }
+                if ioc_report.is_some() && ui.small_button("清 IOC").clicked() {
+                    action = Some(WorkbenchAction::ClearIocRules);
+                }
+                if ui.small_button("导入 IOC (A)").clicked() {
+                    action = Some(WorkbenchAction::ImportIocRules);
+                }
+                if ui.small_button("外部工具 (C)").clicked() {
+                    state.ext_tools_editor_open = !state.ext_tools_editor_open;
+                }
+                if !external_tools.is_empty() {
+                    let selected_quarantine = state
+                        .selected_artifact_idx
+                        .and_then(|i| artifacts.get(i))
+                        .and_then(|art| {
+                            let sha_low = art.sha256.to_ascii_lowercase();
+                            if sha_low.len() != 64 || !sha_low.bytes().all(|b| b.is_ascii_hexdigit())
+                            {
+                                return None;
+                            }
+                            let cand = default_quarantine_dir().join(format!("{sha_low}.bin"));
+                            let meta = std::fs::symlink_metadata(&cand).ok()?;
+                            (meta.file_type().is_file() && !meta.file_type().is_symlink())
+                                .then_some(cand)
+                        });
+                    let target_file = selected_quarantine.or_else(|| {
+                        last_handoff_dir.map(|d| d.join("handoff_manifest.json"))
+                    });
+                    let target_hint = match &target_file {
+                        Some(p) => format!(
+                            "需二次确认；使用独立参数数组执行，不拼接 Shell（{{path}}={}）",
+                            sanitize_terminal_inline(&p.display().to_string())
+                        ),
+                        None => "需二次确认；使用独立参数数组执行，不拼接 Shell（未选隔离工件或交接包）"
+                            .to_string(),
+                    };
+                    for (idx, tool) in external_tools.iter().enumerate() {
+                        if ui
+                            .small_button(format!("唤起: {}", sanitize_terminal_inline(&tool.name)))
+                            .on_hover_text(&target_hint)
+                            .clicked()
+                        {
+                            action = Some(WorkbenchAction::RequestLaunchExternalTool {
+                                tool_idx: idx,
+                                target_file: target_file.clone(),
+                            });
+                        }
+                    }
+                }
             });
         });
+        if state.ext_tools_editor_open {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "可选外部工具配置（接口 C，默认留空；仅接受绝对路径，唤起前二次确认并使用参数数组）",
+                )
+                .size(10.8)
+                .color(t.text_muted),
+            );
+            if let Some(hd) = last_handoff_dir {
+                ui.label(
+                    RichText::new(format!("当前交接目录：{}", hd.display()))
+                        .size(10.5)
+                        .color(t.text_secondary),
+                );
+            }
+            let mut remove_idx = None;
+            for (idx, tool) in external_tools.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} -> {} {:?}",
+                            sanitize_terminal_inline(&tool.name),
+                            sanitize_terminal_inline(&tool.exe_path),
+                            tool.args_template
+                        ))
+                        .monospace()
+                        .size(10.5),
+                    );
+                    if ui.small_button("删除").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = remove_idx {
+                external_tools.remove(idx);
+                action = Some(WorkbenchAction::ExternalToolsChanged);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.ext_tool_name_input)
+                        .hint_text("名称")
+                        .desired_width(100.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.ext_tool_exe_input)
+                        .hint_text("绝对可执行路径")
+                        .desired_width(220.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.ext_tool_args_input)
+                        .hint_text("参数（逗号分隔，支持 {handoff_dir} / {path}）")
+                        .desired_width(240.0),
+                );
+                if ui
+                    .add_enabled(
+                        external_tools.len() < MAX_EXTERNAL_TOOLS,
+                        egui::Button::new("添加").small(),
+                    )
+                    .clicked()
+                {
+                    let raw_args: Vec<String> = state
+                        .ext_tool_args_input
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let name_in = state.ext_tool_name_input.trim();
+                    let exe_in = state.ext_tool_exe_input.trim();
+                    if name_in.is_empty() || exe_in.is_empty() {
+                        state.status_msg = Some((
+                            "添加失败：名称与可执行路径不能为空".to_string(),
+                            true,
+                        ));
+                    } else if !std::path::Path::new(exe_in).is_absolute() {
+                        state.status_msg = Some((
+                            "添加失败：外部工具路径必须是绝对路径".to_string(),
+                            true,
+                        ));
+                    } else if name_in.chars().any(|c| c.is_control())
+                        || exe_in.chars().any(|c| c.is_control())
+                        || raw_args
+                            .iter()
+                            .any(|a| a.chars().any(|c| c.is_control()) || a.len() > futilewire_core::MAX_EXTERNAL_TOOL_STR_LEN)
+                    {
+                        state.status_msg = Some((
+                            "添加失败：名称、路径或参数包含控制字符或超过长度上限".to_string(),
+                            true,
+                        ));
+                    } else if raw_args.len() > futilewire_core::MAX_EXTERNAL_TOOL_ARGS {
+                        state.status_msg = Some((
+                            format!(
+                                "添加失败：参数数量超过上限 {}",
+                                futilewire_core::MAX_EXTERNAL_TOOL_ARGS
+                            ),
+                            true,
+                        ));
+                    } else {
+                        let next = ExternalToolConfig {
+                            name: name_in.to_string(),
+                            exe_path: exe_in.to_string(),
+                            args_template: raw_args,
+                        };
+                        let mut merged = external_tools.clone();
+                        merged.push(next);
+                        let normalized = normalize_external_tools(&merged);
+                        if normalized.len() > external_tools.len() {
+                            *external_tools = normalized;
+                            state.ext_tool_name_input.clear();
+                            state.ext_tool_exe_input.clear();
+                            state.ext_tool_args_input.clear();
+                            action = Some(WorkbenchAction::ExternalToolsChanged);
+                        } else {
+                            state.status_msg = Some((
+                                "添加失败：外部工具配置未通过校验或已达数量上限".to_string(),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            });
+        }
         if let Some((ref msg, is_err)) = state.yara_status {
             ui.add_space(3.0);
             ui.label(
@@ -662,7 +889,11 @@ fn show_artifacts_tab(
                 ArtifactFilter::Obex => a.source == ArtifactSource::BluetoothObex,
                 ArtifactFilter::Carved => a.source == ArtifactSource::CarvedPolyglot,
             };
-            let risk_ok = !state.risk_only || !a.risks.is_empty();
+            let ioc_hit = ioc_report.is_some_and(|r| {
+                let sha = a.sha256.to_ascii_lowercase();
+                !sha.is_empty() && r.matched_artifact_sha256s.contains(&sha)
+            });
+            let risk_ok = !state.risk_only || !a.risks.is_empty() || ioc_hit;
             let text_ok = needle.is_empty()
                 || a.filename.to_ascii_lowercase().contains(&needle)
                 || a.detected_mime.to_ascii_lowercase().contains(&needle)
@@ -840,7 +1071,11 @@ fn show_artifacts_tab(
                             .clicked();
                     });
                     row.col(|ui| {
-                        if a.risks.is_empty() {
+                        let ioc_hit = ioc_report.is_some_and(|r| {
+                            let sha = a.sha256.to_ascii_lowercase();
+                            !sha.is_empty() && r.matched_artifact_sha256s.contains(&sha)
+                        });
+                        if a.risks.is_empty() && !ioc_hit {
                             clicked |= ui
                                 .add(
                                     egui::Label::new(
@@ -852,6 +1087,25 @@ fn show_artifacts_tab(
                         } else {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
+                                if ioc_hit {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(
+                                            t.err.r(),
+                                            t.err.g(),
+                                            t.err.b(),
+                                            36,
+                                        ))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("IOC命中")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(t.err),
+                                            );
+                                        });
+                                }
                                 for r in &a.risks {
                                     let c = match r {
                                         ArtifactRisk::ExtMismatch | ArtifactRisk::Executable => {

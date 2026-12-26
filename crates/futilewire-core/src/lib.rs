@@ -11,8 +11,10 @@ pub mod evidence;
 pub mod extract;
 pub mod filter;
 pub mod graph;
+pub mod handoff;
 pub mod http;
 pub mod intel;
+pub mod ioc;
 pub mod lan_anomaly;
 pub mod mail;
 pub mod merge_pcap;
@@ -26,6 +28,7 @@ pub mod search;
 pub mod subpcap;
 pub mod timeline;
 pub mod tls;
+pub mod triage_dir;
 pub mod web_audit;
 pub mod webshell;
 pub mod websocket;
@@ -90,6 +93,14 @@ pub use graph::{
     MAX_GRAPH_LAYOUT_ITERS, MAX_GRAPH_NODES, MAX_GRAPH_RAW_EDGES, MAX_GRAPH_RAW_NODES,
     build_correlation_graph,
 };
+pub use handoff::{
+    ExternalToolConfig, HANDOFF_MANIFEST_VERSION, HandoffArtifactRecord, HandoffBundleReport,
+    HandoffInput, HandoffIocSummary, HandoffManifest, MAX_EXTERNAL_TOOL_ARGS,
+    MAX_EXTERNAL_TOOL_STR_LEN, MAX_EXTERNAL_TOOLS, MAX_HANDOFF_ARTIFACT_BYTES,
+    MAX_HANDOFF_ARTIFACTS, MAX_HANDOFF_TOTAL_BYTES, PreparedExternalLaunch,
+    export_handoff_bundle_cancellable, normalize_external_tools, prepare_external_tool_launch,
+    revalidate_external_tool_exe,
+};
 pub use http::{
     HttpPathNode, HttpTransaction, MultipartFile, build_http_path_tree, decode_chunked,
     decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
@@ -105,6 +116,13 @@ pub use intel::{
     PortMismatchFinding, RareSniFinding, ScanFinding, StorylineEvent, StorylineReport,
     StorylineStage, analyze_intel, analyze_intel_cancellable, build_storyline,
     extend_storyline_with_m4, render_storyline_markdown,
+};
+pub use ioc::{
+    EveAlertEntry, IocEntry, IocFormat, IocMatch, IocMatchKind, IocMatchReport, IocMatchTarget,
+    IocRuleSet, MAX_EVE_EVENTS, MAX_IOC_ENTRIES, MAX_IOC_FILE_BYTES, MAX_IOC_MATCHES,
+    MAX_IOC_RULE_FILES, MAX_SIGMA_RULES, SigmaBlock, SigmaCondition, SigmaMatcher, SigmaModifier,
+    SigmaRule, extend_storyline_with_ioc, load_ioc_rule_files, match_ioc_rules_cancellable,
+    parse_ioc_str,
 };
 pub use lan_anomaly::{
     ArpAnomalyEntry, DhcpServerEntry, GRATUITOUS_ARP_FLOOD_THRESHOLD, IcmpRedirectEntry,
@@ -160,6 +178,12 @@ pub use tls::{
     MAX_TLS_ENTRY_SAMPLES, MAX_TLS_SNI_ENTRIES, MAX_TLS_VERSION_ENTRIES, PCAPNG_DSB_TYPE_TLSK,
     TlsClientHelloInfo, TlsCountEntry, TlsServerHelloInfo, TlsSummary, analyze_tls_summary,
     analyze_tls_summary_cancellable, format_tls_version, is_grease_value, parse_tls_handshake_info,
+};
+pub use triage_dir::{
+    DEFAULT_TRIAGE_MAX_FILES, DEFAULT_TRIAGE_TIMEOUT_SECS, MAX_TRIAGE_DIR_DEPTH,
+    MAX_TRIAGE_MAX_FILES, MAX_TRIAGE_TIMEOUT_SECS, TriageDirEntry, TriageDirError,
+    TriageDirOptions, TriageDirReport, render_triage_dir_markdown, render_triage_dir_text,
+    triage_directory_cancellable, validate_triage_dir_output_path, write_triage_dir_output,
 };
 pub use web_audit::{
     DEFAULT_MAX_SURFACE_BYTES, Severity, WebFinding, WebVulnCategory, audit_http_transactions,

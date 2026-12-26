@@ -394,6 +394,16 @@ enum WorkerEvent {
         export_gen: u64,
         result: Result<EvidenceBundleReport, String>,
     },
+    HandoffBundleDone {
+        capture_gen: u64,
+        export_gen: u64,
+        result: Result<futilewire_core::HandoffBundleReport, String>,
+    },
+    IocCorrelateDone {
+        capture_gen: u64,
+        ioc_gen: u64,
+        report: futilewire_core::IocMatchReport,
+    },
     #[cfg(feature = "yara")]
     YaraScanDone {
         capture_gen: u64,
@@ -515,6 +525,14 @@ pub struct FutilewireApp {
     subpcap_export_cancel: Option<Arc<AtomicBool>>,
     subpcap_status: Option<(String, bool)>,
     evidence_export_gen: u64,
+    handoff_export_gen: u64,
+    last_handoff_dir: Option<PathBuf>,
+    ioc_gen: u64,
+    ioc_cancel: Option<Arc<AtomicBool>>,
+    ioc_rules: Option<futilewire_core::IocRuleSet>,
+    ioc_report: Option<futilewire_core::IocMatchReport>,
+    ioc_status: Option<(String, bool)>,
+    pending_external_launch: Option<futilewire_core::PreparedExternalLaunch>,
     temp_decrypt_files: Vec<PathBuf>,
     index_cancel: Option<Arc<AtomicBool>>,
     decode_ui: DecodeUiState,
@@ -647,6 +665,14 @@ impl FutilewireApp {
             subpcap_export_cancel: None,
             subpcap_status: None,
             evidence_export_gen: 0,
+            handoff_export_gen: 0,
+            last_handoff_dir: None,
+            ioc_gen: 0,
+            ioc_cancel: None,
+            ioc_rules: None,
+            ioc_report: None,
+            ioc_status: None,
+            pending_external_launch: None,
             temp_decrypt_files: Vec::new(),
             index_cancel: None,
             decode_ui: DecodeUiState::default(),
@@ -866,6 +892,10 @@ impl FutilewireApp {
         self.subpcap_export_gen = self.subpcap_export_gen.wrapping_add(1);
         self.subpcap_exporting = false;
         self.evidence_export_gen = self.evidence_export_gen.wrapping_add(1);
+        if let Some(flag) = self.ioc_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ioc_gen = self.ioc_gen.wrapping_add(1);
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.intel_ui.evidence_exporting = false;
         self.tls_ui.decrypting = false;
@@ -1673,6 +1703,8 @@ impl FutilewireApp {
                     });
                 });
             }
+            IntelAction::ImportIocRules => self.import_ioc_rules_dialog(),
+            IntelAction::ClearIocRules => self.clear_ioc_rules(),
         }
     }
 
@@ -2133,6 +2165,14 @@ impl FutilewireApp {
                             }
                             self.intel_ui.reset_for_new_capture();
                             self.subpcap_status = None;
+                            self.ioc_report = None;
+                            if let Some(flag) = self.ioc_cancel.take() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                            self.ioc_gen = self.ioc_gen.wrapping_add(1);
+                            self.last_handoff_dir = None;
+                            self.workbench_ui.handoff_exporting = false;
+                            self.pending_external_launch = None;
                             self.analysis_ui.reset_for_new_capture();
                             self.workbench_ui.reset_for_new_capture();
                             self.workbench_scanning_gen = None;
@@ -2223,6 +2263,7 @@ impl FutilewireApp {
                     if let Some(err) = wireless_err {
                         self.wireless_ui.status_msg = Some((err, true));
                     }
+                    self.recorrelate_ioc();
                     self.analysis_ui.reset_caches();
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
@@ -2681,6 +2722,63 @@ impl FutilewireApp {
                                 Some((format!("证据包导出失败：{e}"), true));
                         }
                     }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::HandoffBundleDone {
+                    capture_gen,
+                    export_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || export_gen != self.handoff_export_gen {
+                        if export_gen == self.handoff_export_gen {
+                            self.workbench_ui.handoff_exporting = false;
+                        }
+                        continue;
+                    }
+                    self.workbench_ui.handoff_exporting = false;
+                    match result {
+                        Ok(rep) => {
+                            self.last_handoff_dir = Some(rep.out_dir.clone());
+                            self.workbench_ui.status_msg = Some((
+                                format!(
+                                    "交接包已导出（{} 个文件，产物 {} 个）：{}",
+                                    rep.files.len(),
+                                    rep.exported_artifacts,
+                                    rep.out_dir.display()
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.workbench_ui.status_msg =
+                                Some((format!("交接包导出失败：{e}"), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::IocCorrelateDone {
+                    capture_gen,
+                    ioc_gen,
+                    report,
+                } => {
+                    if capture_gen != self.capture_gen || ioc_gen != self.ioc_gen {
+                        continue;
+                    }
+                    self.ioc_cancel = None;
+                    if let Some(ref mut sl) = self.storyline_report {
+                        futilewire_core::extend_storyline_with_ioc(sl, &report);
+                    }
+                    let msg = format!(
+                        "已关联 {} 个文件（IOC {} / EVE {} / Sigma {}）· 命中 {} 条",
+                        report.loaded_files.len(),
+                        report.total_ioc_entries,
+                        report.total_eve_alerts,
+                        report.total_sigma_rules,
+                        report.total_matches
+                    );
+                    self.ioc_status = Some((msg.clone(), false));
+                    self.workbench_ui.status_msg = Some((msg, false));
+                    self.ioc_report = Some(report);
                     ctx.request_repaint();
                 }
                 #[cfg(feature = "yara")]
@@ -3673,6 +3771,257 @@ impl FutilewireApp {
                 });
             });
         self.show_tshark_window = open;
+    }
+
+    fn recorrelate_ioc(&mut self) {
+        if let Some(flag) = self.ioc_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ioc_gen = self.ioc_gen.wrapping_add(1);
+        let Some(rules) = self.ioc_rules.clone() else {
+            self.ioc_report = None;
+            if let Some(ref mut sl) = self.storyline_report {
+                futilewire_core::extend_storyline_with_ioc(
+                    sl,
+                    &futilewire_core::IocMatchReport::default(),
+                );
+            }
+            return;
+        };
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ioc_cancel = Some(cancel.clone());
+        let ioc_gen = self.ioc_gen;
+        let capture_gen = self.capture_gen;
+        let txns = self.http_txns.clone();
+        let artifacts = self.artifacts.clone();
+        let tls = self.tls_summary.clone();
+        let dns_deep = self.dns_deep_report.clone();
+        let tx = self.tx.clone();
+        let total = rules.total_rules();
+        self.ioc_status = Some((format!("正在后台关联 {total} 条 IOC/规则..."), false));
+        thread::spawn(move || {
+            let report = futilewire_core::match_ioc_rules_cancellable(
+                &rules,
+                &cap,
+                &txns,
+                &artifacts,
+                &tls,
+                Some(&dns_deep),
+                Some(&cancel),
+            );
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = tx.send(WorkerEvent::IocCorrelateDone {
+                capture_gen,
+                ioc_gen,
+                report,
+            });
+        });
+    }
+
+    fn import_ioc_rules_dialog(&mut self) {
+        let Some(paths) = rfd::FileDialog::new()
+            .add_filter(
+                "IOC / 规则文件",
+                &["csv", "json", "jsonl", "eve", "yml", "yaml"],
+            )
+            .add_filter("所有文件", &["*"])
+            .pick_files()
+        else {
+            return;
+        };
+        match futilewire_core::load_ioc_rule_files(&paths) {
+            Ok(rs) => {
+                let total = rs.total_rules();
+                self.ioc_rules = Some(rs);
+                if self.capture.is_some() {
+                    let msg = format!("已导入 {total} 条 IOC/规则，正在后台关联...");
+                    self.ioc_status = Some((msg.clone(), false));
+                    self.workbench_ui.status_msg = Some((msg, false));
+                    self.recorrelate_ioc();
+                } else {
+                    let msg = format!("已导入 {total} 条 IOC/规则（打开抓包后自动关联）");
+                    self.ioc_status = Some((msg.clone(), false));
+                    self.workbench_ui.status_msg = Some((msg, false));
+                }
+            }
+            Err(e) => {
+                let msg = format!("导入 IOC/规则失败：{e}");
+                self.ioc_status = Some((msg.clone(), true));
+                self.workbench_ui.status_msg = Some((msg, true));
+            }
+        }
+    }
+
+    fn clear_ioc_rules(&mut self) {
+        if let Some(flag) = self.ioc_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.ioc_gen = self.ioc_gen.wrapping_add(1);
+        self.ioc_rules = None;
+        self.ioc_report = None;
+        if let Some(ref mut sl) = self.storyline_report {
+            futilewire_core::extend_storyline_with_ioc(
+                sl,
+                &futilewire_core::IocMatchReport::default(),
+            );
+        }
+        self.ioc_status = Some(("已清除 IOC / 规则集".to_string(), false));
+        self.workbench_ui.status_msg = Some(("已清除 IOC / 规则集".to_string(), false));
+    }
+
+    fn spawn_handoff_bundle_export(&mut self, cap: Arc<CaptureIndex>) {
+        if self.workbench_ui.handoff_exporting {
+            return;
+        }
+        let Some(parent_dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let evidence_path = self.evidence_capture_path(&cap).clone();
+        if futilewire_core::extract::try_is_inside_capture_tree(&evidence_path, &parent_dir)
+            .unwrap_or(true)
+        {
+            self.workbench_ui.status_msg = Some((
+                "安全拒绝：禁止将交接包导出至原抓包目录或其子目录内".to_string(),
+                true,
+            ));
+            return;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.handoff_export_gen = self.handoff_export_gen.wrapping_add(1);
+        let export_gen = self.handoff_export_gen;
+        let capture_gen = self.capture_gen;
+        let out_dir = parent_dir.join(format!("futilewire-handoff-{ts}-{export_gen}"));
+        self.workbench_ui.handoff_exporting = true;
+        self.workbench_ui.status_msg = Some(("正在导出受控交接包...".to_string(), false));
+
+        let artifacts = self.artifacts.clone();
+        let storyline = self.storyline_report.clone();
+        let ioc_report = self.ioc_report.clone();
+        let qdir = default_quarantine_dir();
+        let redact = self.intel_ui.evidence_redact;
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let input = futilewire_core::HandoffInput {
+                capture_path: &evidence_path,
+                index: &cap,
+                artifacts: &artifacts,
+                storyline: storyline.as_ref(),
+                ioc_report: ioc_report.as_ref(),
+                quarantine_dir: Some(&qdir),
+                redact,
+                generated_at: None,
+            };
+            let result = futilewire_core::export_handoff_bundle_cancellable(&input, &out_dir, None)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::HandoffBundleDone {
+                capture_gen,
+                export_gen,
+                result,
+            });
+        });
+    }
+
+    fn show_external_launch_modal(&mut self, ctx: &egui::Context) {
+        let Some(prepared) = self.pending_external_launch.clone() else {
+            return;
+        };
+        let t = self.tokens;
+        let mut cancel = false;
+        let mut confirm = false;
+        egui::Window::new("确认唤起外部工具（接口 C）")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    RichText::new(format!(
+                        "即将直接启动外部程序（不使用 Shell）：{}",
+                        futilewire_core::sanitize_terminal_inline(&prepared.name)
+                    ))
+                    .strong()
+                    .color(t.warn),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("可执行文件完整路径：")
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                ui.label(
+                    RichText::new(prepared.exe_path.display().to_string())
+                        .monospace()
+                        .size(11.0)
+                        .color(t.text_primary),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("独立参数数组 (argv)：")
+                        .size(11.0)
+                        .color(t.text_muted),
+                );
+                if prepared.argv.is_empty() {
+                    ui.label(
+                        RichText::new("（无参数）")
+                            .size(11.0)
+                            .color(t.text_secondary),
+                    );
+                } else {
+                    for (i, a) in prepared.argv.iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!("  [{i}] {a}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(t.text_primary),
+                        );
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("确认启动").color(t.primary_text))
+                                .fill(t.primary),
+                        )
+                        .clicked()
+                    {
+                        confirm = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_external_launch = None;
+        } else if confirm {
+            self.pending_external_launch = None;
+            if let Err(e) = futilewire_core::revalidate_external_tool_exe(&prepared.exe_path) {
+                self.workbench_ui.status_msg =
+                    Some((format!("安全拒绝：外部工具校验失败：{e}"), true));
+                return;
+            }
+            match std::process::Command::new(&prepared.exe_path)
+                .args(&prepared.argv)
+                .spawn()
+            {
+                Ok(_) => {
+                    self.workbench_ui.status_msg =
+                        Some((format!("已启动外部工具：{}", prepared.name), false));
+                }
+                Err(e) => {
+                    self.workbench_ui.status_msg = Some((format!("启动外部工具失败：{e}"), true));
+                }
+            }
+        }
     }
 
     fn show_empty_state(&mut self, ui: &mut Ui) {
@@ -4730,6 +5079,10 @@ impl FutilewireApp {
             &self.web_findings,
             &self.webshell_findings,
             &mut self.prefs.noise_whitelist,
+            &mut self.prefs.external_tools,
+            self.ioc_report.as_ref(),
+            self.last_handoff_dir.as_deref(),
+            &mut self.intel_ui.evidence_redact,
             &self.clues,
             scanning,
             &mut self.workbench_ui,
@@ -4893,6 +5246,36 @@ impl FutilewireApp {
                         }
                     }
                 }
+                WorkbenchAction::ImportIocRules => self.import_ioc_rules_dialog(),
+                WorkbenchAction::ClearIocRules => self.clear_ioc_rules(),
+                WorkbenchAction::ExportHandoffBundle => self.spawn_handoff_bundle_export(cap),
+                WorkbenchAction::ExternalToolsChanged => {
+                    self.prefs.external_tools =
+                        futilewire_core::normalize_external_tools(&self.prefs.external_tools);
+                    self.save_prefs();
+                    self.workbench_ui.status_msg =
+                        Some(("已保存外部工具配置（接口 C）".to_string(), false));
+                }
+                WorkbenchAction::RequestLaunchExternalTool {
+                    tool_idx,
+                    target_file,
+                } => {
+                    if let Some(tool) = self.prefs.external_tools.get(tool_idx) {
+                        match futilewire_core::prepare_external_tool_launch(
+                            tool,
+                            self.last_handoff_dir.as_deref(),
+                            target_file.as_deref(),
+                        ) {
+                            Ok(prepared) => {
+                                self.pending_external_launch = Some(prepared);
+                            }
+                            Err(e) => {
+                                self.workbench_ui.status_msg =
+                                    Some((format!("无法准备外部工具启动：{e}"), true));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -4958,6 +5341,7 @@ impl eframe::App for FutilewireApp {
         self.show_header_bar(ui);
         self.show_status_bar(ui);
         self.show_tshark_dialog(&ctx);
+        self.show_external_launch_modal(&ctx);
         self.show_close_confirm_dialog(&ctx);
 
         let bg_app = self.tokens.bg_app;
@@ -5155,6 +5539,8 @@ impl eframe::App for FutilewireApp {
                         &self.intel_report,
                         &self.correlation_graph,
                         &mut self.graph_ui,
+                        self.ioc_report.as_ref(),
+                        self.ioc_status.as_ref(),
                         scanning,
                         &mut self.intel_ui,
                     ) {
@@ -5196,6 +5582,7 @@ impl eframe::App for FutilewireApp {
                         &self.timeline_histogram,
                         self.time_window,
                         &mut self.timeline_brush,
+                        self.ioc_rules.is_some(),
                         scanning,
                         &mut self.intel_ui,
                     ) {

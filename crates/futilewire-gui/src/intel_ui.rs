@@ -4,8 +4,8 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     BEACON_STREAM_MIN_SAMPLES, BeaconCandidate, CaptureIndex, CorrelationGraph, IntelReport,
-    MAX_STORYLINE_CLUES, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, Severity, StorylineReport,
-    StorylineStage, TimeWindow, TimelineHistogram,
+    IocMatchReport, MAX_STORYLINE_CLUES, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, Severity,
+    StorylineReport, StorylineStage, TimeWindow, TimelineHistogram, sanitize_terminal_inline,
 };
 
 use crate::graph_ui::{GraphAction, GraphUiState, show_graph_view};
@@ -25,6 +25,8 @@ pub enum IntelAction {
     ExportStorylineMd,
     ExportStorylineJson,
     ExportEvidenceBundle { redact: bool },
+    ImportIocRules,
+    ClearIocRules,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,7 @@ pub enum IntelSubTab {
     Beacons,
     Anomalies,
     Graph,
+    IocMatches,
 }
 
 pub struct IntelUiState {
@@ -122,6 +125,8 @@ pub fn show_intel_view(
     intel: &IntelReport,
     graph: &CorrelationGraph,
     graph_ui: &mut GraphUiState,
+    ioc_report: Option<&IocMatchReport>,
+    ioc_status: Option<&(String, bool)>,
     scanning: bool,
     state: &mut IntelUiState,
 ) -> Option<IntelAction> {
@@ -210,6 +215,12 @@ pub fn show_intel_view(
                 IntelSubTab::Graph,
                 format!("拓扑关联图 ({} / {})", graph.nodes.len(), graph.edges.len()),
             );
+            let ioc_cnt = ioc_report.map(|r| r.total_matches).unwrap_or(0);
+            ui.selectable_value(
+                &mut state.sub_tab,
+                IntelSubTab::IocMatches,
+                format!("IOC / 规则命中 ({ioc_cnt})"),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if scanning {
                     ui.label(RichText::new("分析中...").small().color(t.warn));
@@ -217,15 +228,29 @@ pub fn show_intel_view(
                 } else if ui.small_button("重新扫描").clicked() {
                     action = Some(IntelAction::Rescan);
                 }
+                if ioc_report.is_some() && ui.small_button("清除 IOC").clicked() {
+                    action = Some(IntelAction::ClearIocRules);
+                }
+                if ui.small_button("导入 IOC / 规则 (接口 A)").clicked() {
+                    action = Some(IntelAction::ImportIocRules);
+                }
             });
         });
+        if let Some((msg, is_err)) = ioc_status {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(11.0)
+                    .color(if *is_err { t.err } else { t.ok }),
+            );
+        }
     });
 
     ui.add_space(8.0);
 
     match state.sub_tab {
         IntelSubTab::Endpoints => {
-            action = show_endpoints_subtab(ui, t, cap, intel, state).or(action);
+            action = show_endpoints_subtab(ui, t, cap, intel, ioc_report, state).or(action);
         }
         IntelSubTab::Beacons => {
             action = show_beacons_subtab(ui, t, cap, intel, state).or(action);
@@ -241,6 +266,9 @@ pub fn show_intel_view(
                     GraphAction::JumpPacket(idx) => IntelAction::JumpPacket(idx),
                 });
             }
+        }
+        IntelSubTab::IocMatches => {
+            action = show_ioc_matches_subtab(ui, t, cap, ioc_report).or(action);
         }
     }
 
@@ -260,6 +288,7 @@ fn show_endpoints_subtab(
     t: &ThemeTokens,
     cap: &CaptureIndex,
     intel: &IntelReport,
+    ioc_report: Option<&IocMatchReport>,
     state: &mut IntelUiState,
 ) -> Option<IntelAction> {
     let mut action = None;
@@ -359,14 +388,36 @@ fn show_endpoints_subtab(
                     })
                     .body(|mut body| {
                         for ep in filtered {
+                            let ioc_hit = ioc_report
+                                .is_some_and(|r| r.matched_endpoints.iter().any(|ip| ip == &ep.ip));
                             body.row(26.0, |mut row| {
                                 row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&ep.ip)
-                                            .monospace()
-                                            .size(11.2)
-                                            .color(t.text_primary),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(&ep.ip).monospace().size(11.2).color(
+                                                if ioc_hit { t.err } else { t.text_primary },
+                                            ),
+                                        );
+                                        if ioc_hit {
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    t.err.r(),
+                                                    t.err.g(),
+                                                    t.err.b(),
+                                                    32,
+                                                ))
+                                                .corner_radius(CornerRadius::same(3))
+                                                .inner_margin(Margin::symmetric(4, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new("IOC")
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(t.err),
+                                                    );
+                                                });
+                                        }
+                                    });
                                 });
                                 row.col(|ui| {
                                     ui.label(
@@ -886,6 +937,138 @@ fn show_anomalies_subtab(
     action
 }
 
+fn show_ioc_matches_subtab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    cap: &CaptureIndex,
+    ioc_report: Option<&IocMatchReport>,
+) -> Option<IntelAction> {
+    let mut action = None;
+    card_frame(t).show(ui, |ui| {
+        let Some(rep) = ioc_report else {
+            ui.label(
+                RichText::new(
+                    "尚未导入离线 IOC / Suricata EVE / Sigma 规则文件（接口 A）。点击右上角“导入 IOC / 规则 (接口 A)”即可进行只读交叉关联。",
+                )
+                .color(t.text_muted),
+            );
+            return;
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "已加载文件 {} 个（IOC {} / EVE {} / Sigma {}）· 命中 {} / {} 条 · 关联端点 {} 个 · 关联产物 {} 个",
+                    rep.loaded_files.len(),
+                    rep.total_ioc_entries,
+                    rep.total_eve_alerts,
+                    rep.total_sigma_rules,
+                    rep.matches.len(),
+                    rep.total_matches,
+                    rep.matched_endpoints.len(),
+                    rep.matched_artifact_sha256s.len(),
+                ))
+                .size(11.2)
+                .color(t.text_secondary),
+            );
+            if rep.truncated {
+                ui.label(RichText::new("[已截断]").small().color(t.warn));
+            }
+        });
+        ui.add_space(6.0);
+        if rep.matches.is_empty() {
+            ui.label(RichText::new("当前抓包未命中任何已导入的 IOC / 规则。").color(t.text_muted));
+            return;
+        }
+        ScrollArea::horizontal()
+            .id_salt("ioc_matches_hscroll")
+            .show(ui, |ui| {
+                TableBuilder::new(ui)
+                    .id_salt("ioc_matches_table")
+                    .striped(true)
+                    .resizable(true)
+                    .column(Column::initial(64.0))
+                    .column(Column::initial(96.0))
+                    .column(Column::initial(68.0))
+                    .column(Column::initial(180.0))
+                    .column(Column::remainder().at_least(220.0))
+                    .column(Column::initial(150.0))
+                    .header(22.0, |mut h| {
+                        for col in ["等级", "来源类型", "命中对象", "规则/标题", "详情与主机上下文", "跳转"] {
+                            h.col(|ui| {
+                                ui.label(
+                                    RichText::new(col)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(t.text_secondary),
+                                );
+                            });
+                        }
+                    })
+                    .body(|mut body| {
+                        for m in rep.matches.iter().take(300) {
+                            body.row(26.0, |mut row| {
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(m.severity.label())
+                                            .strong()
+                                            .size(11.0)
+                                            .color(sev_color(t, m.severity)),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.label(RichText::new(m.kind.label()).size(11.0));
+                                });
+                                row.col(|ui| {
+                                    ui.label(RichText::new(m.target.label()).size(11.0));
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(sanitize_terminal_inline(&m.title))
+                                            .size(11.0)
+                                            .color(t.text_primary),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.label(
+                                        RichText::new(sanitize_terminal_inline(&m.detail))
+                                            .size(10.6)
+                                            .color(t.text_secondary),
+                                    );
+                                });
+                                row.col(|ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(f) = m.frame_number
+                                            && ui.small_button(format!("包#{f}")).clicked()
+                                        {
+                                            action = Some(IntelAction::JumpPacket(
+                                                f.saturating_sub(1),
+                                            ));
+                                        }
+                                        if let Some(sid) = m.stream_id
+                                            && ui
+                                                .small_button(format!(
+                                                    "流#{}",
+                                                    format_stream_ord(cap, sid)
+                                                ))
+                                                .clicked()
+                                        {
+                                            action = Some(IntelAction::FollowStream(sid));
+                                        }
+                                        if let Some(ref ip) = m.src_ip
+                                            && ui.small_button("过滤").clicked()
+                                        {
+                                            action = Some(IntelAction::FilterIp(ip.clone()));
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                    });
+            });
+    });
+    action
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_storyline_view(
     ui: &mut Ui,
@@ -895,6 +1078,7 @@ pub fn show_storyline_view(
     histogram: &TimelineHistogram,
     active_window: Option<TimeWindow>,
     brush: &mut TimelineBrushState,
+    ioc_loaded: bool,
     scanning: bool,
     state: &mut IntelUiState,
 ) -> Option<IntelAction> {
@@ -933,6 +1117,12 @@ pub fn show_storyline_view(
                 }
                 if ui.small_button("导出 Markdown").clicked() {
                     action = Some(IntelAction::ExportStorylineMd);
+                }
+                if ioc_loaded && ui.small_button("清除 IOC").clicked() {
+                    action = Some(IntelAction::ClearIocRules);
+                }
+                if ui.small_button("导入 IOC (A)").clicked() {
+                    action = Some(IntelAction::ImportIocRules);
                 }
                 if scanning {
                     ui.spinner();
@@ -1152,6 +1342,25 @@ pub fn show_storyline_view(
                                                 m.confidence,
                                                 m.evidence
                                             ),
+                                        );
+                                    });
+                            }
+                            if ev.source_module.starts_with("ioc:") {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        t.err.r(),
+                                        t.err.g(),
+                                        t.err.b(),
+                                        32,
+                                    ))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(4, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("IOC 交叉命中")
+                                                .size(9.8)
+                                                .strong()
+                                                .color(t.err),
                                         );
                                     });
                             }

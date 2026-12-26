@@ -19,6 +19,8 @@ pub struct UserPrefs {
     pub export_preserve_name: bool,
     #[serde(default)]
     pub noise_whitelist: futilewire_core::NoiseWhitelistConfig,
+    #[serde(default)]
+    pub external_tools: Vec<futilewire_core::ExternalToolConfig>,
 }
 
 fn default_tshark_timeout() -> u64 {
@@ -37,6 +39,7 @@ impl Default for UserPrefs {
             tshark_timeout_secs: default_tshark_timeout(),
             export_preserve_name: false,
             noise_whitelist: futilewire_core::NoiseWhitelistConfig::default(),
+            external_tools: Vec::new(),
         }
     }
 }
@@ -117,6 +120,7 @@ impl UserPrefs {
             prefs.tshark_timeout_secs = prefs.tshark_timeout_secs.clamp(1, 600);
         }
         prefs.noise_whitelist = prefs.noise_whitelist.normalized();
+        prefs.external_tools = futilewire_core::normalize_external_tools(&prefs.external_tools);
         prefs
     }
 

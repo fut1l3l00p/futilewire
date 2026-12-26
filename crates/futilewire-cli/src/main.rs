@@ -385,6 +385,60 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 离线 IOC / Suricata EVE / 声明式 Sigma 规则匹配与主机时间线交叉关联（接口 A）
+    Ioc {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 规则/IOC 文件路径（支持 CSV/JSON/Suricata EVE JSONL/Sigma YAML 或 JSON，可重复传入）
+        #[arg(long = "rules", required = true, num_args = 1..=32)]
+        rules: Vec<PathBuf>,
+        /// 最多输出命中条数
+        #[arg(long, default_value_t = 200)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 受控交接包导出（接口 B）：导出安全命名 Artifact + handoff_manifest.json + SHA256SUMS.txt
+    Handoff {
+        /// 原始 PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 输出新交接目录路径（禁止位于抓包目录树内，禁止覆盖）
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// 可选离线 IOC / Sigma / EVE 规则文件，用于将交叉命中写入交接清单
+        #[arg(long = "rules", num_args = 1..=32)]
+        rules: Vec<PathBuf>,
+        /// 启用确定性脱敏导出
+        #[arg(long)]
+        redact: bool,
+        /// 以 JSON 格式输出摘要
+        #[arg(long)]
+        json: bool,
+    },
+    /// 批量只读目录分诊（拒绝 symlink，按风险降序排名输出）
+    TriageDir {
+        /// 待扫描抓包目录路径（严格只读）
+        dir: PathBuf,
+        /// 递归扫描子目录（最大深度 16）
+        #[arg(long)]
+        recursive: bool,
+        /// 最多分析文件数（默认 128，上限 1024）
+        #[arg(long, default_value_t = futilewire_core::DEFAULT_TRIAGE_MAX_FILES)]
+        max_files: usize,
+        /// 单文件分析超时秒数（默认 60，上限 600）
+        #[arg(long, default_value_t = futilewire_core::DEFAULT_TRIAGE_TIMEOUT_SECS)]
+        timeout_per_file: u64,
+        /// 可选离线 IOC / Sigma / EVE 规则文件
+        #[arg(long = "rules", num_args = 1..=32)]
+        rules: Vec<PathBuf>,
+        /// 输出格式：text、md 或 json
+        #[arg(long, default_value = "text", value_parser = ["text", "md", "json"])]
+        format: String,
+        /// 可选报告输出文件（禁止位于扫描目录树内，禁止覆盖）
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Serialize)]
@@ -1979,8 +2033,296 @@ fn run() -> Result<(), String> {
         } => {
             cmd_merge_pcap(&files, &out, &offsets, json)?;
         }
+        Commands::Ioc {
+            file,
+            rules,
+            limit,
+            json,
+        } => {
+            cmd_ioc(&file, &rules, limit, json)?;
+        }
+        Commands::Handoff {
+            file,
+            out,
+            rules,
+            redact,
+            json,
+        } => {
+            cmd_handoff(&file, &out, &rules, redact, json)?;
+        }
+        Commands::TriageDir {
+            dir,
+            recursive,
+            max_files,
+            timeout_per_file,
+            rules,
+            format,
+            out,
+        } => {
+            cmd_triage_dir(
+                &dir,
+                recursive,
+                max_files,
+                timeout_per_file,
+                &rules,
+                &format,
+                out.as_deref(),
+            )?;
+        }
     }
 
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_ioc(file: &Path, rule_paths: &[PathBuf], limit: usize, json: bool) -> Result<(), String> {
+    let rules = futilewire_core::load_ioc_rule_files(rule_paths).map_err(|e| e.to_string())?;
+    let index =
+        index_capture(file, &ReassemblyConfig::default(), |_| {}).map_err(|e| e.to_string())?;
+    let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+    let artifacts = extract_artifacts(&index, &txns, 32 * 1024 * 1024);
+    let tls_summary = analyze_tls_summary(&index);
+    let dns_deep = analyze_dns_deep(&index, &txns);
+    let mut report = futilewire_core::match_ioc_rules_cancellable(
+        &rules,
+        &index,
+        &txns,
+        &artifacts,
+        &tls_summary,
+        Some(&dns_deep),
+        None,
+    );
+    let display_truncated = report.truncated || report.matches.len() > limit;
+    report.matches.truncate(limit);
+    report.truncated = display_truncated;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "离线规则与 IOC 匹配（接口 A）：加载规则文件 {} 个（IOC {} / EVE {} / Sigma {}） | 总命中 {} 条（显示 {} 条）{}",
+        report.loaded_files.len(),
+        report.total_ioc_entries,
+        report.total_eve_alerts,
+        report.total_sigma_rules,
+        report.total_matches,
+        report.matches.len(),
+        if report.truncated { " [已截断]" } else { "" }
+    );
+    if !report.matched_endpoints.is_empty() {
+        println!(
+            "  关联端点 ({})：{}",
+            report.matched_endpoints.len(),
+            report
+                .matched_endpoints
+                .iter()
+                .take(20)
+                .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !report.matched_artifact_sha256s.is_empty() {
+        println!(
+            "  关联提取产物 SHA-256 ({})：{}",
+            report.matched_artifact_sha256s.len(),
+            report
+                .matched_artifact_sha256s
+                .iter()
+                .take(10)
+                .map(|s| &s[..s.len().min(16)])
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    for m in &report.matches {
+        let loc = match (m.frame_number, m.stream_id) {
+            (Some(f), Some(s)) => format!("帧 #{f} / 流 #{s}"),
+            (Some(f), None) => format!("帧 #{f}"),
+            (None, Some(s)) => format!("流 #{s}"),
+            (None, None) => "-".to_string(),
+        };
+        println!(
+            "  [{} | {} | {}] {} ({loc}) | {}",
+            m.severity.label(),
+            m.kind.label(),
+            m.target.label(),
+            futilewire_core::sanitize_terminal_inline(&m.title),
+            futilewire_core::sanitize_terminal_inline(&m.detail)
+        );
+    }
+    for w in &report.warnings {
+        println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_handoff(
+    file: &Path,
+    out_dir: &Path,
+    rule_paths: &[PathBuf],
+    redact: bool,
+    json: bool,
+) -> Result<(), String> {
+    if futilewire_core::extract::try_is_inside_capture_tree(file, out_dir)
+        .map_err(|e| format!("无法校验交接目录边界（安全拒绝）：{e}"))?
+    {
+        return Err(
+            "交接包目录不能位于原抓包文件所在目录或其子目录内（禁止向抓包目录树写入文件）"
+                .to_string(),
+        );
+    }
+    let ioc_rules = if rule_paths.is_empty() {
+        None
+    } else {
+        Some(futilewire_core::load_ioc_rule_files(rule_paths).map_err(|e| e.to_string())?)
+    };
+    let index =
+        index_capture(file, &ReassemblyConfig::default(), |_| {}).map_err(|e| e.to_string())?;
+    let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+    let artifacts = extract_artifacts(&index, &txns, 32 * 1024 * 1024);
+    let clues = find_default_clues(&index, &txns, 300);
+    let web_findings = if txns.is_empty() {
+        Vec::new()
+    } else {
+        audit_http_transactions(&txns, 500)
+    };
+    let webshell_findings = if txns.is_empty() {
+        Vec::new()
+    } else {
+        analyze_webshells(&txns, &WebshellKeyConfig::default())
+    };
+    let tunnel_findings = analyze_proxy_tunnels(&index, &txns);
+    let sql_blinds = if txns.is_empty() {
+        Vec::new()
+    } else {
+        analyze_sql_blind(&index, &txns)
+    };
+    let dns_coverts = analyze_dns_covert(&index);
+    let icmp_coverts = analyze_icmp_covert(&index);
+    let intel = analyze_intel(
+        &index,
+        &txns,
+        &web_findings,
+        &webshell_findings,
+        &tunnel_findings,
+        &sql_blinds,
+        &dns_coverts,
+        &icmp_coverts,
+    );
+    let mut storyline = build_storyline(
+        file.display().to_string(),
+        &index,
+        &intel,
+        &web_findings,
+        &webshell_findings,
+        &tunnel_findings,
+        &sql_blinds,
+        &dns_coverts,
+        &icmp_coverts,
+        &artifacts,
+        &clues,
+    );
+    let ioc_report = if let Some(ref rules) = ioc_rules {
+        let tls_summary = analyze_tls_summary(&index);
+        let dns_deep = analyze_dns_deep(&index, &txns);
+        let rep = futilewire_core::match_ioc_rules_cancellable(
+            rules,
+            &index,
+            &txns,
+            &artifacts,
+            &tls_summary,
+            Some(&dns_deep),
+            None,
+        );
+        futilewire_core::extend_storyline_with_ioc(&mut storyline, &rep);
+        Some(rep)
+    } else {
+        None
+    };
+
+    let input = futilewire_core::HandoffInput {
+        capture_path: file,
+        index: &index,
+        artifacts: &artifacts,
+        storyline: Some(&storyline),
+        ioc_report: ioc_report.as_ref(),
+        quarantine_dir: None,
+        redact,
+        generated_at: None,
+    };
+    let report = futilewire_core::export_handoff_bundle_cancellable(&input, out_dir, None)
+        .map_err(|e| e.to_string())?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "已导出受控交接包（接口 B）：{}（文件 {} 个，导出产物 {} 个，跳过 {} 个{}）",
+            report.out_dir.display(),
+            report.files.len(),
+            report.exported_artifacts,
+            report.skipped_artifacts,
+            if report.redacted {
+                format!("，已脱敏 {} 处", report.redaction_count)
+            } else {
+                String::new()
+            }
+        );
+        println!("  清单：{}", report.manifest_path.display());
+        println!("  校验：{}", report.sha256sums_path.display());
+        for w in &report.warnings {
+            println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_triage_dir(
+    dir: &Path,
+    recursive: bool,
+    max_files: usize,
+    timeout_per_file: u64,
+    rule_paths: &[PathBuf],
+    format: &str,
+    out: Option<&Path>,
+) -> Result<(), String> {
+    if let Some(out_path) = out {
+        futilewire_core::validate_triage_dir_output_path(dir, out_path)
+            .map_err(|e| e.to_string())?;
+    }
+    let ioc_rules = if rule_paths.is_empty() {
+        None
+    } else {
+        Some(futilewire_core::load_ioc_rule_files(rule_paths).map_err(|e| e.to_string())?)
+    };
+    let opts = futilewire_core::TriageDirOptions {
+        recursive,
+        max_files,
+        timeout_per_file_secs: timeout_per_file,
+    };
+    let report =
+        futilewire_core::triage_directory_cancellable(dir, &opts, ioc_rules.as_ref(), None)
+            .map_err(|e| e.to_string())?;
+    let rendered = match format {
+        "json" => serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?,
+        "md" => futilewire_core::render_triage_dir_markdown(&report),
+        _ => futilewire_core::render_triage_dir_text(&report),
+    };
+    if let Some(out_path) = out {
+        futilewire_core::write_triage_dir_output(dir, out_path, format!("{rendered}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        println!("已写入批量分诊报告：{}", out_path.display());
+    } else {
+        println!("{rendered}");
+    }
     Ok(())
 }
 
