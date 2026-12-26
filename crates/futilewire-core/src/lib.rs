@@ -1,5 +1,6 @@
 //! Headless pure-Rust offline packet indexing, reassembly, and filtering core.
 
+pub mod auth_lateral;
 pub mod bluetooth;
 pub mod ctf;
 pub mod decode;
@@ -9,6 +10,7 @@ pub mod extract;
 pub mod filter;
 pub mod http;
 pub mod intel;
+pub mod lan_anomaly;
 pub mod model;
 pub mod preview;
 pub mod protocols;
@@ -22,6 +24,12 @@ pub mod webshell;
 pub mod wifi;
 pub mod yara_scan;
 
+pub use auth_lateral::{
+    AuthEvent, AuthGroup, AuthLateralReport, AuthOutcome, JwtSafeClaims, LATERAL_PORTS,
+    LateralMovementHint, MAX_AUTH_EVENTS, MAX_AUTH_GROUPS, MAX_AUTH_HEADER_BYTES,
+    MAX_CLAIM_STR_LEN, MAX_JWT_PART_BYTES, MAX_LATERAL_PORTS_PER_HINT, MAX_LATERAL_TARGETS,
+    MAX_STREAM_SCAN_BYTES, MAX_USERNAME_LEN, analyze_auth_lateral,
+};
 pub use bluetooth::{
     BtAdvReport, BtAttHandleSummary, BtDevice, BtHidReport, BtObexFile, BtReport, BtRfcommChannel,
     MAX_BT_ADV_REPORTS, MAX_BT_ATT_HANDLES, MAX_BT_ATT_STREAM_BYTES, MAX_BT_DEVICES,
@@ -72,7 +80,12 @@ pub use intel::{
     MAX_STORYLINE_CLUES, MAX_STORYLINE_EVENTS, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS,
     PortMismatchFinding, RareSniFinding, ScanFinding, StorylineEvent, StorylineReport,
     StorylineStage, analyze_intel, analyze_intel_cancellable, build_storyline,
-    render_storyline_markdown,
+    extend_storyline_with_m4, render_storyline_markdown,
+};
+pub use lan_anomaly::{
+    ArpAnomalyEntry, DhcpServerEntry, GRATUITOUS_ARP_FLOOD_THRESHOLD, IcmpRedirectEntry,
+    LanAnomalyReport, MAX_ARP_IPS, MAX_DHCP_SERVERS, MAX_ICMP_REDIRECTS, MAX_MACS_PER_IP,
+    analyze_lan_anomalies,
 };
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,

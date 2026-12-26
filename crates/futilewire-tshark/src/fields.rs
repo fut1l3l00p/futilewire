@@ -62,6 +62,16 @@ pub const FIELD_FALLBACKS: &[(&str, &[&str])] = &[
     ("bt_att_handle", &["btatt.handle"]),
     ("bt_att_value", &["btatt.value"]),
     ("smb_filename", &["smb2.filename", "smb.file"]),
+    ("ntlm_username", &["ntlmssp.auth.username"]),
+    ("ntlm_domain", &["ntlmssp.auth.domain"]),
+    ("krb_cname", &["kerberos.CNameString"]),
+    ("krb_realm", &["kerberos.realm"]),
+    ("krb_error_code", &["kerberos.error_code"]),
+    ("smb2_cmd", &["smb2.cmd"]),
+    ("smb2_filename", &["smb2.filename"]),
+    ("smb2_tree", &["smb2.tree"]),
+    ("smb2_nt_status", &["smb2.nt_status"]),
+    ("quic_version", &["quic.version"]),
 ];
 
 const MAX_FIELD_CACHE_ENTRIES: usize = 16;

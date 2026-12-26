@@ -3,20 +3,21 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, EvidenceBundleOptions,
-    EvidenceInput, ExtractedArtifact, FilterError, IntelReport, MAX_TUNNEL_FINDINGS,
-    MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary,
-    WebshellKeyConfig, WifiReport, YaraMatch, analyze_bluetooth, analyze_dns_covert,
-    analyze_icmp_covert, analyze_intel, analyze_proxy_tunnels, analyze_sql_blind,
+    AuthLateralReport, BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp,
+    EvidenceBundleOptions, EvidenceInput, ExtractedArtifact, FilterError, IntelReport,
+    LanAnomalyReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
+    MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary, WebshellKeyConfig, WifiReport, YaraMatch,
+    analyze_auth_lateral, analyze_bluetooth, analyze_dns_covert, analyze_icmp_covert,
+    analyze_intel, analyze_lan_anomalies, analyze_proxy_tunnels, analyze_sql_blind,
     analyze_tls_summary, analyze_usb_hid, analyze_webshells, analyze_webshells_with_extra_keys,
     analyze_wifi, audit_http_transactions, auto_decode, build_storyline, compile_yara_rules,
     export_artifact, export_evidence_bundle, export_subpcap_by_indices, export_subpcap_by_ranges,
-    extract_artifacts, extract_candidate_keys_from_artifacts, extract_http_transactions,
-    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_webshell_key_file,
-    load_yara_rules_file, parse_frame_ranges, render_hc22000, render_storyline_markdown,
-    run_decode_chain, scan_bytes_with_compiled, search_clues,
+    extend_storyline_with_m4, extract_artifacts, extract_candidate_keys_from_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    load_webshell_key_file, load_yara_rules_file, parse_frame_ranges, render_hc22000,
+    render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
-use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError};
+use futilewire_tshark::{LateralEnrichReport, TlsDecryptReport, TsharkBridge, TsharkError};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -291,6 +292,31 @@ enum Commands {
         #[arg(long)]
         redact: bool,
         /// 以 JSON 格式输出导出摘要
+        #[arg(long)]
+        json: bool,
+    },
+    /// 认证事件提取、登录爆破/疑失陷聚合与内网横向移动线索（严禁存储口令/令牌/哈希）
+    Auth {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 当本机 tshark 可用时追加 NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据增强
+        #[arg(long)]
+        tshark_enrich: bool,
+        /// 每类最多输出条数
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 纯 Rust L2–L3 内网异常检测（ARP 欺骗/网关变更、Rogue DHCP、ICMP Redirect）
+    Lan {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 每类最多输出条数
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// 以 JSON 格式输出
         #[arg(long)]
         json: bool,
     },
@@ -2381,7 +2407,9 @@ fn run() -> Result<(), String> {
                 &icmp_coverts,
             );
             let tls_summary = analyze_tls_summary(&index);
-            let storyline = build_storyline(
+            let auth_report = analyze_auth_lateral(&index, &txns, None);
+            let lan_report = analyze_lan_anomalies(&index, None);
+            let mut storyline = build_storyline(
                 file.display().to_string(),
                 &index,
                 &intel,
@@ -2394,6 +2422,7 @@ fn run() -> Result<(), String> {
                 &artifacts,
                 &clues,
             );
+            extend_storyline_with_m4(&mut storyline, &auth_report, &lan_report);
             let input = EvidenceInput {
                 capture_path: &file,
                 index: &index,
@@ -2406,6 +2435,8 @@ fn run() -> Result<(), String> {
                 tunnel_findings: &tunnel_findings,
                 artifacts: &artifacts,
                 tls_summary: &tls_summary,
+                auth_lateral: Some(&auth_report),
+                lan_anomaly: Some(&lan_report),
                 diagnostics: &diagnostics,
             };
             let opts = EvidenceBundleOptions {
@@ -2430,6 +2461,194 @@ fn run() -> Result<(), String> {
                 );
                 for f in &report.files {
                     println!("  - {}", futilewire_core::sanitize_terminal_inline(f));
+                }
+            }
+        }
+        Commands::Auth {
+            file,
+            tshark_enrich,
+            limit,
+            json,
+        } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let mut report: AuthLateralReport = analyze_auth_lateral(&index, &txns, None);
+            let display_truncated = report.events_truncated
+                || report.groups_truncated
+                || report.lateral_truncated
+                || report.events.len() > limit
+                || report.groups.len() > limit
+                || report.lateral_hints.len() > limit;
+            report.events.truncate(limit);
+            report.groups.truncate(limit);
+            report.lateral_hints.truncate(limit);
+
+            let enrich_report: Option<LateralEnrichReport> = if tshark_enrich {
+                let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                Some(bridge.enrich_lateral_metadata(&file, limit, None)?)
+            } else {
+                None
+            };
+            let display_truncated =
+                display_truncated || enrich_report.as_ref().is_some_and(|r| r.truncated);
+
+            if json {
+                #[derive(Serialize)]
+                struct AuthCliOutput<'a> {
+                    file: String,
+                    limit: usize,
+                    truncated: bool,
+                    report: &'a AuthLateralReport,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    tshark_enrich: Option<&'a LateralEnrichReport>,
+                }
+                let out = AuthCliOutput {
+                    file: file.display().to_string(),
+                    limit,
+                    truncated: display_truncated,
+                    report: &report,
+                    tshark_enrich: enrich_report.as_ref(),
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                let brute = report
+                    .groups
+                    .iter()
+                    .filter(|g| g.is_bruteforce || g.compromised_suspected)
+                    .count();
+                println!(
+                    "认证分析：事件={} | 聚合组={}（爆破/疑失陷 {}） | 横向线索={}",
+                    report.total_events,
+                    report.total_groups,
+                    brute,
+                    report.lateral_hints.len()
+                );
+                for g in &report.groups {
+                    let flag = if g.compromised_suspected {
+                        " [疑失陷]"
+                    } else if g.is_bruteforce {
+                        " [爆破]"
+                    } else {
+                        ""
+                    };
+                    println!(
+                        "  [{}] {} -> {}:{} user={} | 尝试={} 失败={} 成功={}{flag}",
+                        futilewire_core::sanitize_terminal_inline(&g.protocol),
+                        futilewire_core::sanitize_terminal_inline(&g.src_ip),
+                        futilewire_core::sanitize_terminal_inline(&g.dst_ip),
+                        g.dst_port,
+                        futilewire_core::sanitize_terminal_inline(&g.username),
+                        g.attempts,
+                        g.failures,
+                        g.successes
+                    );
+                }
+                for h in &report.lateral_hints {
+                    println!(
+                        "  [横向] {} -> {} 台内网主机 端口={:?}",
+                        futilewire_core::sanitize_terminal_inline(&h.src_ip),
+                        h.distinct_target_count,
+                        h.ports
+                    );
+                }
+                if let Some(ref er) = enrich_report {
+                    println!(
+                        "  [tshark] 可用={} NTLM={} Kerberos={} SMB2={} HTTP2/QUIC={}",
+                        er.tshark_available,
+                        er.ntlm_rows.len(),
+                        er.kerberos_rows.len(),
+                        er.smb2_rows.len(),
+                        er.http2_quic_rows.len()
+                    );
+                    for w in &er.warnings {
+                        println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
+                    }
+                }
+                for n in &report.notes {
+                    println!("  [说明] {}", futilewire_core::sanitize_terminal_inline(n));
+                }
+            }
+        }
+        Commands::Lan { file, limit, json } => {
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let mut report: LanAnomalyReport = analyze_lan_anomalies(&index, None);
+            let display_truncated = report.truncated
+                || report.arp_anomalies.len() > limit
+                || report.dhcp_servers.len() > limit
+                || report.icmp_redirects.len() > limit;
+            report.arp_anomalies.truncate(limit);
+            report.dhcp_servers.truncate(limit);
+            report.icmp_redirects.truncate(limit);
+
+            if json {
+                #[derive(Serialize)]
+                struct LanCliOutput<'a> {
+                    file: String,
+                    limit: usize,
+                    truncated: bool,
+                    report: &'a LanAnomalyReport,
+                }
+                let out = LanCliOutput {
+                    file: file.display().to_string(),
+                    limit,
+                    truncated: display_truncated,
+                    report: &report,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "内网 L2–L3 异常：ARP异常={}（跟踪IP {}） | DHCP服务器={}（伪造预警={}） | ICMP重定向={}",
+                    report.arp_spoof_count,
+                    report.arp_ips_tracked,
+                    report.dhcp_servers.len(),
+                    report.rogue_dhcp_suspected,
+                    report.icmp_redirects.len()
+                );
+                for a in &report.arp_anomalies {
+                    println!(
+                        "  [ARP] {}{} MAC=[{}] 变更={} 无故={} 帧=#{}-#{}",
+                        futilewire_core::sanitize_terminal_inline(&a.ip),
+                        if a.is_gateway_hint { " (网关)" } else { "" },
+                        futilewire_core::sanitize_terminal_inline(&a.macs.join(", ")),
+                        a.mac_changes,
+                        a.gratuitous_count,
+                        a.first_frame,
+                        a.last_frame
+                    );
+                }
+                for d in &report.dhcp_servers {
+                    println!(
+                        "  [DHCP] {} ({}) OFFER={} ACK={} 网关=[{}]",
+                        futilewire_core::sanitize_terminal_inline(&d.server_ip),
+                        futilewire_core::sanitize_terminal_inline(&d.server_mac),
+                        d.offer_count,
+                        d.ack_count,
+                        futilewire_core::sanitize_terminal_inline(&d.router_ips.join(", "))
+                    );
+                }
+                for r in &report.icmp_redirects {
+                    println!(
+                        "  [ICMP Redirect] code={} {} -> {} 网关={} 内层={} 次数={}",
+                        r.code,
+                        futilewire_core::sanitize_terminal_inline(&r.src_ip),
+                        futilewire_core::sanitize_terminal_inline(&r.dst_ip),
+                        futilewire_core::sanitize_terminal_inline(&r.gateway_ip),
+                        futilewire_core::sanitize_terminal_inline(
+                            r.inner_dst_ip.as_deref().unwrap_or("—")
+                        ),
+                        r.count
+                    );
+                }
+                for n in &report.notes {
+                    println!("  [说明] {}", futilewire_core::sanitize_terminal_inline(n));
                 }
             }
         }

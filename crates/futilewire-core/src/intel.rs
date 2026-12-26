@@ -2137,6 +2137,315 @@ pub fn build_storyline(
     }
 }
 
+/// Extend an existing [`StorylineReport`] with M4 authentication/brute-force,
+/// lateral movement, and L2–L3 LAN anomaly events mapped to MITRE ATT&CK.
+///
+/// Keeps [`build_storyline`] signature 100% backward-compatible.
+pub fn extend_storyline_with_m4(
+    storyline: &mut StorylineReport,
+    auth_report: &crate::auth_lateral::AuthLateralReport,
+    lan_report: &crate::lan_anomaly::LanAnomalyReport,
+) {
+    let mut added = 0usize;
+    let mut brute_count = 0usize;
+    let mut lateral_count = 0usize;
+    let mut lan_count = 0usize;
+
+    for g in &auth_report.groups {
+        if !g.is_bruteforce && !g.compromised_suspected {
+            continue;
+        }
+        brute_count += 1;
+        let user_label = if g.username.is_empty() {
+            "(未知用户)"
+        } else {
+            &g.username
+        };
+        let mut mappings = vec![AttackMapping {
+            tactic: "凭证访问 (Credential Access)".to_string(),
+            tactic_id: "TA0006".to_string(),
+            technique_id: "T1110".to_string(),
+            technique_name: "暴力破解 (Brute Force)".to_string(),
+            confidence: if g.failures >= 10 { "高" } else { "中" }.to_string(),
+            evidence: format!(
+                "{} 登录 {} 次（失败 {} / 成功 {}）",
+                g.protocol, g.attempts, g.failures, g.successes
+            ),
+        }];
+        let sev = if g.compromised_suspected {
+            mappings.push(AttackMapping {
+                tactic: "横向移动 (Lateral Movement)".to_string(),
+                tactic_id: "TA0008".to_string(),
+                technique_id: "T1021".to_string(),
+                technique_name: "远程服务 (Remote Services)".to_string(),
+                confidence: "高".to_string(),
+                evidence: format!("{} 爆破后出现成功登录：{user_label}", g.protocol),
+            });
+            mappings.push(AttackMapping {
+                tactic: "初始访问 (Initial Access)".to_string(),
+                tactic_id: "TA0001".to_string(),
+                technique_id: "T1078".to_string(),
+                technique_name: "有效账户 (Valid Accounts)".to_string(),
+                confidence: "高".to_string(),
+                evidence: format!("失败 {} 次后成功登录：{user_label}", g.failures),
+            });
+            Severity::Critical
+        } else {
+            Severity::High
+        };
+        let title = if g.compromised_suspected {
+            format!(
+                "{} 爆破疑似失陷：{}:{} ({user_label})",
+                g.protocol, g.dst_ip, g.dst_port
+            )
+        } else {
+            format!(
+                "{} 认证爆破：{}:{} ({user_label})",
+                g.protocol, g.dst_ip, g.dst_port
+            )
+        };
+        storyline.events.push(StorylineEvent {
+            id: 0,
+            stage: if g.compromised_suspected {
+                StorylineStage::Execution
+            } else {
+                StorylineStage::InitialAccess
+            },
+            severity: sev,
+            title,
+            detail: format!(
+                "来源={} 尝试={} 失败={} 成功={} 帧=#{}-#{}",
+                g.src_ip, g.attempts, g.failures, g.successes, g.first_frame, g.last_frame
+            ),
+            src_ip: Some(g.src_ip.clone()),
+            dst_ip: Some(g.dst_ip.clone()),
+            stream_id: None,
+            frame_number: Some(g.first_frame),
+            ts_rel_ms: None,
+            source_module: "auth_lateral".to_string(),
+            attack_mappings: mappings,
+        });
+        added += 1;
+    }
+
+    for hint in &auth_report.lateral_hints {
+        lateral_count += 1;
+        let ports_str = hint
+            .ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        storyline.events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::Execution,
+            severity: if hint.distinct_target_count >= 5 {
+                Severity::High
+            } else {
+                Severity::Medium
+            },
+            title: format!(
+                "内网横向移动线索：{} -> {} 台主机",
+                hint.src_ip, hint.distinct_target_count
+            ),
+            detail: format!(
+                "端口=[{ports_str}] 目标样本={}",
+                hint.targets
+                    .iter()
+                    .take(5)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            src_ip: Some(hint.src_ip.clone()),
+            dst_ip: hint.targets.first().cloned(),
+            stream_id: None,
+            frame_number: Some(hint.first_frame),
+            ts_rel_ms: None,
+            source_module: "auth_lateral".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "横向移动 (Lateral Movement)".to_string(),
+                tactic_id: "TA0008".to_string(),
+                technique_id: "T1021".to_string(),
+                technique_name: "远程服务 (Remote Services)".to_string(),
+                confidence: if hint.distinct_target_count >= 5 {
+                    "高"
+                } else {
+                    "中"
+                }
+                .to_string(),
+                evidence: format!(
+                    "同一内网源触达 {} 个私网目标管理/数据库/SMB 端口",
+                    hint.distinct_target_count
+                ),
+            }],
+        });
+        added += 1;
+    }
+
+    for arp in &lan_report.arp_anomalies {
+        if !arp.is_spoof_suspected {
+            continue;
+        }
+        lan_count += 1;
+        let gw_note = if arp.is_gateway_hint {
+            "（网关）"
+        } else {
+            ""
+        };
+        storyline.events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::C2,
+            severity: if arp.is_gateway_hint {
+                Severity::High
+            } else {
+                Severity::Medium
+            },
+            title: format!("ARP 欺骗/MAC 变更{gw_note}：{}", arp.ip),
+            detail: format!(
+                "MAC=[{}] 变更次数={} 无故ARP={}",
+                arp.macs.join(", "),
+                arp.mac_changes,
+                arp.gratuitous_count
+            ),
+            src_ip: Some(arp.ip.clone()),
+            dst_ip: None,
+            stream_id: None,
+            frame_number: Some(arp.first_frame),
+            ts_rel_ms: None,
+            source_module: "lan_anomaly".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "凭证访问 (Credential Access)".to_string(),
+                tactic_id: "TA0006".to_string(),
+                technique_id: "T1557.002".to_string(),
+                technique_name: "中间人：ARP 缓存投毒".to_string(),
+                confidence: if arp.is_gateway_hint && arp.mac_changes > 0 {
+                    "高"
+                } else {
+                    "中"
+                }
+                .to_string(),
+                evidence: format!(
+                    "IP {} 关联 {} 个 MAC，变更 {} 次，无故 ARP {} 次",
+                    arp.ip,
+                    arp.macs.len(),
+                    arp.mac_changes,
+                    arp.gratuitous_count
+                ),
+            }],
+        });
+        added += 1;
+    }
+
+    if lan_report.rogue_dhcp_suspected {
+        lan_count += 1;
+        let first_frame = lan_report
+            .dhcp_servers
+            .iter()
+            .map(|s| s.first_frame)
+            .min()
+            .unwrap_or(1);
+        let desc = lan_report
+            .dhcp_servers
+            .iter()
+            .map(|s| format!("{} ({})", s.server_ip, s.server_mac))
+            .collect::<Vec<_>>()
+            .join(", ");
+        storyline.events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::C2,
+            severity: Severity::High,
+            title: format!(
+                "疑似伪造 DHCP 服务器（发现 {} 台）",
+                lan_report.dhcp_servers.len()
+            ),
+            detail: format!("响应服务器：[{desc}]"),
+            src_ip: lan_report.dhcp_servers.first().map(|s| s.server_ip.clone()),
+            dst_ip: None,
+            stream_id: None,
+            frame_number: Some(first_frame),
+            ts_rel_ms: None,
+            source_module: "lan_anomaly".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "凭证访问 (Credential Access)".to_string(),
+                tactic_id: "TA0006".to_string(),
+                technique_id: "T1557".to_string(),
+                technique_name: "中间人攻击 (Rogue DHCP)".to_string(),
+                confidence: "中".to_string(),
+                evidence: format!(
+                    "检测到 {} 台不同 DHCPv4 服务器下发 OFFER/ACK",
+                    lan_report.dhcp_servers.len()
+                ),
+            }],
+        });
+        added += 1;
+    }
+
+    for redir in &lan_report.icmp_redirects {
+        lan_count += 1;
+        storyline.events.push(StorylineEvent {
+            id: 0,
+            stage: StorylineStage::C2,
+            severity: Severity::Medium,
+            title: format!(
+                "ICMP Redirect（code={}）：{} -> 网关 {}",
+                redir.code, redir.src_ip, redir.gateway_ip
+            ),
+            detail: format!(
+                "目标={} 内层目标={} 次数={}",
+                redir.dst_ip,
+                redir.inner_dst_ip.as_deref().unwrap_or("—"),
+                redir.count
+            ),
+            src_ip: Some(redir.src_ip.clone()),
+            dst_ip: Some(redir.dst_ip.clone()),
+            stream_id: None,
+            frame_number: Some(redir.first_frame),
+            ts_rel_ms: None,
+            source_module: "lan_anomaly".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "凭证访问 (Credential Access)".to_string(),
+                tactic_id: "TA0006".to_string(),
+                technique_id: "T1557".to_string(),
+                technique_name: "中间人攻击 (ICMP Redirect)".to_string(),
+                confidence: "中".to_string(),
+                evidence: format!(
+                    "ICMP Type 5 code {} 重定向至网关 {}（{} 次）",
+                    redir.code, redir.gateway_ip, redir.count
+                ),
+            }],
+        });
+        added += 1;
+    }
+
+    if added == 0 {
+        return;
+    }
+
+    storyline.events.sort_by(|a, b| {
+        a.frame_number
+            .unwrap_or(u32::MAX)
+            .cmp(&b.frame_number.unwrap_or(u32::MAX))
+            .then_with(|| a.stage.cmp(&b.stage))
+            .then_with(|| {
+                a.stream_id
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.stream_id.unwrap_or(u32::MAX))
+            })
+    });
+    storyline.total_events = storyline.total_events.saturating_add(added);
+    if storyline.events.len() > MAX_STORYLINE_EVENTS {
+        storyline.events.truncate(MAX_STORYLINE_EVENTS);
+        storyline.truncated = true;
+    }
+    for (i, ev) in storyline.events.iter_mut().enumerate() {
+        ev.id = i + 1;
+    }
+    storyline.summary.push_str(&format!(
+        " 附加 M4 事件 {added} 条（认证爆破/失陷 {brute_count}，横向移动 {lateral_count}，内网异常 {lan_count}）。"
+    ));
+}
+
 pub fn render_storyline_markdown(report: &StorylineReport) -> String {
     let mut out = String::new();
     out.push_str("# futilewire 离线攻击线报告\n\n");
@@ -3850,5 +4159,158 @@ mod tests {
         val.as_object_mut().unwrap().remove("attack_mappings");
         let parsed: StorylineEvent = serde_json::from_value(val).unwrap();
         assert!(parsed.attack_mappings.is_empty());
+    }
+
+    #[test]
+    fn extend_storyline_with_m4_maps_attack_techniques() {
+        use crate::auth_lateral::{AuthGroup, AuthLateralReport, LateralMovementHint};
+        use crate::lan_anomaly::{
+            ArpAnomalyEntry, DhcpServerEntry, IcmpRedirectEntry, LanAnomalyReport,
+        };
+
+        let mut sl = StorylineReport {
+            file: "m4.pcap".to_string(),
+            format: "Pcap".to_string(),
+            stats: CaptureStats::default(),
+            summary: "基础摘要。".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: Vec::new(),
+            total_events: 0,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let auth = AuthLateralReport {
+            groups: vec![AuthGroup {
+                src_ip: "10.0.0.2".to_string(),
+                dst_ip: "10.0.0.10".to_string(),
+                dst_port: 21,
+                protocol: "FTP".to_string(),
+                username: "admin".to_string(),
+                attempts: 6,
+                successes: 1,
+                failures: 5,
+                is_bruteforce: true,
+                compromised_suspected: true,
+                first_frame: 1,
+                last_frame: 6,
+            }],
+            lateral_hints: vec![LateralMovementHint {
+                src_ip: "10.0.0.2".to_string(),
+                distinct_target_count: 3,
+                targets: vec![
+                    "10.0.0.10".to_string(),
+                    "10.0.0.11".to_string(),
+                    "10.0.0.12".to_string(),
+                ],
+                ports: vec![22, 445],
+                first_frame: 7,
+                last_frame: 12,
+                targets_truncated: false,
+            }],
+            ..Default::default()
+        };
+        let lan = LanAnomalyReport {
+            arp_anomalies: vec![ArpAnomalyEntry {
+                ip: "10.0.0.1".to_string(),
+                macs: vec![
+                    "02:00:00:00:00:01".to_string(),
+                    "02:00:00:00:00:02".to_string(),
+                ],
+                mac_changes: 1,
+                gratuitous_count: 0,
+                is_gateway_hint: true,
+                is_spoof_suspected: true,
+                first_frame: 2,
+                last_frame: 3,
+            }],
+            dhcp_servers: vec![
+                DhcpServerEntry {
+                    server_ip: "10.0.0.1".to_string(),
+                    server_mac: "02:00:00:00:00:01".to_string(),
+                    offer_count: 1,
+                    ack_count: 1,
+                    router_ips: vec!["10.0.0.1".to_string()],
+                    dns_ips: Vec::new(),
+                    first_frame: 4,
+                    last_frame: 4,
+                },
+                DhcpServerEntry {
+                    server_ip: "10.0.0.250".to_string(),
+                    server_mac: "02:00:00:00:00:ff".to_string(),
+                    offer_count: 1,
+                    ack_count: 0,
+                    router_ips: vec!["10.0.0.250".to_string()],
+                    dns_ips: Vec::new(),
+                    first_frame: 5,
+                    last_frame: 5,
+                },
+            ],
+            rogue_dhcp_suspected: true,
+            icmp_redirects: vec![IcmpRedirectEntry {
+                src_ip: "10.0.0.250".to_string(),
+                dst_ip: "10.0.0.5".to_string(),
+                gateway_ip: "10.0.0.251".to_string(),
+                code: 1,
+                inner_dst_ip: Some("93.184.216.34".to_string()),
+                count: 2,
+                first_frame: 8,
+                last_frame: 9,
+            }],
+            ..Default::default()
+        };
+
+        extend_storyline_with_m4(&mut sl, &auth, &lan);
+        let has_tech = |tid: &str| {
+            sl.events
+                .iter()
+                .any(|e| e.attack_mappings.iter().any(|m| m.technique_id == tid))
+        };
+        assert!(has_tech("T1110"), "missing T1110");
+        assert!(has_tech("T1021"), "missing T1021");
+        assert!(has_tech("T1078"), "missing T1078");
+        assert!(has_tech("T1557.002"), "missing T1557.002");
+        assert!(has_tech("T1557"), "missing T1557");
+        let t1078 = sl
+            .events
+            .iter()
+            .flat_map(|e| e.attack_mappings.iter())
+            .find(|m| m.technique_id == "T1078")
+            .expect("T1078 mapping");
+        assert_eq!(t1078.tactic_id, "TA0001");
+        assert_eq!(sl.total_events, 5);
+        assert!(sl.summary.contains("M4"));
+
+        // Verify pre-existing truncated total_events is preserved (N-10)
+        let mut trunc_sl = sl.clone();
+        trunc_sl.events = (0..MAX_STORYLINE_EVENTS)
+            .map(|i| StorylineEvent {
+                id: i + 1,
+                stage: StorylineStage::InitialAccess,
+                severity: Severity::Low,
+                title: "ev".to_string(),
+                detail: String::new(),
+                src_ip: None,
+                dst_ip: None,
+                stream_id: None,
+                frame_number: Some(1),
+                ts_rel_ms: None,
+                source_module: "test".to_string(),
+                attack_mappings: Vec::new(),
+            })
+            .collect();
+        trunc_sl.total_events = MAX_STORYLINE_EVENTS + 42;
+        trunc_sl.truncated = true;
+        extend_storyline_with_m4(&mut trunc_sl, &auth, &lan);
+        assert_eq!(trunc_sl.total_events, MAX_STORYLINE_EVENTS + 47);
+        assert_eq!(trunc_sl.events.len(), MAX_STORYLINE_EVENTS);
+        assert!(trunc_sl.truncated);
     }
 }

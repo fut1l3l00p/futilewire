@@ -60,6 +60,354 @@ pub struct TlsDecryptReport {
     pub warnings: Vec<String>,
 }
 
+/// One NTLM metadata row (usernames/domains only; NEVER extracts hashes or NTResponse).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NtlmMetaRow {
+    pub frame_number: u32,
+    pub src: String,
+    pub dst: String,
+    pub username: String,
+    pub domain: String,
+}
+
+/// One Kerberos metadata row extracted via optional `tshark`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KerberosMetaRow {
+    pub frame_number: u32,
+    pub src: String,
+    pub dst: String,
+    pub cname: String,
+    pub realm: String,
+    pub error_code: String,
+}
+
+/// One SMB2/3 metadata row extracted via optional `tshark`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Smb2MetaRow {
+    pub frame_number: u32,
+    pub src: String,
+    pub dst: String,
+    pub cmd: String,
+    pub filename: String,
+    pub tree: String,
+    pub nt_status: String,
+}
+
+/// One HTTP/2 or QUIC metadata row extracted via optional `tshark`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Http2QuicMetaRow {
+    pub frame_number: u32,
+    pub proto: String,
+    pub src: String,
+    pub dst: String,
+    pub method_or_version: String,
+    pub host_or_sni: String,
+    pub path: String,
+    pub status: String,
+}
+
+/// Optional `tshark` M4 enrichment report (degrades gracefully when unavailable or fields missing).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LateralEnrichReport {
+    pub tshark_available: bool,
+    pub tshark_version: Option<String>,
+    pub ntlm_rows: Vec<NtlmMetaRow>,
+    pub kerberos_rows: Vec<KerberosMetaRow>,
+    pub smb2_rows: Vec<Smb2MetaRow>,
+    pub http2_quic_rows: Vec<Http2QuicMetaRow>,
+    pub truncated: bool,
+    pub warnings: Vec<String>,
+}
+
+fn col_opt(cols: &[&str], idx: Option<usize>) -> String {
+    idx.and_then(|i| cols.get(i))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn push_optional_field<'a>(
+    fields: &mut Vec<&'a str>,
+    warnings: &mut Vec<String>,
+    field: Option<&'a str>,
+    label: &str,
+) -> Option<usize> {
+    if let Some(f) = field {
+        let idx = fields.len();
+        fields.push(f);
+        Some(idx)
+    } else {
+        warnings.push(format!("当前 tshark 缺少 {label} 字段，已省略该可选列。"));
+        None
+    }
+}
+
+fn build_field_args<'a>(filter: &'a str, field_list: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "-Y",
+        filter,
+        "-T",
+        "fields",
+        "-E",
+        "separator=/t",
+        "-E",
+        "occurrence=f",
+    ];
+    for f in field_list {
+        args.push("-e");
+        args.push(f);
+    }
+    args
+}
+
+struct NtlmColSpec {
+    expected: usize,
+    domain: Option<usize>,
+}
+
+fn parse_ntlm_row_with_spec(
+    line: &str,
+    spec: &NtlmColSpec,
+) -> Result<Option<NtlmMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, username [+ optional domain]
+    if cols.len() != spec.expected {
+        return Err("NTLM 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let username = cols[5].trim().to_string();
+    let domain = col_opt(&cols, spec.domain);
+    if username.is_empty() && domain.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NtlmMetaRow {
+        frame_number,
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        username,
+        domain,
+    }))
+}
+
+#[cfg(test)]
+fn parse_ntlm_row(line: &str) -> Result<Option<NtlmMetaRow>, &'static str> {
+    parse_ntlm_row_with_spec(
+        line,
+        &NtlmColSpec {
+            expected: 7,
+            domain: Some(6),
+        },
+    )
+}
+
+struct KerberosColSpec {
+    expected: usize,
+    realm: Option<usize>,
+    error_code: Option<usize>,
+}
+
+fn parse_kerberos_row_with_spec(
+    line: &str,
+    spec: &KerberosColSpec,
+) -> Result<Option<KerberosMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, cname [+ optional realm, error_code]
+    if cols.len() != spec.expected {
+        return Err("Kerberos 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let cname = cols[5].trim().to_string();
+    let realm = col_opt(&cols, spec.realm);
+    let error_code = col_opt(&cols, spec.error_code);
+    if cname.is_empty() && realm.is_empty() && error_code.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(KerberosMetaRow {
+        frame_number,
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        cname,
+        realm,
+        error_code,
+    }))
+}
+
+#[cfg(test)]
+fn parse_kerberos_row(line: &str) -> Result<Option<KerberosMetaRow>, &'static str> {
+    parse_kerberos_row_with_spec(
+        line,
+        &KerberosColSpec {
+            expected: 8,
+            realm: Some(6),
+            error_code: Some(7),
+        },
+    )
+}
+
+struct Smb2ColSpec {
+    expected: usize,
+    filename: Option<usize>,
+    tree: Option<usize>,
+    nt_status: Option<usize>,
+}
+
+fn parse_smb2_row_with_spec(
+    line: &str,
+    spec: &Smb2ColSpec,
+) -> Result<Option<Smb2MetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, cmd [+ optional filename, tree, nt_status]
+    if cols.len() != spec.expected {
+        return Err("SMB2 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let cmd = cols[5].trim().to_string();
+    let filename = col_opt(&cols, spec.filename);
+    let tree = col_opt(&cols, spec.tree);
+    let nt_status = col_opt(&cols, spec.nt_status);
+    if cmd.is_empty() && filename.is_empty() && tree.is_empty() && nt_status.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Smb2MetaRow {
+        frame_number,
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        cmd,
+        filename,
+        tree,
+        nt_status,
+    }))
+}
+
+#[cfg(test)]
+fn parse_smb2_row(line: &str) -> Result<Option<Smb2MetaRow>, &'static str> {
+    parse_smb2_row_with_spec(
+        line,
+        &Smb2ColSpec {
+            expected: 9,
+            filename: Some(6),
+            tree: Some(7),
+            nt_status: Some(8),
+        },
+    )
+}
+
+struct Http2LateralColSpec {
+    expected: usize,
+    authority: Option<usize>,
+    path: Option<usize>,
+    status: Option<usize>,
+}
+
+fn parse_http2_lateral_row_with_spec(
+    line: &str,
+    spec: &Http2LateralColSpec,
+) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, method [+ optional authority, path, status]
+    if cols.len() != spec.expected {
+        return Err("HTTP/2 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let method = cols[5].trim().to_string();
+    let host = col_opt(&cols, spec.authority);
+    let path = col_opt(&cols, spec.path);
+    let status = col_opt(&cols, spec.status);
+    if method.is_empty() && host.is_empty() && path.is_empty() && status.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Http2QuicMetaRow {
+        frame_number,
+        proto: "HTTP/2".to_string(),
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        method_or_version: method,
+        host_or_sni: host,
+        path,
+        status,
+    }))
+}
+
+#[cfg(test)]
+fn parse_http2_lateral_row(line: &str) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    parse_http2_lateral_row_with_spec(
+        line,
+        &Http2LateralColSpec {
+            expected: 9,
+            authority: Some(6),
+            path: Some(7),
+            status: Some(8),
+        },
+    )
+}
+
+struct QuicLateralColSpec {
+    expected: usize,
+    sni: Option<usize>,
+}
+
+fn parse_quic_lateral_row_with_spec(
+    line: &str,
+    spec: &QuicLateralColSpec,
+) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, quic.version [+ optional sni]
+    if cols.len() != spec.expected {
+        return Err("QUIC 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let version = cols[5].trim().to_string();
+    let sni = col_opt(&cols, spec.sni);
+    if version.is_empty() && sni.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Http2QuicMetaRow {
+        frame_number,
+        proto: "QUIC".to_string(),
+        src: pick_non_empty(cols[1], cols[2]),
+        dst: pick_non_empty(cols[3], cols[4]),
+        method_or_version: version,
+        host_or_sni: sni,
+        path: String::new(),
+        status: String::new(),
+    }))
+}
+
+#[cfg(test)]
+fn parse_quic_lateral_row(line: &str) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    parse_quic_lateral_row_with_spec(
+        line,
+        &QuicLateralColSpec {
+            expected: 7,
+            sni: Some(6),
+        },
+    )
+}
+
 #[derive(Debug)]
 struct PrivateTempDir(std::path::PathBuf);
 
@@ -1588,6 +1936,348 @@ impl TsharkBridge {
 
         Ok(report)
     }
+
+    /// Optional `tshark` metadata enrichment for NTLM (username/domain only — never hashes),
+    /// Kerberos, SMB2/3, HTTP/2, and QUIC. Gracefully degrades when `tshark` is unavailable or
+    /// specific fields are absent across tshark 3.4..5.0.
+    pub fn enrich_lateral_metadata(
+        &self,
+        capture: &Path,
+        limit: usize,
+        timeout_secs: Option<u64>,
+    ) -> Result<LateralEnrichReport, String> {
+        let mut report = LateralEnrichReport::default();
+        if !self.is_available() {
+            report.warnings.push(
+                "未检测到可用 tshark，已跳过 NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据增强。"
+                    .to_string(),
+            );
+            return Ok(report);
+        }
+        let info = match &self.status {
+            TsharkStatus::Available(i) => i,
+            _ => return Ok(report),
+        };
+        report.tshark_available = true;
+        report.tshark_version = Some(format!(
+            "{}.{}.{}",
+            info.version.major, info.version.minor, info.version.patch
+        ));
+        if limit == 0 {
+            return Ok(report);
+        }
+        let timeout = timeout_secs
+            .filter(|&s| s > 0)
+            .map(|s| Duration::from_secs(s.min(600)))
+            .or_else(|| self.effective_timeout(DEFAULT_FILTER_TIMEOUT));
+
+        // 1) NTLM (NEVER request hashes / NTResponse!)
+        if let Some(ntlm_user) = self.resolve_field("ntlm_username") {
+            let mut fields = vec![
+                "frame.number",
+                "ip.src",
+                "ipv6.src",
+                "ip.dst",
+                "ipv6.dst",
+                ntlm_user,
+            ];
+            let domain = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("ntlm_domain"),
+                "ntlmssp.auth.domain",
+            );
+            let spec = NtlmColSpec {
+                expected: fields.len(),
+                domain,
+            };
+            let args = build_field_args(ntlm_user, &fields);
+            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
+                Ok((stdout, trunc)) => {
+                    report.truncated |= trunc;
+                    let mut skipped = 0usize;
+                    for line in stdout.lines() {
+                        if report.ntlm_rows.len() >= limit {
+                            report.truncated = true;
+                            break;
+                        }
+                        match parse_ntlm_row_with_spec(line, &spec) {
+                            Ok(Some(row)) => report.ntlm_rows.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                    if skipped > 0 {
+                        report.warnings.push(format!(
+                            "NTLM 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ));
+                    }
+                }
+                Err(e) => report.warnings.push(format!("NTLM 元数据提取失败：{e}")),
+            }
+        } else {
+            report
+                .warnings
+                .push("当前 tshark 缺少 ntlmssp.auth.username 字段，跳过 NTLM 增强。".to_string());
+        }
+
+        // 2) Kerberos
+        if let Some(krb_cname) = self.resolve_field("krb_cname") {
+            let krb_err = self.resolve_field("krb_error_code");
+            let mut fields = vec![
+                "frame.number",
+                "ip.src",
+                "ipv6.src",
+                "ip.dst",
+                "ipv6.dst",
+                krb_cname,
+            ];
+            let realm = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("krb_realm"),
+                "kerberos.realm",
+            );
+            let error_code = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                krb_err,
+                "kerberos.error_code",
+            );
+            let spec = KerberosColSpec {
+                expected: fields.len(),
+                realm,
+                error_code,
+            };
+            let filter = match krb_err {
+                Some(err) => format!("{krb_cname} || {err}"),
+                None => krb_cname.to_string(),
+            };
+            let args = build_field_args(filter.as_str(), &fields);
+            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
+                Ok((stdout, trunc)) => {
+                    report.truncated |= trunc;
+                    let mut skipped = 0usize;
+                    for line in stdout.lines() {
+                        if report.kerberos_rows.len() >= limit {
+                            report.truncated = true;
+                            break;
+                        }
+                        match parse_kerberos_row_with_spec(line, &spec) {
+                            Ok(Some(row)) => report.kerberos_rows.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                    if skipped > 0 {
+                        report.warnings.push(format!(
+                            "Kerberos 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ));
+                    }
+                }
+                Err(e) => report
+                    .warnings
+                    .push(format!("Kerberos 元数据提取失败：{e}")),
+            }
+        } else {
+            report.warnings.push(
+                "当前 tshark 缺少 kerberos.CNameString 字段，跳过 Kerberos 增强。".to_string(),
+            );
+        }
+
+        // 3) SMB2/3
+        if let Some(smb2_cmd) = self.resolve_field("smb2_cmd") {
+            let mut fields = vec![
+                "frame.number",
+                "ip.src",
+                "ipv6.src",
+                "ip.dst",
+                "ipv6.dst",
+                smb2_cmd,
+            ];
+            let filename = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("smb2_filename"),
+                "smb2.filename",
+            );
+            let tree = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("smb2_tree"),
+                "smb2.tree",
+            );
+            let nt_status = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("smb2_nt_status"),
+                "smb2.nt_status",
+            );
+            let spec = Smb2ColSpec {
+                expected: fields.len(),
+                filename,
+                tree,
+                nt_status,
+            };
+            let args = build_field_args(smb2_cmd, &fields);
+            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
+                Ok((stdout, trunc)) => {
+                    report.truncated |= trunc;
+                    let mut skipped = 0usize;
+                    for line in stdout.lines() {
+                        if report.smb2_rows.len() >= limit {
+                            report.truncated = true;
+                            break;
+                        }
+                        match parse_smb2_row_with_spec(line, &spec) {
+                            Ok(Some(row)) => report.smb2_rows.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                    if skipped > 0 {
+                        report.warnings.push(format!(
+                            "SMB2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ));
+                    }
+                }
+                Err(e) => report.warnings.push(format!("SMB2 元数据提取失败：{e}")),
+            }
+        } else {
+            report
+                .warnings
+                .push("当前 tshark 缺少 smb2.cmd 字段，跳过 SMB2/3 增强。".to_string());
+        }
+
+        // 4) HTTP/2
+        if let Some(h2_method) = self.resolve_field("http2_method") {
+            let h2_status = self.resolve_field("http2_status");
+            let mut fields = vec![
+                "frame.number",
+                "ip.src",
+                "ipv6.src",
+                "ip.dst",
+                "ipv6.dst",
+                h2_method,
+            ];
+            let authority = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("http2_authority"),
+                "http2.headers.authority",
+            );
+            let path = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                self.resolve_field("http2_path"),
+                "http2.headers.path",
+            );
+            let status = push_optional_field(
+                &mut fields,
+                &mut report.warnings,
+                h2_status,
+                "http2.headers.status",
+            );
+            let spec = Http2LateralColSpec {
+                expected: fields.len(),
+                authority,
+                path,
+                status,
+            };
+            let filter = match h2_status {
+                Some(st) => format!("{h2_method} || {st}"),
+                None => h2_method.to_string(),
+            };
+            let args = build_field_args(filter.as_str(), &fields);
+            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
+                Ok((stdout, trunc)) => {
+                    report.truncated |= trunc;
+                    let mut skipped = 0usize;
+                    for line in stdout.lines() {
+                        if report.http2_quic_rows.len() >= limit {
+                            report.truncated = true;
+                            break;
+                        }
+                        match parse_http2_lateral_row_with_spec(line, &spec) {
+                            Ok(Some(row)) => report.http2_quic_rows.push(row),
+                            Ok(None) => {}
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                    if skipped > 0 {
+                        report.warnings.push(format!(
+                            "HTTP/2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ));
+                    }
+                }
+                Err(e) => report.warnings.push(format!("HTTP/2 元数据提取失败：{e}")),
+            }
+        } else {
+            report
+                .warnings
+                .push("当前 tshark 缺少 http2.headers.method 字段，跳过 HTTP/2 增强。".to_string());
+        }
+
+        // 5) QUIC
+        let remaining = limit.saturating_sub(report.http2_quic_rows.len());
+        if let Some(quic_ver) = self.resolve_field("quic_version") {
+            if remaining == 0 {
+                report.truncated = true;
+                report
+                    .warnings
+                    .push(format!("HTTP/2 记录已达上限（{limit}），跳过 QUIC 增强。"));
+            } else {
+                let mut fields = vec![
+                    "frame.number",
+                    "ip.src",
+                    "ipv6.src",
+                    "ip.dst",
+                    "ipv6.dst",
+                    quic_ver,
+                ];
+                let sni = push_optional_field(
+                    &mut fields,
+                    &mut report.warnings,
+                    self.resolve_field("quic_sni"),
+                    "tls.handshake.extensions_server_name",
+                );
+                let spec = QuicLateralColSpec {
+                    expected: fields.len(),
+                    sni,
+                };
+                let args = build_field_args(quic_ver, &fields);
+                match self.run_on_capture_limited(capture, &args, Some(remaining), timeout) {
+                    Ok((stdout, trunc)) => {
+                        report.truncated |= trunc;
+                        let mut skipped = 0usize;
+                        for line in stdout.lines() {
+                            if report.http2_quic_rows.len() >= limit {
+                                report.truncated = true;
+                                break;
+                            }
+                            match parse_quic_lateral_row_with_spec(line, &spec) {
+                                Ok(Some(row)) => report.http2_quic_rows.push(row),
+                                Ok(None) => {}
+                                Err(_) => skipped += 1,
+                            }
+                        }
+                        if skipped > 0 {
+                            report.warnings.push(format!(
+                                "QUIC 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                            ));
+                        }
+                    }
+                    Err(e) => report.warnings.push(format!("QUIC 元数据提取失败：{e}")),
+                }
+            }
+        } else {
+            report
+                .warnings
+                .push("当前 tshark 缺少 quic.version 字段，跳过 QUIC 增强。".to_string());
+        }
+
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -2059,5 +2749,278 @@ mod tests {
         assert_eq!(v50.tls_protocol_filter(), "tls");
         let legacy = make_bridge("F\tVersion\tssl.record.version\tFT_UINT16\tssl\n");
         assert_eq!(legacy.tls_protocol_filter(), "ssl");
+    }
+
+    #[test]
+    fn enrich_lateral_metadata_parses_exact_columns_and_degrades_gracefully() {
+        let ntlm = parse_ntlm_row("10\t10.0.0.1\t\t10.0.0.2\t\talice\tCORP")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ntlm.username, "alice");
+        assert_eq!(ntlm.domain, "CORP");
+        assert!(parse_ntlm_row("10\t10.0.0.1\t\t10.0.0.2\t\talice\tCORP\textra").is_err());
+
+        let krb = parse_kerberos_row("11\t10.0.0.1\t\t10.0.0.5\t\tbob\tCORP.TEST\t24")
+            .unwrap()
+            .unwrap();
+        assert_eq!(krb.cname, "bob");
+        assert_eq!(krb.error_code, "24");
+        assert!(parse_kerberos_row("11\tshort").is_err());
+
+        let smb =
+            parse_smb2_row("12\t10.0.0.1\t\t10.0.0.2\t\t5\ttest.txt\t\\\\srv\\C$\t0x00000000")
+                .unwrap()
+                .unwrap();
+        assert_eq!(smb.cmd, "5");
+        assert_eq!(smb.filename, "test.txt");
+        assert_eq!(smb.tree, "\\\\srv\\C$");
+        assert!(parse_smb2_row("12\t1\t2\t3").is_err());
+
+        let h2 =
+            parse_http2_lateral_row("13\t10.0.0.1\t\t10.0.0.2\t\tGET\texample.test\t/api\t200")
+                .unwrap()
+                .unwrap();
+        assert_eq!(h2.proto, "HTTP/2");
+        assert_eq!(h2.method_or_version, "GET");
+        assert!(
+            parse_http2_lateral_row("13\t10.0.0.1\t\t10.0.0.2\t\tGET\tex\t/a\t200\textra").is_err()
+        );
+
+        let quic = parse_quic_lateral_row("14\t10.0.0.1\t\t10.0.0.2\t\t0x00000001\texample.test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(quic.proto, "QUIC");
+        assert_eq!(quic.host_or_sni, "example.test");
+        assert!(parse_quic_lateral_row("14\tbad").is_err());
+
+        let bridge = TsharkBridge::undetected();
+        let rep = bridge
+            .enrich_lateral_metadata(Path::new("nonexistent.pcap"), 50, Some(5))
+            .expect("missing tshark degrades gracefully");
+        assert!(!rep.tshark_available);
+        assert!(!rep.warnings.is_empty());
+    }
+
+    #[test]
+    fn enrich_lateral_metadata_omits_missing_optional_fields_dynamically() {
+        let fm = FieldMap::parse(
+            "F\tUser\tntlmssp.auth.username\tFT_STRING\tntlmssp\n\
+             F\tCName\tkerberos.CNameString\tFT_STRING\tkerberos\n\
+             F\tErr\tkerberos.error_code\tFT_UINT32\tkerberos\n\
+             F\tCmd\tsmb2.cmd\tFT_UINT16\tsmb2\n\
+             F\tTree\tsmb2.tree\tFT_STRING\tsmb2\n\
+             F\tMethod\thttp2.headers.method\tFT_STRING\thttp2\n\
+             F\tPath\thttp2.headers.path\tFT_STRING\thttp2\n\
+             F\tQuicVer\tquic.version\tFT_UINT32\tquic\n",
+        );
+        let mut warnings = Vec::new();
+
+        // NTLM without ntlmssp.auth.domain -> 6 cols
+        let mut ntlm_fields = vec![
+            "frame.number",
+            "ip.src",
+            "ipv6.src",
+            "ip.dst",
+            "ipv6.dst",
+            "ntlmssp.auth.username",
+        ];
+        let domain = push_optional_field(
+            &mut ntlm_fields,
+            &mut warnings,
+            fm.resolve("ntlm_domain"),
+            "ntlmssp.auth.domain",
+        );
+        assert!(domain.is_none());
+        let ntlm_spec = NtlmColSpec {
+            expected: ntlm_fields.len(),
+            domain,
+        };
+        assert_eq!(ntlm_spec.expected, 6);
+        let ntlm_row = parse_ntlm_row_with_spec("10\t10.0.0.1\t\t10.0.0.2\t\talice", &ntlm_spec)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ntlm_row.username, "alice");
+        assert_eq!(ntlm_row.domain, "");
+        assert!(
+            parse_ntlm_row_with_spec("10\t10.0.0.1\t\t10.0.0.2\t\talice\tEXTRA", &ntlm_spec)
+                .is_err()
+        );
+
+        // Kerberos without realm, with error_code -> 7 cols
+        let mut krb_fields = vec![
+            "frame.number",
+            "ip.src",
+            "ipv6.src",
+            "ip.dst",
+            "ipv6.dst",
+            "kerberos.CNameString",
+        ];
+        let realm = push_optional_field(
+            &mut krb_fields,
+            &mut warnings,
+            fm.resolve("krb_realm"),
+            "kerberos.realm",
+        );
+        let error_code = push_optional_field(
+            &mut krb_fields,
+            &mut warnings,
+            fm.resolve("krb_error_code"),
+            "kerberos.error_code",
+        );
+        let krb_spec = KerberosColSpec {
+            expected: krb_fields.len(),
+            realm,
+            error_code,
+        };
+        assert_eq!(krb_spec.expected, 7);
+        let krb_row =
+            parse_kerberos_row_with_spec("11\t10.0.0.1\t\t10.0.0.5\t\tbob\t24", &krb_spec)
+                .unwrap()
+                .unwrap();
+        assert_eq!(krb_row.cname, "bob");
+        assert_eq!(krb_row.realm, "");
+        assert_eq!(krb_row.error_code, "24");
+
+        // SMB2 with only tree optional field -> 7 cols
+        let mut smb_fields = vec![
+            "frame.number",
+            "ip.src",
+            "ipv6.src",
+            "ip.dst",
+            "ipv6.dst",
+            "smb2.cmd",
+        ];
+        let filename = push_optional_field(
+            &mut smb_fields,
+            &mut warnings,
+            fm.resolve("smb2_filename"),
+            "smb2.filename",
+        );
+        let tree = push_optional_field(
+            &mut smb_fields,
+            &mut warnings,
+            fm.resolve("smb2_tree"),
+            "smb2.tree",
+        );
+        let nt_status = push_optional_field(
+            &mut smb_fields,
+            &mut warnings,
+            fm.resolve("smb2_nt_status"),
+            "smb2.nt_status",
+        );
+        let smb_spec = Smb2ColSpec {
+            expected: smb_fields.len(),
+            filename,
+            tree,
+            nt_status,
+        };
+        assert_eq!(smb_spec.expected, 7);
+        let smb_row =
+            parse_smb2_row_with_spec("12\t10.0.0.1\t\t10.0.0.2\t\t5\t\\\\srv\\C$", &smb_spec)
+                .unwrap()
+                .unwrap();
+        assert_eq!(smb_row.cmd, "5");
+        assert_eq!(smb_row.filename, "");
+        assert_eq!(smb_row.tree, "\\\\srv\\C$");
+        assert_eq!(smb_row.nt_status, "");
+
+        // HTTP/2 with only path optional field -> 7 cols
+        let mut h2_fields = vec![
+            "frame.number",
+            "ip.src",
+            "ipv6.src",
+            "ip.dst",
+            "ipv6.dst",
+            "http2.headers.method",
+        ];
+        let authority = push_optional_field(
+            &mut h2_fields,
+            &mut warnings,
+            fm.resolve("http2_authority"),
+            "http2.headers.authority",
+        );
+        let path = push_optional_field(
+            &mut h2_fields,
+            &mut warnings,
+            fm.resolve("http2_path"),
+            "http2.headers.path",
+        );
+        let status = push_optional_field(
+            &mut h2_fields,
+            &mut warnings,
+            fm.resolve("http2_status"),
+            "http2.headers.status",
+        );
+        let h2_spec = Http2LateralColSpec {
+            expected: h2_fields.len(),
+            authority,
+            path,
+            status,
+        };
+        assert_eq!(h2_spec.expected, 7);
+        let h2_row =
+            parse_http2_lateral_row_with_spec("13\t10.0.0.1\t\t10.0.0.2\t\tGET\t/api", &h2_spec)
+                .unwrap()
+                .unwrap();
+        assert_eq!(h2_row.method_or_version, "GET");
+        assert_eq!(h2_row.host_or_sni, "");
+        assert_eq!(h2_row.path, "/api");
+        assert_eq!(h2_row.status, "");
+
+        // QUIC without sni -> 6 cols
+        let mut q_fields = vec![
+            "frame.number",
+            "ip.src",
+            "ipv6.src",
+            "ip.dst",
+            "ipv6.dst",
+            "quic.version",
+        ];
+        let sni = push_optional_field(
+            &mut q_fields,
+            &mut warnings,
+            fm.resolve("quic_sni"),
+            "tls.handshake.extensions_server_name",
+        );
+        let q_spec = QuicLateralColSpec {
+            expected: q_fields.len(),
+            sni,
+        };
+        assert_eq!(q_spec.expected, 6);
+        let q_row =
+            parse_quic_lateral_row_with_spec("14\t10.0.0.1\t\t10.0.0.2\t\t0x00000001", &q_spec)
+                .unwrap()
+                .unwrap();
+        assert_eq!(q_row.method_or_version, "0x00000001");
+        assert_eq!(q_row.host_or_sni, "");
+
+        // All 7 omitted optional fields should have produced warnings.
+        assert_eq!(warnings.len(), 7);
+    }
+
+    #[test]
+    fn enrich_lateral_warns_when_http2_and_quic_primary_fields_missing() {
+        let (_root, capture, _out_dir) = setup_capture();
+        let report = dummy_bridge()
+            .enrich_lateral_metadata(&capture, 10, None)
+            .expect("missing fields should degrade cleanly");
+        assert!(!report.truncated);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("http2.headers.method") && w.contains("跳过 HTTP/2 增强")),
+            "warnings={:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("quic.version") && w.contains("跳过 QUIC 增强")),
+            "warnings={:?}",
+            report.warnings
+        );
+        assert_eq!(report.warnings.len(), 5);
     }
 }

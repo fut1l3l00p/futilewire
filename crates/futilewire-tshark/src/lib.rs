@@ -13,8 +13,9 @@ mod discovery;
 mod fields;
 
 pub use bridge::{
-    MAX_KEYLOG_BYTES, MAX_TLS_FOLLOW_BYTES, TlsDecryptReport, TlsDecryptedHttpRow, TlsMetadataRow,
-    TsharkBridge, TsharkBtAttRow, TsharkBtObexRow, escape_uat_value,
+    Http2QuicMetaRow, KerberosMetaRow, LateralEnrichReport, MAX_KEYLOG_BYTES, MAX_TLS_FOLLOW_BYTES,
+    NtlmMetaRow, Smb2MetaRow, TlsDecryptReport, TlsDecryptedHttpRow, TlsMetadataRow, TsharkBridge,
+    TsharkBtAttRow, TsharkBtObexRow, escape_uat_value,
 };
 pub use fields::{FIELD_FALLBACKS, FieldMap};
 

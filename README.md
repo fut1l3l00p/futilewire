@@ -58,6 +58,8 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe tls <path-to-capture.pcapng> [--keylog <path>] [--tshark-decrypt] [--follow-stream <id>] [--limit 100] [--json]
 .\target\release\futilewire-cli.exe export-pcap <path-to-capture.pcapng> -o <out-file> [--filter <expr> | --frames 1,3-5] [--limit <N>] [--json]
 .\target\release\futilewire-cli.exe evidence <path-to-capture.pcapng> -o <out-dir> [--filter <expr>] [--redact] [--json]
+.\target\release\futilewire-cli.exe auth <path-to-capture.pcap> [--tshark-enrich] [--limit 100] [--json]
+.\target\release\futilewire-cli.exe lan <path-to-capture.pcap> [--limit 100] [--json]
 ```
 
 ## 安全默认值

@@ -21,9 +21,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::auth_lateral::AuthLateralReport;
 use crate::error::CoreError;
 use crate::extract::{ExtractedArtifact, try_is_inside_capture_tree};
 use crate::intel::{AttackMapping, IntelReport, StorylineReport};
+use crate::lan_anomaly::LanAnomalyReport;
 use crate::model::{CaptureIndex, CaptureStats, sanitize_terminal_inline, sanitize_terminal_text};
 use crate::tls::TlsSummary;
 use crate::web_audit::WebFinding;
@@ -47,6 +49,8 @@ pub struct EvidenceInput<'a> {
     pub tunnel_findings: &'a [TunnelFinding],
     pub artifacts: &'a [ExtractedArtifact],
     pub tls_summary: &'a TlsSummary,
+    pub auth_lateral: Option<&'a AuthLateralReport>,
+    pub lan_anomaly: Option<&'a LanAnomalyReport>,
     pub diagnostics: &'a [String],
 }
 
@@ -154,6 +158,13 @@ pub fn csv_field(raw: &str) -> String {
     }
 }
 
+fn is_indexed_placeholder(s: &str, prefix: &str) -> bool {
+    let Some(rest) = s.strip_prefix(prefix) else {
+        return false;
+    };
+    rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn md_cell(raw: &str) -> String {
     sanitize_terminal_inline(raw).replace('|', "\\|")
 }
@@ -200,6 +211,7 @@ struct RedactRegexes {
     user_home_win: Regex,
     user_home_posix: Regex,
     email: Regex,
+    mac: Regex,
     ipv6_candidate: Regex,
     ipv4_candidate: Regex,
     domain: Regex,
@@ -244,6 +256,7 @@ fn redact_regexes() -> &'static RedactRegexes {
             .expect("valid posix user home regex"),
         email: Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}\b")
             .expect("valid email regex"),
+        mac: Regex::new(r"(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}").expect("valid mac regex"),
         ipv6_candidate: Regex::new(r"[0-9A-Fa-f:.]{2,45}")
             .expect("valid ipv6 candidate regex"),
         ipv4_candidate: Regex::new(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}")
@@ -313,6 +326,8 @@ pub struct Redactor {
     ipv6_map: HashMap<String, String>,
     host_map: HashMap<String, String>,
     email_map: HashMap<String, String>,
+    user_map: HashMap<String, String>,
+    mac_map: HashMap<String, String>,
     secret_map: HashMap<String, String>,
     token_map: HashMap<String, String>,
     capture_literals: Vec<String>,
@@ -462,6 +477,54 @@ impl Redactor {
             &mut self.email_map,
             email.to_ascii_lowercase(),
             "EMAIL",
+            false,
+            &mut self.total_replacements,
+        )
+    }
+
+    pub fn register_user_exact(&mut self, user: &str) {
+        if user.is_empty() || is_indexed_placeholder(user, "USER-") {
+            return;
+        }
+        if !self.user_map.contains_key(user) {
+            let n = self.user_map.len() + 1;
+            self.user_map
+                .insert(user.to_string(), format!("USER-{n:03}"));
+        }
+    }
+
+    pub fn redact_user_exact(&mut self, user: &str) -> String {
+        if user.is_empty() || is_indexed_placeholder(user, "USER-") {
+            return user.to_string();
+        }
+        Self::map_or_insert(
+            &mut self.user_map,
+            user.to_string(),
+            "USER",
+            false,
+            &mut self.total_replacements,
+        )
+    }
+
+    pub fn register_mac_exact(&mut self, mac: &str) {
+        if mac.is_empty() || is_indexed_placeholder(mac, "MAC-") {
+            return;
+        }
+        let key = mac.to_ascii_lowercase();
+        if !self.mac_map.contains_key(&key) {
+            let n = self.mac_map.len() + 1;
+            self.mac_map.insert(key, format!("MAC-{n:03}"));
+        }
+    }
+
+    pub fn redact_mac_exact(&mut self, mac: &str) -> String {
+        if mac.is_empty() || is_indexed_placeholder(mac, "MAC-") {
+            return mac.to_string();
+        }
+        Self::map_or_insert(
+            &mut self.mac_map,
+            mac.to_ascii_lowercase(),
+            "MAC",
             false,
             &mut self.total_replacements,
         )
@@ -628,6 +691,16 @@ impl Redactor {
                 self.redact_email_exact(&caps[0])
             })
             .into_owned();
+
+        // 7.5 MAC addresses (before IPv6 candidates so colon-separated MACs map to MAC-NNN)
+        let s = replace_with_boundary_check(&re.mac, &s, |raw, before, after| {
+            if before.is_some_and(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+                || after.is_some_and(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            {
+                return None;
+            }
+            Some(self.redact_mac_exact(raw))
+        });
 
         // 8. IPv6 addresses (strictly validated with `std::net::Ipv6Addr::parse`)
         let s = replace_with_boundary_check(&re.ipv6_candidate, &s, |raw, before, after| {
@@ -909,6 +982,83 @@ struct BundleTlsSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleAuthGroup {
+    src_ip: String,
+    dst_ip: String,
+    dst_port: u16,
+    protocol: String,
+    username: String,
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    is_bruteforce: bool,
+    compromised_suspected: bool,
+    first_frame: u32,
+    last_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleLateralHint {
+    src_ip: String,
+    distinct_target_count: usize,
+    targets: Vec<String>,
+    ports: Vec<u16>,
+    first_frame: u32,
+    last_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleAuthLateral {
+    total_events: usize,
+    groups: Vec<BundleAuthGroup>,
+    lateral_hints: Vec<BundleLateralHint>,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleArpAnomaly {
+    ip: String,
+    macs: Vec<String>,
+    mac_changes: u64,
+    gratuitous_count: u64,
+    is_gateway_hint: bool,
+    first_frame: u32,
+    last_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleDhcpServer {
+    server_ip: String,
+    server_mac: String,
+    offer_count: u64,
+    ack_count: u64,
+    router_ips: Vec<String>,
+    dns_ips: Vec<String>,
+    first_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleIcmpRedirect {
+    src_ip: String,
+    dst_ip: String,
+    gateway_ip: String,
+    code: u8,
+    inner_dst_ip: Option<String>,
+    count: u64,
+    first_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleLanAnomaly {
+    arp_spoof_count: usize,
+    arp_anomalies: Vec<BundleArpAnomaly>,
+    rogue_dhcp_suspected: bool,
+    dhcp_servers: Vec<BundleDhcpServer>,
+    icmp_redirects: Vec<BundleIcmpRedirect>,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct BundleReportJson {
     bundle_version: String,
     tool_version: String,
@@ -925,6 +1075,10 @@ struct BundleReportJson {
     storyline: Vec<BundleStorylineEvent>,
     alerts: Vec<BundleAlertRow>,
     tls_summary: BundleTlsSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_lateral: Option<BundleAuthLateral>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_anomaly: Option<BundleLanAnomaly>,
     artifacts: Vec<BundleArtifactMeta>,
     diagnostics: Vec<String>,
 }
@@ -954,9 +1108,90 @@ fn opt_redact_secret(redactor: &mut Option<Redactor>, s: &str) -> String {
     }
 }
 
+fn opt_redact_user(redactor: &mut Option<Redactor>, s: &str) -> String {
+    match redactor {
+        Some(r) => r.redact_user_exact(s),
+        None => s.to_string(),
+    }
+}
+
+fn opt_redact_mac(redactor: &mut Option<Redactor>, s: &str) -> String {
+    match redactor {
+        Some(r) => r.redact_mac_exact(s),
+        None => s.to_string(),
+    }
+}
+
+fn redact_auth_lateral_text(r: &mut Redactor, text: &str, users: &[String]) -> String {
+    let mut s = text.to_string();
+    for user in users {
+        if user.is_empty() {
+            continue;
+        }
+        let paren_needle = format!("({user})");
+        if s.contains(&paren_needle) {
+            let placeholder = r.redact_user_exact(user);
+            let replacement = format!("({placeholder})");
+            let count = s.matches(&paren_needle).count();
+            if count > 1 {
+                r.total_replacements = r.total_replacements.saturating_add(count - 1);
+            }
+            s = s.replace(&paren_needle, &replacement);
+        }
+        let colon_needle = format!("：{user}");
+        if s.contains(&colon_needle) {
+            let mut out = String::with_capacity(s.len());
+            let mut rest = s.as_str();
+            let mut replaced = 0usize;
+            let mut placeholder: Option<String> = None;
+            while let Some(pos) = rest.find(&colon_needle) {
+                let end = pos + colon_needle.len();
+                let boundary_ok = rest[end..].chars().next().is_none_or(|c| {
+                    c.is_whitespace()
+                        || matches!(c, '，' | '。' | '；' | ',' | ';' | ')' | '）' | ']' | '|')
+                });
+                if boundary_ok {
+                    out.push_str(&rest[..pos]);
+                    out.push('：');
+                    let ph = placeholder
+                        .get_or_insert_with(|| r.redact_user_exact(user))
+                        .as_str();
+                    out.push_str(ph);
+                    replaced += 1;
+                    rest = &rest[end..];
+                } else {
+                    out.push_str(&rest[..end]);
+                    rest = &rest[end..];
+                }
+            }
+            if replaced > 0 {
+                out.push_str(rest);
+                if replaced > 1 {
+                    r.total_replacements = r.total_replacements.saturating_add(replaced - 1);
+                }
+                s = out;
+            }
+        }
+    }
+    r.redact_text(&s)
+}
+
+fn opt_redact_with_auth_users(
+    redactor: &mut Option<Redactor>,
+    s: &str,
+    auth_users: Option<&[String]>,
+) -> String {
+    match (redactor, auth_users) {
+        (Some(r), Some(users)) => redact_auth_lateral_text(r, s, users),
+        (Some(r), None) => r.redact_text(s),
+        (None, _) => s.to_string(),
+    }
+}
+
 fn build_attack_mappings(
     src: &[AttackMapping],
     redactor: &mut Option<Redactor>,
+    auth_users: Option<&[String]>,
 ) -> Vec<BundleAttackMapping> {
     src.iter()
         .map(|m| BundleAttackMapping {
@@ -965,7 +1200,7 @@ fn build_attack_mappings(
             technique_id: m.technique_id.clone(),
             technique_name: m.technique_name.clone(),
             confidence: m.confidence.clone(),
-            evidence: opt_redact(redactor, &m.evidence),
+            evidence: opt_redact_with_auth_users(redactor, &m.evidence, auth_users),
         })
         .collect()
 }
@@ -975,6 +1210,22 @@ fn build_snapshot(
     opts: &EvidenceBundleOptions,
 ) -> (BundleReportJson, usize) {
     let mut redactor: Option<Redactor> = opts.redact.then(Redactor::new);
+    let mut auth_users: Vec<String> = Vec::new();
+    if opts.redact
+        && let Some(al) = input.auth_lateral
+    {
+        let mut seen = HashSet::new();
+        for g in &al.groups {
+            if !g.username.is_empty() && seen.insert(g.username.clone()) {
+                auth_users.push(g.username.clone());
+            }
+        }
+        for ev in &al.events {
+            if !ev.username.is_empty() && seen.insert(ev.username.clone()) {
+                auth_users.push(ev.username.clone());
+            }
+        }
+    }
 
     let capture_file = match redactor.as_mut() {
         Some(r) => {
@@ -985,10 +1236,27 @@ fn build_snapshot(
                     r.register_secret_exact(k);
                 }
             }
+            // Pre-register all M4 usernames and MACs before redacting storyline so
+            // all 5 bundle files assign identical USER-NNN / MAC-NNN placeholders.
+            for u in &auth_users {
+                r.register_user_exact(u);
+            }
+            if let Some(lan) = input.lan_anomaly {
+                for a in &lan.arp_anomalies {
+                    for m in &a.macs {
+                        r.register_mac_exact(m);
+                    }
+                }
+                for d in &lan.dhcp_servers {
+                    r.register_mac_exact(&d.server_mac);
+                }
+            }
             r.redact_capture_path(input.capture_path)
         }
         None => input.capture_path.display().to_string(),
     };
+    // Match longer usernames first so `：abx` is replaced before `：ab`.
+    auth_users.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let generated_at = opts.generated_at.clone().unwrap_or_else(utc_iso8601_now);
     let filter_expr = input.filter_expr.map(|f| opt_redact(&mut redactor, f));
     let summary = opt_redact(&mut redactor, &input.storyline.summary);
@@ -1035,19 +1303,27 @@ fn build_snapshot(
         .storyline
         .events
         .iter()
-        .map(|ev| BundleStorylineEvent {
-            id: ev.id,
-            stage: ev.stage.label().to_string(),
-            severity: ev.severity.label().to_string(),
-            title: opt_redact(&mut redactor, &ev.title),
-            detail: opt_redact(&mut redactor, &ev.detail),
-            src_ip: opt_redact_opt_host(&mut redactor, &ev.src_ip),
-            dst_ip: opt_redact_opt_host(&mut redactor, &ev.dst_ip),
-            stream_id: ev.stream_id,
-            frame_number: ev.frame_number,
-            ts_rel_ms: ev.ts_rel_ms,
-            source_module: ev.source_module.clone(),
-            attack_mappings: build_attack_mappings(&ev.attack_mappings, &mut redactor),
+        .map(|ev| {
+            let ev_auth_users = (ev.source_module == "auth_lateral" && !auth_users.is_empty())
+                .then_some(auth_users.as_slice());
+            BundleStorylineEvent {
+                id: ev.id,
+                stage: ev.stage.label().to_string(),
+                severity: ev.severity.label().to_string(),
+                title: opt_redact_with_auth_users(&mut redactor, &ev.title, ev_auth_users),
+                detail: opt_redact_with_auth_users(&mut redactor, &ev.detail, ev_auth_users),
+                src_ip: opt_redact_opt_host(&mut redactor, &ev.src_ip),
+                dst_ip: opt_redact_opt_host(&mut redactor, &ev.dst_ip),
+                stream_id: ev.stream_id,
+                frame_number: ev.frame_number,
+                ts_rel_ms: ev.ts_rel_ms,
+                source_module: ev.source_module.clone(),
+                attack_mappings: build_attack_mappings(
+                    &ev.attack_mappings,
+                    &mut redactor,
+                    ev_auth_users,
+                ),
+            }
         })
         .collect();
 
@@ -1209,6 +1485,109 @@ fn build_snapshot(
             .collect(),
     };
 
+    let auth_lateral = input.auth_lateral.map(|a| BundleAuthLateral {
+        total_events: a.total_events,
+        groups: a
+            .groups
+            .iter()
+            .take(100)
+            .map(|g| BundleAuthGroup {
+                src_ip: opt_redact_host(&mut redactor, &g.src_ip),
+                dst_ip: opt_redact_host(&mut redactor, &g.dst_ip),
+                dst_port: g.dst_port,
+                protocol: g.protocol.clone(),
+                username: opt_redact_user(&mut redactor, &g.username),
+                attempts: g.attempts,
+                successes: g.successes,
+                failures: g.failures,
+                is_bruteforce: g.is_bruteforce,
+                compromised_suspected: g.compromised_suspected,
+                first_frame: g.first_frame,
+                last_frame: g.last_frame,
+            })
+            .collect(),
+        lateral_hints: a
+            .lateral_hints
+            .iter()
+            .take(50)
+            .map(|h| BundleLateralHint {
+                src_ip: opt_redact_host(&mut redactor, &h.src_ip),
+                distinct_target_count: h.distinct_target_count,
+                targets: h
+                    .targets
+                    .iter()
+                    .map(|ip| opt_redact_host(&mut redactor, ip))
+                    .collect(),
+                ports: h.ports.clone(),
+                first_frame: h.first_frame,
+                last_frame: h.last_frame,
+            })
+            .collect(),
+        truncated: a.events_truncated || a.groups_truncated || a.lateral_truncated,
+    });
+
+    let lan_anomaly = input.lan_anomaly.map(|l| BundleLanAnomaly {
+        arp_spoof_count: l.arp_spoof_count,
+        arp_anomalies: l
+            .arp_anomalies
+            .iter()
+            .take(100)
+            .map(|e| BundleArpAnomaly {
+                ip: opt_redact_host(&mut redactor, &e.ip),
+                macs: e
+                    .macs
+                    .iter()
+                    .map(|m| opt_redact_mac(&mut redactor, m))
+                    .collect(),
+                mac_changes: e.mac_changes,
+                gratuitous_count: e.gratuitous_count,
+                is_gateway_hint: e.is_gateway_hint,
+                first_frame: e.first_frame,
+                last_frame: e.last_frame,
+            })
+            .collect(),
+        rogue_dhcp_suspected: l.rogue_dhcp_suspected,
+        dhcp_servers: l
+            .dhcp_servers
+            .iter()
+            .map(|d| BundleDhcpServer {
+                server_ip: opt_redact_host(&mut redactor, &d.server_ip),
+                server_mac: opt_redact_mac(&mut redactor, &d.server_mac),
+                offer_count: d.offer_count,
+                ack_count: d.ack_count,
+                router_ips: d
+                    .router_ips
+                    .iter()
+                    .map(|ip| opt_redact_host(&mut redactor, ip))
+                    .collect(),
+                dns_ips: d
+                    .dns_ips
+                    .iter()
+                    .map(|ip| opt_redact_host(&mut redactor, ip))
+                    .collect(),
+                first_frame: d.first_frame,
+            })
+            .collect(),
+        icmp_redirects: l
+            .icmp_redirects
+            .iter()
+            .take(100)
+            .map(|r| BundleIcmpRedirect {
+                src_ip: opt_redact_host(&mut redactor, &r.src_ip),
+                dst_ip: opt_redact_host(&mut redactor, &r.dst_ip),
+                gateway_ip: opt_redact_host(&mut redactor, &r.gateway_ip),
+                code: r.code,
+                inner_dst_ip: r
+                    .inner_dst_ip
+                    .as_deref()
+                    .map(|ip| opt_redact_host(&mut redactor, ip)),
+                count: r.count,
+                first_frame: r.first_frame,
+            })
+            .collect(),
+        truncated: l.truncated,
+    });
+
     let mut diagnostics: Vec<String> = input
         .diagnostics
         .iter()
@@ -1236,6 +1615,8 @@ fn build_snapshot(
         storyline,
         alerts,
         tls_summary,
+        auth_lateral,
+        lan_anomaly,
         artifacts,
         diagnostics,
     };
@@ -1462,6 +1843,142 @@ fn render_markdown(report: &BundleReportJson) -> String {
     }
     out.push('\n');
 
+    if let Some(ref al) = report.auth_lateral {
+        out.push_str(&format!(
+            "## 认证与横向移动（事件 {} 条，聚合组 {} 条，横向线索 {} 条）\n\n",
+            al.total_events,
+            al.groups.len(),
+            al.lateral_hints.len()
+        ));
+        if !al.groups.is_empty() {
+            out.push_str(
+                "| 协议 | 源 -> 目标 | 用户 | 尝试/失败/成功 | 标志 |\n|---|---|---|---|---|\n",
+            );
+            for g in al.groups.iter().take(30) {
+                let flags = match (g.compromised_suspected, g.is_bruteforce) {
+                    (true, _) => "疑失陷",
+                    (false, true) => "爆破",
+                    _ => "-",
+                };
+                out.push_str(&format!(
+                    "| {} | `{}` -> `{}:{}` | `{}` | {}/{}/{} | {} |\n",
+                    md_cell(&g.protocol),
+                    md_cell(&g.src_ip),
+                    md_cell(&g.dst_ip),
+                    g.dst_port,
+                    md_cell(if g.username.is_empty() {
+                        "-"
+                    } else {
+                        &g.username
+                    }),
+                    g.attempts,
+                    g.failures,
+                    g.successes,
+                    flags
+                ));
+            }
+            out.push('\n');
+        }
+        if !al.lateral_hints.is_empty() {
+            out.push_str("| 源 IP | 目标数 | 端口 | 目标样本 | 帧范围 |\n|---|---|---|---|---|\n");
+            for h in al.lateral_hints.iter().take(30) {
+                let ports = h
+                    .ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let targets = h
+                    .targets
+                    .iter()
+                    .take(5)
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "| `{}` | {} | `{}` | `{}` | #{}-#{} |\n",
+                    md_cell(&h.src_ip),
+                    h.distinct_target_count,
+                    md_cell(&ports),
+                    md_cell(&targets),
+                    h.first_frame,
+                    h.last_frame
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(ref lan) = report.lan_anomaly
+        && (lan.arp_spoof_count > 0
+            || lan.rogue_dhcp_suspected
+            || !lan.dhcp_servers.is_empty()
+            || !lan.icmp_redirects.is_empty())
+    {
+        out.push_str(&format!(
+            "## 内网 L2–L3 异常（ARP {}，DHCP 服务器 {}，ICMP Redirect {}）\n\n",
+            lan.arp_spoof_count,
+            lan.dhcp_servers.len(),
+            lan.icmp_redirects.len()
+        ));
+        for a in lan.arp_anomalies.iter().take(20) {
+            out.push_str(&format!(
+                "- ARP `{}`{}：MAC `{}`（变更 {} / 无故 {}）\n",
+                md_cell(&a.ip),
+                if a.is_gateway_hint {
+                    "（网关）"
+                } else {
+                    ""
+                },
+                md_cell(&a.macs.join(", ")),
+                a.mac_changes,
+                a.gratuitous_count
+            ));
+        }
+        if lan.rogue_dhcp_suspected {
+            out.push_str("- **伪造 DHCP 预警**：检测到多台 DHCPv4 服务器响应 OFFER/ACK\n");
+        }
+        if !lan.dhcp_servers.is_empty() {
+            out.push_str(
+                "\n| DHCP 服务器 IP | MAC | OFFER/ACK | 网关 | DNS | 首帧 |\n|---|---|---|---|---|---|\n",
+            );
+            for d in lan.dhcp_servers.iter().take(30) {
+                let routers = if d.router_ips.is_empty() {
+                    "-".to_string()
+                } else {
+                    d.router_ips.join(", ")
+                };
+                let dns = if d.dns_ips.is_empty() {
+                    "-".to_string()
+                } else {
+                    d.dns_ips.join(", ")
+                };
+                out.push_str(&format!(
+                    "| `{}` | `{}` | {}/{} | `{}` | `{}` | #{} |\n",
+                    md_cell(&d.server_ip),
+                    md_cell(&d.server_mac),
+                    d.offer_count,
+                    d.ack_count,
+                    md_cell(&routers),
+                    md_cell(&dns),
+                    d.first_frame
+                ));
+            }
+            out.push('\n');
+        }
+        for r in lan.icmp_redirects.iter().take(20) {
+            out.push_str(&format!(
+                "- ICMP Redirect (code={}) `{}` -> `{}` 网关 `{}`（{} 次）\n",
+                r.code,
+                md_cell(&r.src_ip),
+                md_cell(&r.dst_ip),
+                md_cell(&r.gateway_ip),
+                r.count
+            ));
+        }
+        out.push('\n');
+    }
+
     out.push_str(&format!(
         "## 提取产物元数据 ({}，不含原始载荷)\n\n",
         report.artifacts.len()
@@ -1661,6 +2178,136 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f1f5
             ));
         }
         out.push_str("</tbody></table>\n");
+    }
+
+    if let Some(ref al) = report.auth_lateral {
+        out.push_str(&format!(
+            "<h2>认证与横向移动</h2>\n<p>认证事件：{} | 聚合组：{} | 横向移动线索：{}</p>\n",
+            al.total_events,
+            al.groups.len(),
+            al.lateral_hints.len()
+        ));
+        if !al.groups.is_empty() {
+            out.push_str("<table><thead><tr><th>协议</th><th>源</th><th>目标</th><th>用户</th><th>尝试/失败/成功</th><th>标志</th></tr></thead><tbody>\n");
+            for g in al.groups.iter().take(30) {
+                let flags = match (g.compromised_suspected, g.is_bruteforce) {
+                    (true, _) => "疑失陷",
+                    (false, true) => "爆破",
+                    _ => "-",
+                };
+                out.push_str(&format!(
+                    "<tr><td>{}</td><td><code>{}</code></td><td><code>{}:{}</code></td><td><code>{}</code></td><td>{}/{}/{}</td><td>{}</td></tr>\n",
+                    escape_html(&g.protocol),
+                    escape_html(&g.src_ip),
+                    escape_html(&g.dst_ip),
+                    g.dst_port,
+                    escape_html(if g.username.is_empty() { "-" } else { &g.username }),
+                    g.attempts,
+                    g.failures,
+                    g.successes,
+                    flags
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+        if !al.lateral_hints.is_empty() {
+            out.push_str("<table><thead><tr><th>源 IP</th><th>目标数</th><th>端口</th><th>目标样本</th><th>帧范围</th></tr></thead><tbody>\n");
+            for h in al.lateral_hints.iter().take(30) {
+                let ports = h
+                    .ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let targets = h
+                    .targets
+                    .iter()
+                    .take(5)
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>#{}-#{}</td></tr>\n",
+                    escape_html(&h.src_ip),
+                    h.distinct_target_count,
+                    escape_html(&ports),
+                    escape_html(&targets),
+                    h.first_frame,
+                    h.last_frame
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+    }
+
+    if let Some(ref lan) = report.lan_anomaly
+        && (lan.arp_spoof_count > 0
+            || lan.rogue_dhcp_suspected
+            || !lan.dhcp_servers.is_empty()
+            || !lan.icmp_redirects.is_empty())
+    {
+        out.push_str(&format!(
+            "<h2>内网 L2–L3 异常</h2>\n<p>ARP 异常：{} | DHCP 服务器：{}（伪造预警={}） | ICMP Redirect：{}</p>\n",
+            lan.arp_spoof_count,
+            lan.dhcp_servers.len(),
+            lan.rogue_dhcp_suspected,
+            lan.icmp_redirects.len()
+        ));
+        if !lan.arp_anomalies.is_empty() {
+            out.push_str("<table><thead><tr><th>IP</th><th>网关</th><th>MAC 列表</th><th>变更/无故</th></tr></thead><tbody>\n");
+            for a in lan.arp_anomalies.iter().take(20) {
+                out.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td>{}/{}</td></tr>\n",
+                    escape_html(&a.ip),
+                    if a.is_gateway_hint { "是" } else { "否" },
+                    escape_html(&a.macs.join(", ")),
+                    a.mac_changes,
+                    a.gratuitous_count
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+        if !lan.dhcp_servers.is_empty() {
+            out.push_str("<table><thead><tr><th>DHCP 服务器 IP</th><th>MAC</th><th>OFFER/ACK</th><th>网关</th><th>DNS</th><th>首帧</th></tr></thead><tbody>\n");
+            for d in lan.dhcp_servers.iter().take(30) {
+                let routers = if d.router_ips.is_empty() {
+                    "-".to_string()
+                } else {
+                    d.router_ips.join(", ")
+                };
+                let dns = if d.dns_ips.is_empty() {
+                    "-".to_string()
+                } else {
+                    d.dns_ips.join(", ")
+                };
+                out.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td>{}/{}</td><td><code>{}</code></td><td><code>{}</code></td><td>#{}</td></tr>\n",
+                    escape_html(&d.server_ip),
+                    escape_html(&d.server_mac),
+                    d.offer_count,
+                    d.ack_count,
+                    escape_html(&routers),
+                    escape_html(&dns),
+                    d.first_frame
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+        if !lan.icmp_redirects.is_empty() {
+            out.push_str("<table><thead><tr><th>Code</th><th>源 IP</th><th>目标 IP</th><th>重定向网关</th><th>内层目标</th><th>次数</th></tr></thead><tbody>\n");
+            for r in lan.icmp_redirects.iter().take(20) {
+                out.push_str(&format!(
+                    "<tr><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td></tr>\n",
+                    r.code,
+                    escape_html(&r.src_ip),
+                    escape_html(&r.dst_ip),
+                    escape_html(&r.gateway_ip),
+                    escape_html(r.inner_dst_ip.as_deref().unwrap_or("-")),
+                    r.count
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
     }
 
     out.push_str(&format!(
@@ -2140,6 +2787,8 @@ mod tests {
             tunnel_findings: &[],
             artifacts: &artifacts,
             tls_summary: &tls,
+            auth_lateral: None,
+            lan_anomaly: None,
             diagnostics: &["diagnostic ok".to_string()],
         };
         let out_dir = parent_out.0.join("bundle");
@@ -2281,6 +2930,8 @@ mod tests {
             tunnel_findings: &[],
             artifacts: &[],
             tls_summary: &tls,
+            auth_lateral: None,
+            lan_anomaly: None,
             diagnostics: &[],
         };
         let out_dir = parent_out.0.join("bundle");
@@ -2449,6 +3100,8 @@ mod tests {
             tunnel_findings: &[],
             artifacts: &[],
             tls_summary: &TlsSummary::default(),
+            auth_lateral: None,
+            lan_anomaly: None,
             diagnostics: &[diag],
         };
         let out_dir = parent_out.0.join("bundle");
@@ -2535,6 +3188,8 @@ mod tests {
             tunnel_findings: &[],
             artifacts: &[],
             tls_summary: &TlsSummary::default(),
+            auth_lateral: None,
+            lan_anomaly: None,
             diagnostics: &[],
         };
         let out_dir = parent_out.0.join("bundle");
@@ -2587,6 +3242,8 @@ mod tests {
             tunnel_findings: &[],
             artifacts: &[],
             tls_summary: &TlsSummary::default(),
+            auth_lateral: None,
+            lan_anomaly: None,
             diagnostics: &[],
         };
         let inside_index = index_dir.0.join("bundle_in_idx");
@@ -2600,5 +3257,223 @@ mod tests {
             export_evidence_bundle(&input, &inside_ev, &EvidenceBundleOptions::default()).is_err()
         );
         assert!(!inside_ev.exists());
+    }
+
+    #[test]
+    fn evidence_bundle_redacts_m4_usernames_ips_and_macs() {
+        use crate::auth_lateral::{AuthGroup, AuthLateralReport, LateralMovementHint};
+        use crate::intel::extend_storyline_with_m4;
+        use crate::lan_anomaly::{
+            ArpAnomalyEntry, DhcpServerEntry, IcmpRedirectEntry, LanAnomalyReport,
+        };
+
+        let cap_dir = TestDir::new("m4_cap");
+        let out_root = TestDir::new("m4_out");
+        let cap_path = cap_dir.0.join("sample.pcap");
+        std::fs::write(&cap_path, b"dummy").unwrap();
+        let idx = dummy_index(cap_path.clone());
+        let mut storyline = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: idx.stats.clone(),
+            summary: "ok".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: Vec::new(),
+            total_events: 0,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let auth = AuthLateralReport {
+            total_events: 18,
+            groups: vec![
+                AuthGroup {
+                    src_ip: "10.9.8.7".to_string(),
+                    dst_ip: "10.9.8.50".to_string(),
+                    dst_port: 21,
+                    protocol: "FTP".to_string(),
+                    username: "sensitive_admin_user".to_string(),
+                    attempts: 6,
+                    successes: 1,
+                    failures: 5,
+                    is_bruteforce: true,
+                    compromised_suspected: true,
+                    first_frame: 1,
+                    last_frame: 6,
+                },
+                AuthGroup {
+                    src_ip: "10.9.8.7".to_string(),
+                    dst_ip: "10.9.8.51".to_string(),
+                    dst_port: 23,
+                    protocol: "Telnet".to_string(),
+                    username: "USER-admin".to_string(),
+                    attempts: 6,
+                    successes: 1,
+                    failures: 5,
+                    is_bruteforce: true,
+                    compromised_suspected: true,
+                    first_frame: 7,
+                    last_frame: 12,
+                },
+                AuthGroup {
+                    src_ip: "10.9.8.7".to_string(),
+                    dst_ip: "10.9.8.52".to_string(),
+                    dst_port: 3306,
+                    protocol: "MySQL".to_string(),
+                    username: "q7".to_string(),
+                    attempts: 6,
+                    successes: 1,
+                    failures: 5,
+                    is_bruteforce: true,
+                    compromised_suspected: true,
+                    first_frame: 13,
+                    last_frame: 18,
+                },
+            ],
+            lateral_hints: vec![LateralMovementHint {
+                src_ip: "10.9.8.7".to_string(),
+                distinct_target_count: 3,
+                targets: vec![
+                    "10.9.8.50".to_string(),
+                    "10.9.8.51".to_string(),
+                    "10.9.8.52".to_string(),
+                ],
+                ports: vec![21, 23, 3306],
+                first_frame: 1,
+                last_frame: 18,
+                targets_truncated: false,
+            }],
+            ..Default::default()
+        };
+        let lan = LanAnomalyReport {
+            arp_spoof_count: 1,
+            arp_anomalies: vec![ArpAnomalyEntry {
+                ip: "10.9.8.1".to_string(),
+                macs: vec![
+                    "AA:BB:CC:DD:EE:01".to_string(),
+                    "aa:bb:cc:dd:ee:02".to_string(),
+                ],
+                mac_changes: 1,
+                gratuitous_count: 0,
+                is_gateway_hint: true,
+                is_spoof_suspected: true,
+                first_frame: 1,
+                last_frame: 2,
+            }],
+            rogue_dhcp_suspected: true,
+            dhcp_servers: vec![DhcpServerEntry {
+                server_ip: "10.9.8.1".to_string(),
+                server_mac: "aa:bb:cc:dd:ee:01".to_string(),
+                offer_count: 1,
+                ack_count: 0,
+                router_ips: vec!["10.9.8.1".to_string()],
+                dns_ips: vec!["10.9.8.53".to_string()],
+                first_frame: 3,
+                last_frame: 3,
+            }],
+            icmp_redirects: vec![IcmpRedirectEntry {
+                src_ip: "10.9.8.9".to_string(),
+                dst_ip: "10.9.8.10".to_string(),
+                gateway_ip: "10.9.8.99".to_string(),
+                code: 1,
+                inner_dst_ip: Some("10.9.8.200".to_string()),
+                count: 2,
+                first_frame: 20,
+                last_frame: 21,
+            }],
+            ..Default::default()
+        };
+        extend_storyline_with_m4(&mut storyline, &auth, &lan);
+        let input = EvidenceInput {
+            capture_path: &cap_path,
+            index: &idx,
+            filter_expr: None,
+            matched_packets: None,
+            storyline: &storyline,
+            intel: &IntelReport::default(),
+            web_findings: &[],
+            webshell_findings: &[],
+            tunnel_findings: &[],
+            artifacts: &[],
+            tls_summary: &TlsSummary::default(),
+            auth_lateral: Some(&auth),
+            lan_anomaly: Some(&lan),
+            diagnostics: &[],
+        };
+        let out_dir = out_root.0.join("bundle");
+        let opts = EvidenceBundleOptions {
+            redact: true,
+            generated_at: Some("2026-12-26T00:00:00Z".to_string()),
+            ..EvidenceBundleOptions::default()
+        };
+        export_evidence_bundle(&input, &out_dir, &opts).unwrap();
+        for fname in [
+            "report.json",
+            "report.md",
+            "report.html",
+            "alerts.csv",
+            "storyline.csv",
+        ] {
+            let txt = std::fs::read_to_string(out_dir.join(fname)).unwrap();
+            let lower = txt.to_ascii_lowercase();
+            for leaked in [
+                "sensitive_admin_user",
+                "USER-admin",
+                "q7",
+                "10.9.8.7",
+                "10.9.8.50",
+                "10.9.8.51",
+                "10.9.8.52",
+                "10.9.8.1",
+                "10.9.8.53",
+                "10.9.8.9",
+                "10.9.8.10",
+                "10.9.8.99",
+                "10.9.8.200",
+            ] {
+                assert!(!txt.contains(leaked), "{fname} leaked {leaked}");
+            }
+            for leaked_mac in ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"] {
+                assert!(!lower.contains(leaked_mac), "{fname} leaked {leaked_mac}");
+            }
+            if fname != "alerts.csv" {
+                for expected in ["USER-001", "USER-002", "USER-003", "MAC-001", "MAC-002"] {
+                    assert!(txt.contains(expected), "{fname} missing {expected}");
+                }
+            }
+        }
+        // Verify lateral_hints, dhcp_servers, and icmp_redirects render in Markdown and HTML.
+        let md = std::fs::read_to_string(out_dir.join("report.md")).unwrap();
+        let html = std::fs::read_to_string(out_dir.join("report.html")).unwrap();
+        assert!(md.contains("21,23,3306"), "report.md missing lateral_hints");
+        assert!(
+            md.contains("DHCP 服务器 IP"),
+            "report.md missing dhcp_servers"
+        );
+        assert!(
+            md.contains("ICMP Redirect (code=1)"),
+            "report.md missing icmp_redirects"
+        );
+        assert!(
+            html.contains("21,23,3306"),
+            "report.html missing lateral_hints"
+        );
+        assert!(
+            html.contains("DHCP 服务器 IP"),
+            "report.html missing dhcp_servers"
+        );
+        assert!(
+            html.contains("<th>重定向网关</th>"),
+            "report.html missing icmp_redirects"
+        );
+        // Verify ATT&CK ID preserved cleanly
+        assert!(md.contains("TA0001/T1078"));
     }
 }

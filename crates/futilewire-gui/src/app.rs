@@ -12,28 +12,31 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, EvidenceBundleOptions,
-    EvidenceBundleReport, EvidenceInput, ExtractedArtifact, FilterError, HttpPathNode,
-    HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, NO_STREAM, PacketDetail,
-    ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload, SubPcapExportReport,
-    TlsSummary, TunnelFinding, UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig,
-    WifiReport, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
-    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
-    analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
-    analyze_webshells_cancellable, analyze_webshells_with_extra_keys, analyze_wifi_cancellable,
+    AuthLateralReport, BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel,
+    EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, ExtractedArtifact, FilterError,
+    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, LanAnomalyReport,
+    NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload,
+    SubPcapExportReport, TlsSummary, TunnelFinding, UsbHidResult, WebFinding, WebshellFinding,
+    WebshellKeyConfig, WifiReport, analyze_auth_lateral, analyze_bluetooth_cancellable,
+    analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable, analyze_intel_cancellable,
+    analyze_lan_anomalies, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
+    analyze_tls_summary_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
+    analyze_webshells_with_extra_keys, analyze_wifi_cancellable,
     audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
     build_storyline, decode_stream_segments_cancellable, default_quarantine_dir,
-    export_evidence_bundle, export_subpcap_by_indices, extract_candidate_keys_from_artifacts,
-    filter_packets, find_default_clues_cancellable, index_capture_cancellable,
-    load_webshell_key_file, proto, render_storyline_markdown, run_decode_chain_cancellable,
-    search_clues_cancellable, write_quarantined_artifact,
+    export_evidence_bundle, export_subpcap_by_indices, extend_storyline_with_m4,
+    extract_candidate_keys_from_artifacts, filter_packets, find_default_clues_cancellable,
+    index_capture_cancellable, load_webshell_key_file, proto, render_storyline_markdown,
+    run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
 };
 #[cfg(feature = "yara")]
 use futilewire_core::{
     DEFAULT_YARA_RULES, YaraMatch, compile_yara_rules, load_yara_rules_file,
     scan_bytes_with_compiled,
 };
-use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus};
+use futilewire_tshark::{
+    LateralEnrichReport, TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus,
+};
 
 use crate::analysis_ui::{AnalysisAction, AnalysisUiState, show_analysis_view};
 use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
@@ -41,6 +44,7 @@ use crate::fonts::LoadedFonts;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
 use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline_view};
+use crate::lateral_ui::{LateralAction, LateralUiState, show_lateral_view};
 use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
 use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
@@ -62,6 +66,7 @@ enum ActiveTab {
     Intel,
     Storyline,
     Tls,
+    Lateral,
     Wireless,
 }
 
@@ -297,7 +302,14 @@ enum WorkerEvent {
         wifi: Box<WifiReport>,
         bt: Box<BtReport>,
         tls_summary: Box<TlsSummary>,
+        auth_lateral: Box<AuthLateralReport>,
+        lan_anomaly: Box<LanAnomalyReport>,
         wireless_err: Option<String>,
+    },
+    LateralEnrichDone {
+        capture_gen: u64,
+        enrich_gen: u64,
+        result: Result<LateralEnrichReport, String>,
     },
     TlsDecryptDone {
         capture_gen: u64,
@@ -469,6 +481,10 @@ pub struct FutilewireApp {
     tls_summary: TlsSummary,
     tls_ui: TlsUiState,
     tls_decrypt_gen: u64,
+    auth_lateral_report: AuthLateralReport,
+    lan_anomaly_report: LanAnomalyReport,
+    lateral_ui: LateralUiState,
+    lateral_enrich_gen: u64,
     wireless_ui: WirelessUiState,
     origin_capture_path: Option<PathBuf>,
     pending_origin_path: Option<PathBuf>,
@@ -588,6 +604,10 @@ impl FutilewireApp {
             tls_summary: TlsSummary::default(),
             tls_ui: TlsUiState::default(),
             tls_decrypt_gen: 0,
+            auth_lateral_report: AuthLateralReport::default(),
+            lan_anomaly_report: LanAnomalyReport::default(),
+            lateral_ui: LateralUiState::default(),
+            lateral_enrich_gen: 0,
             wireless_ui: WirelessUiState::default(),
             origin_capture_path: None,
             pending_origin_path: None,
@@ -671,6 +691,7 @@ impl FutilewireApp {
             || self.decode_ui.running
             || self.webshell_rescanning
             || self.tls_ui.decrypting
+            || self.lateral_ui.enriching
             || self.wireless_ui.decrypting
             || self.wireless_ui.enriching_bt
             || self.subpcap_exporting
@@ -809,6 +830,7 @@ impl FutilewireApp {
         self.webshell_status_msg = None;
         self.decrypt_gen = self.decrypt_gen.wrapping_add(1);
         self.tls_decrypt_gen = self.tls_decrypt_gen.wrapping_add(1);
+        self.lateral_enrich_gen = self.lateral_enrich_gen.wrapping_add(1);
         self.bt_enrich_gen = self.bt_enrich_gen.wrapping_add(1);
         self.pending_bt_enrich = None;
         if let Some(flag) = self.subpcap_export_cancel.take() {
@@ -820,6 +842,7 @@ impl FutilewireApp {
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.intel_ui.evidence_exporting = false;
         self.tls_ui.decrypting = false;
+        self.lateral_ui.enriching = false;
         self.wireless_ui.decrypting = false;
         self.wireless_ui.enriching_bt = false;
     }
@@ -996,7 +1019,15 @@ impl FutilewireApp {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let storyline = build_storyline(
+                let auth_lateral = analyze_auth_lateral(&cap, &txns, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let lan_anomaly = analyze_lan_anomalies(&cap, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut storyline = build_storyline(
                     cap.path.display().to_string(),
                     &cap,
                     &intel,
@@ -1009,6 +1040,7 @@ impl FutilewireApp {
                     &artifacts,
                     &clues,
                 );
+                extend_storyline_with_m4(&mut storyline, &auth_lateral, &lan_anomaly);
                 let wireless_err = (!wireless_errs.is_empty()).then(|| wireless_errs.join("；"));
                 if cancel.load(Ordering::Relaxed) {
                     return None;
@@ -1033,6 +1065,8 @@ impl FutilewireApp {
                     wifi: Box::new(wifi),
                     bt: Box::new(bt),
                     tls_summary: Box::new(tls_summary),
+                    auth_lateral: Box::new(auth_lateral),
+                    lan_anomaly: Box::new(lan_anomaly),
                     wireless_err,
                 })
             }));
@@ -1557,6 +1591,8 @@ impl FutilewireApp {
                 let tunnel_findings = self.tunnel_findings.clone();
                 let artifacts = self.artifacts.clone();
                 let tls_summary = self.tls_summary.clone();
+                let auth_lat = self.auth_lateral_report.clone();
+                let lan_anom = self.lan_anomaly_report.clone();
                 let tx = self.tx.clone();
                 thread::spawn(move || {
                     let input = EvidenceInput {
@@ -1571,6 +1607,8 @@ impl FutilewireApp {
                         tunnel_findings: &tunnel_findings,
                         artifacts: &artifacts,
                         tls_summary: &tls_summary,
+                        auth_lateral: Some(&auth_lat),
+                        lan_anomaly: Some(&lan_anom),
                         diagnostics: &[],
                     };
                     let opts = EvidenceBundleOptions {
@@ -1855,6 +1893,9 @@ impl FutilewireApp {
                             self.bt_report = BtReport::default();
                             self.tls_summary = TlsSummary::default();
                             self.tls_ui.reset_for_new_capture();
+                            self.auth_lateral_report = AuthLateralReport::default();
+                            self.lan_anomaly_report = LanAnomalyReport::default();
+                            self.lateral_ui.reset_for_new_capture();
                             self.wireless_ui.reset_for_new_capture(
                                 index.stats.has_wireless,
                                 index.stats.has_bluetooth,
@@ -1914,6 +1955,8 @@ impl FutilewireApp {
                     wifi,
                     bt,
                     tls_summary,
+                    auth_lateral,
+                    lan_anomaly,
                     wireless_err,
                 } => {
                     if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
@@ -1936,6 +1979,8 @@ impl FutilewireApp {
                     self.wifi_report = *wifi;
                     self.bt_report = *bt;
                     self.tls_summary = *tls_summary;
+                    self.auth_lateral_report = *auth_lateral;
+                    self.lan_anomaly_report = *lan_anomaly;
                     if let Some((enrich_cap_gen, outcome)) = self.pending_bt_enrich.as_ref()
                         && *enrich_cap_gen == capture_gen
                     {
@@ -1981,6 +2026,42 @@ impl FutilewireApp {
                         Err(err) => {
                             self.tls_ui.status_msg =
                                 Some((format!("TLS 解密回灌失败：{err}"), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::LateralEnrichDone {
+                    capture_gen,
+                    enrich_gen,
+                    result,
+                } => {
+                    if enrich_gen != self.lateral_enrich_gen || capture_gen != self.capture_gen {
+                        if enrich_gen == self.lateral_enrich_gen {
+                            self.lateral_ui.enriching = false;
+                        }
+                        continue;
+                    }
+                    self.lateral_ui.enriching = false;
+                    match result {
+                        Ok(rep) => {
+                            let msg = if !rep.tshark_available {
+                                "未检测到可用 tshark，已降级保留纯 Rust 检测结果".to_string()
+                            } else {
+                                format!(
+                                    "tshark 增强完成：NTLM {}，Kerberos {}，SMB2 {}，HTTP2/QUIC {}",
+                                    rep.ntlm_rows.len(),
+                                    rep.kerberos_rows.len(),
+                                    rep.smb2_rows.len(),
+                                    rep.http2_quic_rows.len()
+                                )
+                            };
+                            let is_warn = !rep.tshark_available;
+                            self.lateral_ui.enrich_report = Some(rep);
+                            self.lateral_ui.status_msg = Some((msg, is_warn));
+                        }
+                        Err(err) => {
+                            self.lateral_ui.status_msg =
+                                Some((format!("tshark 增强失败：{err}"), true));
                         }
                     }
                     ctx.request_repaint();
@@ -2749,6 +2830,31 @@ impl FutilewireApp {
             true,
         ) {
             self.active_tab = ActiveTab::Tls;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        let lateral_total = self
+            .auth_lateral_report
+            .groups
+            .iter()
+            .filter(|g| g.is_bruteforce || g.compromised_suspected)
+            .count()
+            + self.auth_lateral_report.lateral_hints.len()
+            + self.lan_anomaly_report.arp_spoof_count
+            + usize::from(self.lan_anomaly_report.rogue_dhcp_suspected)
+            + self.lan_anomaly_report.icmp_redirects.len();
+        let lateral_badge = (lateral_total > 0).then(|| format!("{lateral_total}"));
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Endpoints,
+            "认证 / 内网",
+            lateral_badge.as_deref(),
+            self.active_tab == ActiveTab::Lateral,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Lateral;
             if !self.sidebar_pinned {
                 self.sidebar_hover_open = false;
             }
@@ -4861,6 +4967,63 @@ impl eframe::App for FutilewireApp {
                         }
                     }
                 }
+                ActiveTab::Lateral => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    if let Some(act) = show_lateral_view(
+                        ui,
+                        &t,
+                        &self.auth_lateral_report,
+                        &self.lan_anomaly_report,
+                        &self.tshark,
+                        scanning,
+                        &mut self.lateral_ui,
+                    ) {
+                        match act {
+                            LateralAction::ApplyFilter(expr) => {
+                                self.filter_input = expr;
+                                self.apply_filter();
+                                self.active_tab = ActiveTab::Packets;
+                            }
+                            LateralAction::JumpPacket(pkt_idx) => {
+                                self.active_tab = ActiveTab::Packets;
+                                self.select_packet(pkt_idx);
+                            }
+                            LateralAction::Rescan => self.spawn_workbench_scan(),
+                            LateralAction::EnrichWithTshark => {
+                                let capture_gen = self.capture_gen;
+                                self.lateral_enrich_gen = self.lateral_enrich_gen.wrapping_add(1);
+                                let enrich_gen = self.lateral_enrich_gen;
+                                let src = cap.path.clone();
+                                let bridge = self.tshark.clone();
+                                let tx = self.tx.clone();
+                                self.lateral_ui.enriching = true;
+                                self.lateral_ui.status_msg = Some((
+                                    "正在调用 tshark 提取 NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据..."
+                                        .to_string(),
+                                    false,
+                                ));
+                                thread::spawn(move || {
+                                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || bridge.enrich_lateral_metadata(&src, 500, Some(30)),
+                                    ))
+                                    .unwrap_or_else(|_| {
+                                        Err("tshark 增强后台线程发生内部异常".to_string())
+                                    });
+                                    let _ = tx.send(WorkerEvent::LateralEnrichDone {
+                                        capture_gen,
+                                        enrich_gen,
+                                        result: res,
+                                    });
+                                });
+                            }
+                        }
+                    }
+                }
                 ActiveTab::Wireless => {
                     let Some(cap) = self.capture.clone() else {
                         self.show_empty_state(ui);
@@ -5229,6 +5392,21 @@ mod tests {
         assert!(msg.contains("上限"));
 
         assert_eq!(bytes_to_hex_fast(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn lateral_ui_reset_clears_state() {
+        let mut ui = LateralUiState {
+            search: "alice".to_string(),
+            enriching: true,
+            status_msg: Some(("running".to_string(), false)),
+            enrich_report: Some(LateralEnrichReport::default()),
+        };
+        ui.reset_for_new_capture();
+        assert!(ui.search.is_empty());
+        assert!(!ui.enriching);
+        assert!(ui.status_msg.is_none());
+        assert!(ui.enrich_report.is_none());
     }
 
     #[test]

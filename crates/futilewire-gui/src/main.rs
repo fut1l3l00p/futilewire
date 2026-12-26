@@ -7,6 +7,7 @@ mod fonts;
 mod hex;
 mod icons;
 mod intel_ui;
+mod lateral_ui;
 mod overview;
 mod prefs;
 mod theme;
