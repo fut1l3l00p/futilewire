@@ -13,17 +13,12 @@ use crate::model::{
 use crate::protocols::{self, ParsedPacket};
 
 const MAX_RAW_CAPLEN: usize = 16 * 1024 * 1024;
-
-fn field_needs_raw(field: FieldId) -> bool {
-    matches!(
-        field,
-        FieldId::IpLen | FieldId::IpProto | FieldId::IpTtl | FieldId::TcpLen | FieldId::UdpLength
-    )
-}
+const MAX_FILTER_EXPR_LEN: usize = 4096;
+const MAX_FILTER_DEPTH: usize = 64;
 
 /// Fields whose values cannot be answered from sparse [`PacketMeta`] and
-/// therefore always need the on-disk packet bytes, even when metadata exists.
-fn field_needs_raw_always(field: FieldId) -> bool {
+/// therefore require reading and re-parsing the on-disk packet bytes.
+fn field_needs_raw(field: FieldId) -> bool {
     matches!(
         field,
         FieldId::IpLen | FieldId::IpProto | FieldId::IpTtl | FieldId::TcpLen | FieldId::UdpLength
@@ -42,41 +37,18 @@ fn ast_needs_raw(expr: &Expr) -> bool {
     }
 }
 
-fn ast_needs_raw_always(expr: &Expr) -> bool {
-    match expr {
-        Expr::Or(a, b) | Expr::And(a, b) => ast_needs_raw_always(a) || ast_needs_raw_always(b),
-        Expr::Not(a) => ast_needs_raw_always(a),
-        Expr::Has(field)
-        | Expr::Compare { field, .. }
-        | Expr::Contains { field, .. }
-        | Expr::Matches { field, .. }
-        | Expr::In { field, .. } => field_needs_raw_always(*field),
-    }
-}
-
-fn ast_uses_http_host(expr: &Expr) -> bool {
-    match expr {
-        Expr::Or(a, b) | Expr::And(a, b) => ast_uses_http_host(a) || ast_uses_http_host(b),
-        Expr::Not(a) => ast_uses_http_host(a),
-        Expr::Has(field)
-        | Expr::Compare { field, .. }
-        | Expr::Contains { field, .. }
-        | Expr::Matches { field, .. }
-        | Expr::In { field, .. } => {
-            matches!(field, FieldId::HttpHost | FieldId::HttpRequestFullUri)
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldId {
+    Frame,
     FrameNumber,
     FrameLen,
     FrameCapLen,
     FrameTimeRelative,
+    Ip,
     IpAddr,
     IpSrc,
     IpDst,
+    Ipv6,
     Ipv6Addr,
     Ipv6Src,
     Ipv6Dst,
@@ -119,6 +91,8 @@ enum FieldId {
     TlsAlpn,
     Ftp,
     Smtp,
+    Wlan,
+    Bthci,
 }
 
 fn is_known_bare_tshark_proto(name: &str) -> bool {
@@ -196,18 +170,25 @@ fn is_known_bare_tshark_proto(name: &str) -> bool {
             | "dnp3"
             | "bacnet"
             | "s7comm"
+            | "eth"
+            | "ip"
+            | "ipv6"
+            | "frame"
     )
 }
 
 fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
     let id = match name {
+        "frame" => FieldId::Frame,
         "frame.number" => FieldId::FrameNumber,
         "frame.len" => FieldId::FrameLen,
         "frame.cap_len" => FieldId::FrameCapLen,
         "frame.time_relative" => FieldId::FrameTimeRelative,
+        "ip" => FieldId::Ip,
         "ip.addr" => FieldId::IpAddr,
         "ip.src" => FieldId::IpSrc,
         "ip.dst" => FieldId::IpDst,
+        "ipv6" => FieldId::Ipv6,
         "ipv6.addr" => FieldId::Ipv6Addr,
         "ipv6.src" => FieldId::Ipv6Src,
         "ipv6.dst" => FieldId::Ipv6Dst,
@@ -250,6 +231,8 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
         "tls.alpn" => FieldId::TlsAlpn,
         "ftp" => FieldId::Ftp,
         "smtp" => FieldId::Smtp,
+        "wlan" => FieldId::Wlan,
+        "bthci" | "bluetooth" => FieldId::Bthci,
         _ => {
             if !name.is_empty()
                 && (name.contains('.') || is_known_bare_tshark_proto(&name.to_ascii_lowercase()))
@@ -499,6 +482,7 @@ enum Expr {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -534,11 +518,23 @@ impl Parser {
         Ok(left)
     }
 
+    fn enter_depth(&mut self) -> Result<(), FilterError> {
+        if self.depth >= MAX_FILTER_DEPTH {
+            return Err(FilterError::Syntax(format!(
+                "过滤表达式嵌套深度超过上限 {MAX_FILTER_DEPTH}"
+            )));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn parse_not(&mut self) -> Result<Expr, FilterError> {
         if matches!(self.peek(), Some(Token::Not)) {
             self.pos += 1;
-            let inner = self.parse_not()?;
-            return Ok(Expr::Not(Box::new(inner)));
+            self.enter_depth()?;
+            let inner = self.parse_not();
+            self.depth -= 1;
+            return Ok(Expr::Not(Box::new(inner?)));
         }
         self.parse_primary()
     }
@@ -546,7 +542,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, FilterError> {
         match self.next() {
             Some(Token::LParen) => {
-                let inner = self.parse_or()?;
+                self.enter_depth()?;
+                let inner = self.parse_or();
+                self.depth -= 1;
+                let inner = inner?;
                 match self.next() {
                     Some(Token::RParen) => Ok(inner),
                     _ => Err(FilterError::Syntax("缺少右括号 ')'".to_string())),
@@ -652,11 +651,20 @@ impl Parser {
 }
 
 fn parse_filter(expr: &str) -> Result<Expr, FilterError> {
+    if expr.len() > MAX_FILTER_EXPR_LEN {
+        return Err(FilterError::Syntax(format!(
+            "过滤表达式长度超过上限 {MAX_FILTER_EXPR_LEN} 字节"
+        )));
+    }
     let tokens = tokenize(expr)?;
     if tokens.is_empty() {
         return Err(FilterError::Syntax("空表达式".to_string()));
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let ast = parser.parse_or()?;
     if parser.pos != parser.tokens.len() {
         return Err(FilterError::Syntax(format!(
@@ -694,7 +702,6 @@ struct PacketCtx<'a> {
     is_b2a: bool,
     has_ts: bool,
     tcp_flags_fast: Option<u8>,
-    stream_http_hosts: Option<&'a HashMap<u32, String>>,
     tcp_stream_ord: &'a HashMap<u32, u32>,
     udp_stream_ord: &'a HashMap<u32, u32>,
 }
@@ -764,15 +771,6 @@ impl<'a> PacketCtx<'a> {
         self.parsed
             .and_then(|p| p.http_host.as_deref())
             .or_else(|| self.meta.and_then(|m| m.http_host.as_deref()))
-            .or_else(|| {
-                if self.record.stream_id == NO_STREAM {
-                    None
-                } else {
-                    self.stream_http_hosts
-                        .and_then(|hosts| hosts.get(&self.record.stream_id))
-                        .map(String::as_str)
-                }
-            })
     }
 
     fn http_full_uri(&self) -> Option<String> {
@@ -838,12 +836,27 @@ fn layer_field_number(
 fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
     let flags = ctx.flags();
     match field {
+        FieldId::Frame => vec![Scalar::Num(1)],
         FieldId::FrameNumber => vec![Scalar::Num(ctx.index as i128 + 1)],
         FieldId::FrameLen => vec![Scalar::Num(ctx.record.origlen as i128)],
         FieldId::FrameCapLen => vec![Scalar::Num(ctx.record.caplen as i128)],
         FieldId::FrameTimeRelative => {
             if ctx.has_ts {
                 vec![Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0)]
+            } else {
+                Vec::new()
+            }
+        }
+        FieldId::Ip => {
+            if flags & (proto::IPV4 | proto::IPV6) != 0 {
+                vec![Scalar::Num(1)]
+            } else {
+                Vec::new()
+            }
+        }
+        FieldId::Ipv6 => {
+            if flags & proto::IPV6 != 0 {
+                vec![Scalar::Num(1)]
             } else {
                 Vec::new()
             }
@@ -1137,6 +1150,20 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
                 Vec::new()
             }
         }
+        FieldId::Wlan => {
+            if flags & proto::WIRELESS_80211 != 0 {
+                vec![Scalar::Num(1)]
+            } else {
+                Vec::new()
+            }
+        }
+        FieldId::Bthci => {
+            if flags & proto::BLUETOOTH != 0 {
+                vec![Scalar::Num(1)]
+            } else {
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -1165,21 +1192,6 @@ fn coerced_rhs(lhs: &Scalar, literal: &str, quoted: bool) -> Option<Scalar> {
     }
 }
 
-fn parse_ipv4_cidr(literal: &str) -> Option<(u32, u32)> {
-    let (ip_str, prefix_str) = literal.trim().split_once('/')?;
-    let ip: std::net::Ipv4Addr = ip_str.trim().parse().ok()?;
-    let prefix: u32 = prefix_str.trim().parse().ok()?;
-    if prefix > 32 {
-        return None;
-    }
-    let mask = if prefix == 0 {
-        0u32
-    } else {
-        u32::MAX << (32 - prefix)
-    };
-    Some((u32::from(ip) & mask, mask))
-}
-
 fn compare_scalar(lhs: &Scalar, rhs: &Scalar, op: CmpOp) -> bool {
     match (lhs, rhs) {
         (Scalar::Num(a), Scalar::Num(b)) => match op {
@@ -1200,23 +1212,14 @@ fn compare_scalar(lhs: &Scalar, rhs: &Scalar, op: CmpOp) -> bool {
         },
         (Scalar::Float(a), Scalar::Num(b)) => compare_f64(*a, *b as f64, op),
         (Scalar::Num(a), Scalar::Float(b)) => compare_f64(*a as f64, *b, op),
-        (Scalar::Str(a), Scalar::Str(b)) => {
-            if matches!(op, CmpOp::Eq | CmpOp::Ne)
-                && let Some((net, mask)) = parse_ipv4_cidr(b)
-                && let Ok(ip) = a.parse::<std::net::Ipv4Addr>()
-            {
-                let in_net = (u32::from(ip) & mask) == net;
-                return if op == CmpOp::Eq { in_net } else { !in_net };
-            }
-            match op {
-                CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
-                CmpOp::Gt => a > b,
-                CmpOp::Ge => a >= b,
-                CmpOp::Lt => a < b,
-                CmpOp::Le => a <= b,
-            }
-        }
+        (Scalar::Str(a), Scalar::Str(b)) => match op {
+            CmpOp::Eq => a == b,
+            CmpOp::Ne => a != b,
+            CmpOp::Gt => a > b,
+            CmpOp::Ge => a >= b,
+            CmpOp::Lt => a < b,
+            CmpOp::Le => a <= b,
+        },
         _ => false,
     }
 }
@@ -1391,22 +1394,6 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
     }
     let ast = parse_filter(trimmed)?;
     let needs_raw = ast_needs_raw(&ast);
-    let needs_raw_always = ast_needs_raw_always(&ast);
-
-    let stream_http_hosts = if ast_uses_http_host(&ast) {
-        let mut hosts = HashMap::new();
-        for (pkt_idx, meta) in &index.meta {
-            if let Some(host) = &meta.http_host
-                && let Some(rec) = index.packets.get(*pkt_idx as usize)
-                && rec.stream_id != NO_STREAM
-            {
-                hosts.entry(rec.stream_id).or_insert_with(|| host.clone());
-            }
-        }
-        Some(hosts)
-    } else {
-        None
-    };
 
     let mut tcp_stream_ord = HashMap::new();
     let mut udp_stream_ord = HashMap::new();
@@ -1433,9 +1420,7 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
     for (i, record) in index.packets.iter().enumerate() {
         let meta = index.meta.get(&(i as u32));
         let mut parsed_storage: Option<ParsedPacket> = None;
-        let parse_needed = needs_raw
-            && record.caplen as usize <= MAX_RAW_CAPLEN
-            && (meta.is_none() || needs_raw_always);
+        let parse_needed = needs_raw && record.caplen as usize <= MAX_RAW_CAPLEN;
         if parse_needed {
             if file.is_none() {
                 file = Some(std::fs::File::open(&index.path).map_err(|err| {
@@ -1448,7 +1433,11 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
             raw.resize(record.caplen as usize, 0);
             f.read_exact(&mut raw)
                 .map_err(|err| FilterError::Io(format!("读取抓包数据失败：{err}")))?;
-            parsed_storage = Some(protocols::parse_packet(&raw, record.link_type));
+            let normalized = index.normalize_btsnoop_bytes(i, record, &raw);
+            parsed_storage = Some(protocols::parse_packet(
+                normalized.as_ref(),
+                record.link_type,
+            ));
         }
         let parsed = parsed_storage.as_ref();
         let mut endpoints = index.packet_endpoints_with_fallback(i);
@@ -1473,7 +1462,6 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
             is_b2a: index.packet_is_b2a_fast(i),
             has_ts: index.packet_has_timestamp(i),
             tcp_flags_fast: index.packet_tcp_flags_fast(i),
-            stream_http_hosts: stream_http_hosts.as_ref(),
             tcp_stream_ord: &tcp_stream_ord,
             udp_stream_ord: &udp_stream_ord,
         };
@@ -1487,6 +1475,27 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parser_rejects_deep_nesting_and_oversized_expressions() {
+        let idx = empty_index();
+        let nested = format!("{}tcp{}", "(".repeat(200), ")".repeat(200));
+        assert!(matches!(
+            filter_packets(&idx, &nested).unwrap_err(),
+            FilterError::Syntax(_)
+        ));
+        let many_nots = format!("{}tcp", "not ".repeat(200));
+        assert!(matches!(
+            filter_packets(&idx, &many_nots).unwrap_err(),
+            FilterError::Syntax(_)
+        ));
+        let too_long = format!("{}tcp", "not ".repeat(1500));
+        assert!(matches!(
+            filter_packets(&idx, &too_long).unwrap_err(),
+            FilterError::Syntax(_)
+        ));
+        assert_eq!(filter_packets(&idx, "!tcp").unwrap(), Vec::<u32>::new());
+    }
 
     #[test]
     fn parser_handles_precedence_and_parens() {
@@ -1561,7 +1570,185 @@ mod tests {
             reassembled_frags: std::collections::HashMap::new(),
             non_stream_endpoints: std::collections::HashMap::new(),
             tcp_flags_per_pkt: Vec::new(),
+            btsnoop_datalink: 0,
+            btsnoop_flags: Vec::new(),
             max_global_bytes: 512 * 1024 * 1024,
         }
+    }
+
+    #[test]
+    fn wlan_and_bthci_filters_match_proto_flags_without_file_io() {
+        let mut index = empty_index();
+        index.packets = vec![
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 0,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::WIRELESS_80211,
+                link_type: 105,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 1,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::BLUETOOTH,
+                link_type: 187,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 2,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::TCP,
+                link_type: 1,
+            },
+        ];
+        index.dir_b2a = vec![0u8; 1];
+        index.ts_missing = vec![0u8; 1];
+        // The path does not exist: pure-Rust evaluation must not open it.
+        assert_eq!(filter_packets(&index, "wlan").unwrap(), vec![0]);
+        assert_eq!(filter_packets(&index, "bthci").unwrap(), vec![1]);
+        assert_eq!(filter_packets(&index, "bluetooth").unwrap(), vec![1]);
+        assert_eq!(filter_packets(&index, "wlan || bthci").unwrap(), vec![0, 1]);
+        assert_eq!(filter_packets(&index, "wlan == 1").unwrap(), vec![0]);
+        assert_eq!(filter_packets(&index, "tcp").unwrap(), vec![2]);
+    }
+
+    #[test]
+    fn bare_ip_ipv6_frame_and_eth_fallback_work() {
+        let mut index = empty_index();
+        index.packets = vec![
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 0,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 1,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::IPV6 | proto::UDP,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 2,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::ARP,
+                link_type: 1,
+            },
+        ];
+        index.dir_b2a = vec![0u8; 1];
+        index.ts_missing = vec![0u8; 1];
+        assert_eq!(filter_packets(&index, "ip").unwrap(), vec![0, 1]);
+        assert_eq!(filter_packets(&index, "ipv6").unwrap(), vec![1]);
+        assert_eq!(filter_packets(&index, "frame").unwrap(), vec![0, 1, 2]);
+        assert!(matches!(
+            filter_packets(&index, "eth"),
+            Err(FilterError::NeedsTshark(_))
+        ));
+    }
+
+    #[test]
+    fn http_host_does_not_bleed_to_response_and_cidr_only_applies_to_ip_fields() {
+        let mut index = empty_index();
+        index.packets = vec![
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 0,
+                caplen: 0,
+                origlen: 0,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 1,
+                caplen: 0,
+                origlen: 0,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+                link_type: 1,
+            },
+            PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 2,
+                caplen: 0,
+                origlen: 0,
+                stream_id: NO_STREAM,
+                proto_flags: proto::IPV4 | proto::UDP | proto::DNS,
+                link_type: 1,
+            },
+        ];
+        index.streams.push(StreamSummary {
+            id: 0,
+            proto_stream_ord: 0,
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3)),
+            dst_ip: IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34)),
+            src_port: 50000,
+            dst_port: 80,
+            packet_count: 2,
+            bytes_a2b: 100,
+            bytes_b2a: 100,
+            first_pkt: 0,
+            last_pkt: 1,
+            truncated: false,
+            app_proto: Some("HTTP".to_string()),
+        });
+        index.meta.insert(
+            0,
+            PacketMeta {
+                summary: "GET / HTTP/1.1".to_string(),
+                http_method: Some("GET".to_string()),
+                http_host: Some("example.com".to_string()),
+                ..Default::default()
+            },
+        );
+        index.meta.insert(
+            1,
+            PacketMeta {
+                summary: "HTTP/1.1 200 OK".to_string(),
+                http_status: Some(200),
+                ..Default::default()
+            },
+        );
+        index.meta.insert(
+            2,
+            PacketMeta {
+                summary: "DNS query".to_string(),
+                dns_qname: Some("10.1.2.3".to_string()),
+                ..Default::default()
+            },
+        );
+        index.dir_b2a = vec![0u8; 1];
+        index.ts_missing = vec![0u8; 1];
+
+        assert_eq!(
+            filter_packets(&index, r#"http.host == "example.com""#).unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, r#"dns.qry.name == "10.0.0.0/8""#).unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            filter_packets(&index, r#"ip.addr == "10.0.0.0/8""#).unwrap(),
+            vec![0, 1]
+        );
     }
 }

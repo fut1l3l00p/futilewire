@@ -9,18 +9,19 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact, FilterError,
-    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, NO_STREAM,
-    PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload, TunnelFinding,
-    UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig, analyze_dns_covert_cancellable,
-    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
-    analyze_sql_blind_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
+    BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact,
+    FilterError, HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport,
+    NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload,
+    TunnelFinding, UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig, WifiReport,
+    analyze_bluetooth_cancellable, analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable,
+    analyze_intel_cancellable, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
+    analyze_usb_hid_cancellable, analyze_webshells_cancellable, analyze_wifi_cancellable,
     audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
-    build_storyline, decode_stream_segments_cancellable, extract_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues_cancellable, index_capture,
-    proto, render_storyline_markdown, run_decode_chain_cancellable, search_clues_cancellable,
+    build_storyline, decode_stream_segments_cancellable, default_quarantine_dir, filter_packets,
+    find_default_clues_cancellable, index_capture_cancellable, proto, render_storyline_markdown,
+    run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
 };
-use futilewire_tshark::{TsharkBridge, TsharkStatus};
+use futilewire_tshark::{TsharkBridge, TsharkError, TsharkStatus};
 
 use crate::analysis_ui::{AnalysisAction, AnalysisUiState, show_analysis_view};
 use crate::decode_ui::{DecodeAction, DecodeUiState, show_decode_view};
@@ -31,6 +32,7 @@ use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline
 use crate::overview::{OverviewAction, OverviewStats, OverviewUiState, show_overview_dashboard};
 use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
+use crate::wireless_ui::{WirelessAction, WirelessUiState, show_wireless_view};
 use crate::workbench::{Bookmark, WorkbenchAction, WorkbenchState, show_workbench};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,6 +45,7 @@ enum ActiveTab {
     Analysis,
     Intel,
     Storyline,
+    Wireless,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,6 +78,66 @@ fn split_endpoint_ip(ep: &str) -> (&str, bool) {
 
 type WebshellRescanPayload = (Vec<WebshellFinding>, Box<IntelReport>, Box<StorylineReport>);
 
+#[derive(Clone, Debug, Default)]
+struct BtEnrichOutcome {
+    att_rows: usize,
+    obex_rows: usize,
+    att_missing: bool,
+    obex_missing: bool,
+    att_truncated: bool,
+    obex_truncated: bool,
+    limit: usize,
+}
+
+fn apply_bt_enrich_outcome(bt: &mut BtReport, outcome: &BtEnrichOutcome) -> String {
+    if outcome.att_missing {
+        let m = "tshark 缺少 btatt 字段，跳过 ATT 交叉计数".to_string();
+        if !bt.notes.contains(&m) {
+            bt.notes.push(m);
+        }
+    }
+    if outcome.obex_missing {
+        let m = "tshark 缺少 obex 字段，跳过 OBEX 交叉计数".to_string();
+        if !bt.notes.contains(&m) {
+            bt.notes.push(m);
+        }
+    }
+    if outcome.att_missing && outcome.obex_missing {
+        let m = "tshark 缺少全部蓝牙交叉统计字段，未完成交叉计数".to_string();
+        if !bt.notes.contains(&m) {
+            bt.notes.push(m.clone());
+        }
+        return m;
+    }
+    let useful = outcome.att_rows + outcome.obex_rows;
+    if useful > 0 {
+        bt.tshark_enriched = true;
+    }
+    let trunc_hint = if outcome.att_truncated || outcome.obex_truncated {
+        format!("（已达 {} 行上限，结果可能截断）", outcome.limit)
+    } else {
+        String::new()
+    };
+    let note = format!(
+        "tshark 交叉计数：ATT 行 {} 条，OBEX 行 {} 条{trunc_hint}",
+        outcome.att_rows, outcome.obex_rows
+    );
+    if !bt.notes.contains(&note) {
+        bt.notes.push(note.clone());
+    }
+    note
+}
+
+fn bytes_to_hex_fast(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 enum WorkerEvent {
     IndexProgress {
         capture_gen: u64,
@@ -101,6 +164,19 @@ enum WorkerEvent {
         usb_hid: Box<UsbHidResult>,
         intel: Box<IntelReport>,
         storyline: Box<StorylineReport>,
+        wifi: Box<WifiReport>,
+        bt: Box<BtReport>,
+        wireless_err: Option<String>,
+    },
+    WifiDecryptDone {
+        capture_gen: u64,
+        decrypt_gen: u64,
+        result: Result<PathBuf, String>,
+    },
+    BtTsharkEnrichDone {
+        capture_gen: u64,
+        enrich_gen: u64,
+        result: Result<BtEnrichOutcome, String>,
     },
     WorkbenchScanFailed {
         capture_gen: u64,
@@ -218,7 +294,7 @@ pub struct FutilewireApp {
     // M1b Workbench state
     http_txns: Arc<Vec<HttpTransaction>>,
     http_paths: Vec<HttpPathNode>,
-    artifacts: Vec<ExtractedArtifact>,
+    artifacts: Arc<Vec<ExtractedArtifact>>,
     clues: Vec<ClueHit>,
     web_findings: Vec<WebFinding>,
     webshell_findings: Vec<WebshellFinding>,
@@ -229,6 +305,17 @@ pub struct FutilewireApp {
     usb_hid: UsbHidResult,
     intel_report: IntelReport,
     storyline_report: Option<StorylineReport>,
+    wifi_report: WifiReport,
+    bt_report: BtReport,
+    wireless_ui: WirelessUiState,
+    origin_capture_path: Option<PathBuf>,
+    pending_origin_path: Option<PathBuf>,
+    pending_decrypted_reopen: bool,
+    decrypt_gen: u64,
+    bt_enrich_gen: u64,
+    pending_bt_enrich: Option<(u64, BtEnrichOutcome)>,
+    temp_decrypt_files: Vec<PathBuf>,
+    index_cancel: Option<Arc<AtomicBool>>,
     decode_ui: DecodeUiState,
     analysis_ui: AnalysisUiState,
     intel_ui: IntelUiState,
@@ -312,7 +399,7 @@ impl FutilewireApp {
             focus_filter_next: false,
             http_txns: Arc::new(Vec::new()),
             http_paths: Vec::new(),
-            artifacts: Vec::new(),
+            artifacts: Arc::new(Vec::new()),
             clues: Vec::new(),
             web_findings: Vec::new(),
             webshell_findings: Vec::new(),
@@ -323,6 +410,17 @@ impl FutilewireApp {
             usb_hid: UsbHidResult::default(),
             intel_report: IntelReport::default(),
             storyline_report: None,
+            wifi_report: WifiReport::default(),
+            bt_report: BtReport::default(),
+            wireless_ui: WirelessUiState::default(),
+            origin_capture_path: None,
+            pending_origin_path: None,
+            pending_decrypted_reopen: false,
+            decrypt_gen: 0,
+            bt_enrich_gen: 0,
+            pending_bt_enrich: None,
+            temp_decrypt_files: Vec::new(),
+            index_cancel: None,
             decode_ui: DecodeUiState::default(),
             analysis_ui: AnalysisUiState::default(),
             intel_ui: IntelUiState::default(),
@@ -385,6 +483,11 @@ impl FutilewireApp {
         self.webshell_rescanning = false;
         self.webshell_rescan_gen = self.webshell_rescan_gen.wrapping_add(1);
         self.webshell_status_msg = None;
+        self.decrypt_gen = self.decrypt_gen.wrapping_add(1);
+        self.bt_enrich_gen = self.bt_enrich_gen.wrapping_add(1);
+        self.pending_bt_enrich = None;
+        self.wireless_ui.decrypting = false;
+        self.wireless_ui.enriching_bt = false;
     }
 
     fn spawn_workbench_scan(&mut self) {
@@ -407,12 +510,22 @@ impl FutilewireApp {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let txns = extract_http_transactions(&cap, 16 * 1024 * 1024);
+                let txns = futilewire_core::extract_http_transactions_budgeted_cancellable(
+                    &cap,
+                    16 * 1024 * 1024,
+                    cap.max_global_bytes,
+                    Some(&cancel),
+                );
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
                 let paths = build_http_path_tree(&txns);
-                let artifacts = extract_artifacts(&cap, &txns, 32 * 1024 * 1024);
+                let (mut artifacts, _extract_diag) = futilewire_core::extract_artifacts_cancellable(
+                    &cap,
+                    &txns,
+                    32 * 1024 * 1024,
+                    Some(&cancel),
+                );
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -504,6 +617,47 @@ impl FutilewireApp {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                let mut wireless_errs: Vec<String> = Vec::new();
+                let wifi = if cap.stats.has_wireless {
+                    match analyze_wifi_cancellable(&cap, Some(&cancel)) {
+                        Ok(w) => w,
+                        Err(e) => {
+                            wireless_errs.push(format!("WiFi 分析异常：{e}"));
+                            WifiReport::default()
+                        }
+                    }
+                } else {
+                    WifiReport::default()
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let bt = if cap.stats.has_bluetooth {
+                    match analyze_bluetooth_cancellable(&cap, Some(&cancel)) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            wireless_errs.push(format!("蓝牙分析异常：{e}"));
+                            BtReport::default()
+                        }
+                    }
+                } else {
+                    BtReport::default()
+                };
+                if !bt.obex_files.is_empty() {
+                    let mut existing_shas: std::collections::HashSet<String> =
+                        artifacts.iter().map(|a| a.sha256.clone()).collect();
+                    for obex in &bt.obex_files {
+                        if artifacts.len() >= futilewire_core::MAX_EXTRACTED_ARTIFACTS {
+                            break;
+                        }
+                        if existing_shas.insert(obex.artifact.sha256.clone()) {
+                            let mut art = obex.artifact.clone();
+                            art.source = futilewire_core::ArtifactSource::BluetoothObex;
+                            art.id = artifacts.len();
+                            artifacts.push(art);
+                        }
+                    }
+                }
                 let storyline = build_storyline(
                     cap.path.display().to_string(),
                     &cap,
@@ -517,6 +671,10 @@ impl FutilewireApp {
                     &artifacts,
                     &clues,
                 );
+                let wireless_err = (!wireless_errs.is_empty()).then(|| wireless_errs.join("；"));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 Some(WorkerEvent::WorkbenchScanDone {
                     capture_gen,
                     scan_gen,
@@ -534,6 +692,9 @@ impl FutilewireApp {
                     usb_hid: Box::new(usb_hid),
                     intel: Box::new(intel),
                     storyline: Box::new(storyline),
+                    wifi: Box::new(wifi),
+                    bt: Box::new(bt),
+                    wireless_err,
                 })
             }));
             match outcome {
@@ -717,7 +878,61 @@ impl FutilewireApp {
         }
     }
 
+    fn remove_ephemeral_decrypt_path(path: &std::path::Path) -> Result<(), std::io::Error> {
+        let res = std::fs::remove_file(path);
+        if let Some(dir) = path.parent()
+            && dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("futilewire_wdec_"))
+        {
+            let _ = std::fs::remove_dir(dir);
+        }
+        res
+    }
+
+    fn cleanup_temp_decrypt_files(&mut self, keep: Option<&PathBuf>) {
+        let mut retained = Vec::new();
+        let loading = self.loading_path.as_ref();
+        for p in self.temp_decrypt_files.drain(..) {
+            if keep == Some(&p) || loading == Some(&p) {
+                retained.push(p);
+                continue;
+            }
+            match Self::remove_ephemeral_decrypt_path(&p) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    // Retain failed removals so subsequent transitions / Drop retry cleanup (DS3-15).
+                    retained.push(p);
+                }
+            }
+        }
+        self.temp_decrypt_files = retained;
+    }
+
+    fn evidence_capture_path<'a>(&'a self, cap: &'a CaptureIndex) -> &'a PathBuf {
+        self.origin_capture_path.as_ref().unwrap_or(&cap.path)
+    }
+
     fn open_capture(&mut self, path: PathBuf) {
+        self.open_capture_inner(path, false);
+    }
+
+    fn open_capture_inner(&mut self, path: PathBuf, is_decrypted_reopen: bool) {
+        // Defer updating `origin_capture_path` and deleting previous temp decrypt files
+        // until the new index succeeds so a failed open keeps the current session intact.
+        self.pending_decrypted_reopen = is_decrypted_reopen;
+        if is_decrypted_reopen {
+            self.pending_origin_path = self.origin_capture_path.clone();
+        } else {
+            self.pending_origin_path = Some(path.clone());
+        }
+        if let Some(prev) = self.index_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let index_cancel = Arc::new(AtomicBool::new(false));
+        self.index_cancel = Some(index_cancel.clone());
         self.cancel_workbench_tasks();
         self.cancel_decode_task(true);
         self.capture_gen = self.capture_gen.wrapping_add(1);
@@ -745,24 +960,30 @@ impl FutilewireApp {
 
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let config = ReassemblyConfig::default();
-            let mut last_emit = 0u64;
-            let result = index_capture(&path, &config, |progress| {
-                if progress.packets_indexed.saturating_sub(last_emit) >= 2_000
-                    || progress.bytes_read == progress.total_bytes
-                {
-                    last_emit = progress.packets_indexed;
-                    let _ = tx.send(WorkerEvent::IndexProgress {
-                        capture_gen,
-                        progress,
-                    });
-                }
-            })
-            .map(|idx| {
-                let stats = OverviewStats::compute(&idx);
-                Box::new((idx, stats))
-            })
-            .map_err(|e| e.to_string());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let config = ReassemblyConfig::default();
+                let mut last_emit = 0u64;
+                index_capture_cancellable(&path, &config, Some(&index_cancel), |progress| {
+                    if progress.packets_indexed.saturating_sub(last_emit) >= 2_000
+                        || progress.bytes_read == progress.total_bytes
+                    {
+                        last_emit = progress.packets_indexed;
+                        let _ = tx.send(WorkerEvent::IndexProgress {
+                            capture_gen,
+                            progress,
+                        });
+                    }
+                })
+                .map(|idx| {
+                    let stats = OverviewStats::compute(&idx);
+                    Box::new((idx, stats))
+                })
+                .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("索引后台线程发生内部异常".to_string()));
+            if index_cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::IndexDone {
                 capture_gen,
                 result,
@@ -808,11 +1029,23 @@ impl FutilewireApp {
                 else {
                     return;
                 };
-                if let Some(cap_dir) = cap.path.parent()
-                    && futilewire_core::extract::is_same_or_inside_dir(cap_dir, &dest)
+                let evidence_path = self.evidence_capture_path(cap);
+                let dest_dir = dest
+                    .parent()
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                if futilewire_core::extract::try_is_inside_capture_tree(evidence_path, dest_dir)
+                    .unwrap_or(true)
                 {
                     self.intel_ui.export_status =
                         Some(("禁止将报告导出到原抓包文件所在目录树内".to_string(), true));
+                    return;
+                }
+                if std::fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file())
+                {
+                    self.intel_ui.export_status =
+                        Some(("安全拒绝：目标路径是符号链接或非常规文件".to_string(), true));
                     return;
                 }
                 let content = if is_json {
@@ -821,7 +1054,14 @@ impl FutilewireApp {
                     Ok(render_storyline_markdown(sl))
                 };
                 match content.and_then(|txt| {
-                    std::fs::write(&dest, txt).map_err(|e| format!("写入失败：{e}"))
+                    use std::io::Write as _;
+                    let mut f = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&dest)
+                        .map_err(|e| format!("排他创建失败（请指定不存在的新文件）：{e}"))?;
+                    f.write_all(txt.as_bytes())
+                        .map_err(|e| format!("写入失败：{e}"))
                 }) {
                     Ok(()) => {
                         self.intel_ui.export_status =
@@ -924,7 +1164,12 @@ impl FutilewireApp {
         let capture_gen = self.capture_gen;
         self.stream_gen = self.stream_gen.wrapping_add(1);
         let stream_gen = self.stream_gen;
-        self.stream_id_input = stream_id.to_string();
+        self.stream_id_input = self
+            .capture
+            .as_ref()
+            .and_then(|c| c.proto_stream_ord_for(stream_id))
+            .unwrap_or(stream_id)
+            .to_string();
         self.active_tab = ActiveTab::Stream;
         self.stream_loading = true;
         self.stream_error = None;
@@ -982,19 +1227,36 @@ impl FutilewireApp {
                     if capture_gen != self.capture_gen {
                         continue;
                     }
-                    self.loading_path = None;
+                    let failed_path = self.loading_path.take();
+                    self.index_cancel = None;
                     match result {
                         Ok(boxed) => {
                             let (index, stats) = *boxed;
                             let cap_path = index.path.clone();
-                            self.prefs.push_recent(cap_path);
-                            self.prefs.save();
+                            let was_decrypted_reopen = self.pending_decrypted_reopen;
+                            self.pending_decrypted_reopen = false;
+                            if let Some(pending_origin) = self.pending_origin_path.take() {
+                                self.origin_capture_path = Some(pending_origin);
+                            }
+                            if was_decrypted_reopen {
+                                self.cleanup_temp_decrypt_files(Some(&cap_path));
+                            } else {
+                                self.cleanup_temp_decrypt_files(None);
+                                self.prefs.push_recent(cap_path);
+                                self.prefs.save();
+                            }
+                            let prev_wireless_msg = if was_decrypted_reopen {
+                                self.wireless_ui.status_msg.clone()
+                            } else {
+                                None
+                            };
                             self.overview_stats = stats;
+                            self.overview_ui.reset_caches();
                             self.visible_indices = (0..index.packets.len() as u32).collect();
                             let has_packets = !index.packets.is_empty();
                             self.http_txns = Arc::new(Vec::new());
                             self.http_paths.clear();
-                            self.artifacts.clear();
+                            self.artifacts = Arc::new(Vec::new());
                             self.clues.clear();
                             self.web_findings.clear();
                             self.webshell_findings.clear();
@@ -1005,6 +1267,15 @@ impl FutilewireApp {
                             self.usb_hid = UsbHidResult::default();
                             self.intel_report = IntelReport::default();
                             self.storyline_report = None;
+                            self.wifi_report = WifiReport::default();
+                            self.bt_report = BtReport::default();
+                            self.wireless_ui.reset_for_new_capture(
+                                index.stats.has_wireless,
+                                index.stats.has_bluetooth,
+                            );
+                            if let Some(msg) = prev_wireless_msg {
+                                self.wireless_ui.status_msg = Some(msg);
+                            }
                             self.intel_ui.export_status = None;
                             self.analysis_ui.reset_caches();
                             self.analysis_ui.selected_finding_idx = None;
@@ -1017,11 +1288,23 @@ impl FutilewireApp {
                             if has_packets {
                                 self.select_packet(0);
                             }
-                            self.active_tab = ActiveTab::Overview;
+                            self.active_tab = if was_decrypted_reopen {
+                                ActiveTab::Wireless
+                            } else {
+                                ActiveTab::Overview
+                            };
                             // Kick off M1b extraction & clues scan unconditionally for this capture_gen.
                             self.spawn_workbench_scan();
                         }
                         Err(msg) => {
+                            if self.pending_decrypted_reopen
+                                && let Some(bad_path) = failed_path.as_ref()
+                            {
+                                self.temp_decrypt_files.retain(|p| p != bad_path);
+                                let _ = Self::remove_ephemeral_decrypt_path(bad_path);
+                            }
+                            self.pending_origin_path = None;
+                            self.pending_decrypted_reopen = false;
                             self.error_banner = Some(format!("打开抓包失败：{msg}"));
                         }
                     }
@@ -1044,6 +1327,9 @@ impl FutilewireApp {
                     usb_hid,
                     intel,
                     storyline,
+                    wifi,
+                    bt,
+                    wireless_err,
                 } => {
                     if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
                         continue;
@@ -1052,7 +1338,7 @@ impl FutilewireApp {
                     self.scan_cancel = None;
                     self.http_txns = Arc::new(txns);
                     self.http_paths = paths;
-                    self.artifacts = artifacts;
+                    self.artifacts = Arc::new(artifacts);
                     self.web_findings = web_findings;
                     self.webshell_findings = webshell_findings;
                     self.tunnel_findings = tunnel_findings;
@@ -1062,10 +1348,81 @@ impl FutilewireApp {
                     self.usb_hid = *usb_hid;
                     self.intel_report = *intel;
                     self.storyline_report = Some(*storyline);
+                    self.wifi_report = *wifi;
+                    self.bt_report = *bt;
+                    if let Some((enrich_cap_gen, outcome)) = self.pending_bt_enrich.as_ref()
+                        && *enrich_cap_gen == capture_gen
+                    {
+                        apply_bt_enrich_outcome(&mut self.bt_report, outcome);
+                    }
+                    if let Some(err) = wireless_err {
+                        self.wireless_ui.status_msg = Some((err, true));
+                    }
                     self.analysis_ui.reset_caches();
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::WifiDecryptDone {
+                    capture_gen,
+                    decrypt_gen,
+                    result,
+                } => {
+                    if decrypt_gen != self.decrypt_gen || capture_gen != self.capture_gen {
+                        if let Ok(stale_path) = result
+                            && self.loading_path.as_ref() != Some(&stale_path)
+                        {
+                            let _ = Self::remove_ephemeral_decrypt_path(&stale_path);
+                        }
+                        if decrypt_gen == self.decrypt_gen {
+                            self.wireless_ui.decrypting = false;
+                        }
+                        continue;
+                    }
+                    self.wireless_ui.decrypting = false;
+                    match result {
+                        Ok(dec_path) => {
+                            if !self.temp_decrypt_files.contains(&dec_path) {
+                                self.temp_decrypt_files.push(dec_path.clone());
+                            }
+                            self.wireless_ui.status_msg = Some((
+                                format!("解密成功，正在重新打开回灌分析：{}", dec_path.display()),
+                                false,
+                            ));
+                            self.open_capture_inner(dec_path, true);
+                        }
+                        Err(err) => {
+                            self.wireless_ui.status_msg =
+                                Some((format!("wpa-pwd 解密失败：{err}"), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::BtTsharkEnrichDone {
+                    capture_gen,
+                    enrich_gen,
+                    result,
+                } => {
+                    if enrich_gen != self.bt_enrich_gen || capture_gen != self.capture_gen {
+                        if enrich_gen == self.bt_enrich_gen {
+                            self.wireless_ui.enriching_bt = false;
+                        }
+                        continue;
+                    }
+                    self.wireless_ui.enriching_bt = false;
+                    match result {
+                        Ok(outcome) => {
+                            let summary = apply_bt_enrich_outcome(&mut self.bt_report, &outcome);
+                            let is_warn = outcome.att_missing && outcome.obex_missing;
+                            self.pending_bt_enrich = Some((capture_gen, outcome));
+                            self.wireless_ui.status_msg = Some((summary, is_warn));
+                        }
+                        Err(err) => {
+                            self.wireless_ui.status_msg =
+                                Some((format!("tshark 交叉计数失败：{err}"), true));
+                        }
                     }
                     ctx.request_repaint();
                 }
@@ -1637,18 +1994,29 @@ impl FutilewireApp {
                 self.sidebar_hover_open = false;
             }
         }
-        ui.add_space(16.0);
-        ui.label(RichText::new("后续模块").size(11.0).color(t.text_muted));
-        ui.add_space(4.0);
-        Self::nav_item(
+        let wireless_total = self.wifi_report.aps.len()
+            + self.wifi_report.hc22000_entries.len()
+            + self.bt_report.devices.len()
+            + self.bt_report.obex_files.len();
+        let wireless_badge = if wireless_total > 0 {
+            Some(format!("{wireless_total}"))
+        } else {
+            None
+        };
+        if Self::nav_item(
             ui,
             &t,
             IconKind::Wireless,
             "无线专项",
-            Some("M4"),
-            false,
-            false,
-        );
+            wireless_badge.as_deref(),
+            self.active_tab == ActiveTab::Wireless,
+            true,
+        ) {
+            self.active_tab = ActiveTab::Wireless;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
 
         // Bottom area: theme switcher + engine pill
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1880,7 +2248,12 @@ impl FutilewireApp {
                             )
                             .clicked()
                         {
-                            self.open_capture(cap.path.clone());
+                            let reindex_path = cap.path.clone();
+                            let is_decrypted = self
+                                .origin_capture_path
+                                .as_ref()
+                                .is_some_and(|orig| orig != &reindex_path);
+                            self.open_capture_inner(reindex_path, is_decrypted);
                         }
                         ui.separator();
                         let fname = cap
@@ -2074,7 +2447,7 @@ impl FutilewireApp {
                             _ => "默认字体",
                         };
                         ui.label(
-                            RichText::new(format!("{font_state}  |  M1b"))
+                            RichText::new(format!("{font_state}  |  v{}", env!("CARGO_PKG_VERSION")))
                                 .size(11.0)
                                 .color(t.text_muted),
                         );
@@ -2144,14 +2517,14 @@ impl FutilewireApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("超时（秒，0=不限）")
+                        RichText::new("超时（秒，1–600）")
                             .size(12.0)
                             .color(t.text_secondary),
                     );
                     let changed = ui
                         .add(
                             egui::DragValue::new(&mut self.prefs.tshark_timeout_secs)
-                                .range(0..=3600)
+                                .range(1..=600)
                                 .speed(1.0),
                         )
                         .changed();
@@ -2790,8 +3163,7 @@ impl FutilewireApp {
         if let Some(pkt_idx) = ctx_copy_hex_pkt
             && let Ok(raw) = cap.read_packet_bytes(pkt_idx as usize)
         {
-            let hex_str: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-            ui.ctx().copy_text(hex_str);
+            ui.ctx().copy_text(bytes_to_hex_fast(&raw));
         }
         if let Some(sid) = follow_stream_id {
             self.open_stream(sid);
@@ -3050,9 +3422,32 @@ impl FutilewireApp {
                         )
                         .clicked()
                         || enter)
-                        && let Ok(id) = self.stream_id_input.trim().parse::<u32>()
+                        && let Ok(input_num) = self.stream_id_input.trim().parse::<u32>()
                     {
-                        self.open_stream(id);
+                        let target_id = if let Some(cap) = self.capture.as_ref() {
+                            if let Some(active) = self.active_stream.as_ref()
+                                && let Some(cur_s) = cap.streams.get(active.stream_id as usize)
+                                && let Some(resolved) =
+                                    cap.stream_id_for_proto_ord(cur_s.proto, input_num)
+                            {
+                                resolved
+                            } else {
+                                cap.stream_id_for_proto_ord(
+                                    futilewire_core::TransportProto::Tcp,
+                                    input_num,
+                                )
+                                .or_else(|| {
+                                    cap.stream_id_for_proto_ord(
+                                        futilewire_core::TransportProto::Udp,
+                                        input_num,
+                                    )
+                                })
+                                .unwrap_or(input_num)
+                            }
+                        } else {
+                            input_num
+                        };
+                        self.open_stream(target_id);
                     }
                     ui.separator();
                     ui.selectable_value(&mut self.stream_mode, StreamViewMode::Text, "文本视图");
@@ -3181,11 +3576,13 @@ impl FutilewireApp {
         let scanning =
             self.workbench_scanning_gen == Some(self.capture_gen) || self.clues_searching;
         let prev_preserve = self.workbench_ui.export_preserve_name;
+        let evidence_path = self.evidence_capture_path(&cap).clone();
         let act = show_workbench(
             ui,
             &t,
             &cap,
-            &mut self.artifacts,
+            &evidence_path,
+            Arc::make_mut(&mut self.artifacts),
             &self.http_paths,
             &self.clues,
             scanning,
@@ -3476,10 +3873,381 @@ impl eframe::App for FutilewireApp {
                         self.handle_intel_action(act, &cap);
                     }
                 }
+                ActiveTab::Wireless => {
+                    let Some(cap) = self.capture.clone() else {
+                        self.show_empty_state(ui);
+                        return;
+                    };
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    if let Some(act) = show_wireless_view(
+                        ui,
+                        &t,
+                        &self.wifi_report,
+                        &self.bt_report,
+                        &self.tshark,
+                        scanning,
+                        &mut self.wireless_ui,
+                    ) {
+                        match act {
+                            WirelessAction::JumpPacket(pkt_idx) => {
+                                self.active_tab = ActiveTab::Packets;
+                                self.select_packet(pkt_idx);
+                            }
+                            WirelessAction::ApplyFilter(expr) => {
+                                self.filter_input = expr;
+                                self.apply_filter();
+                                self.active_tab = ActiveTab::Packets;
+                            }
+                            WirelessAction::Rescan => self.spawn_workbench_scan(),
+                            WirelessAction::SendToDecode(raw) => {
+                                self.decode_ui.input_text = raw;
+                                self.active_tab = ActiveTab::Decode;
+                            }
+                            WirelessAction::ExportHc22000(content) => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("Hashcat 22000", &["hc22000"])
+                                    .set_file_name("capture.hc22000")
+                                    .save_file()
+                                {
+                                    let evidence_path = self.evidence_capture_path(&cap);
+                                    let out_dir = path
+                                        .parent()
+                                        .filter(|d| !d.as_os_str().is_empty())
+                                        .unwrap_or_else(|| std::path::Path::new("."));
+                                    let in_cap_dir =
+                                        futilewire_core::extract::try_is_inside_capture_tree(
+                                            evidence_path,
+                                            out_dir,
+                                        )
+                                        .unwrap_or(true);
+                                    let target_is_link = std::fs::symlink_metadata(&path)
+                                        .is_ok_and(|m| m.file_type().is_symlink() || !m.file_type().is_file());
+                                    if in_cap_dir || target_is_link {
+                                        self.wireless_ui.status_msg = Some((
+                                            "安全拒绝：禁止覆盖符号链接/目录，或将 .hc22000 导出至原始抓包目录树内"
+                                                .to_string(),
+                                            true,
+                                        ));
+                                    } else {
+                                        let write_res = std::fs::OpenOptions::new()
+                                            .write(true)
+                                            .create_new(true)
+                                            .open(&path)
+                                            .and_then(|mut f| {
+                                                use std::io::Write as _;
+                                                f.write_all(content.as_bytes())
+                                            });
+                                        match write_res {
+                                            Ok(()) => {
+                                                self.wireless_ui.status_msg = Some((
+                                                    format!(
+                                                        "已导出 .hc22000：{}",
+                                                        path.display()
+                                                    ),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(err) => {
+                                                self.wireless_ui.status_msg = Some((
+                                                    format!("写入 .hc22000 失败（请指定不存在的新文件）：{err}"),
+                                                    true,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            WirelessAction::DecryptWifiAndOpen { wpa_pwds } => {
+                                let capture_gen = self.capture_gen;
+                                self.decrypt_gen = self.decrypt_gen.wrapping_add(1);
+                                let decrypt_gen = self.decrypt_gen;
+                                // Always decrypt from the original capture file so retrying with a
+                                // different password after a previous decrypt-reopen still works.
+                                let src = self.evidence_capture_path(&cap).clone();
+                                let bridge = self.tshark.clone();
+                                let tx = self.tx.clone();
+                                self.wireless_ui.decrypting = true;
+                                self.wireless_ui.status_msg =
+                                    Some(("正在调用 tshark 解密并准备回灌分析...".to_string(), false));
+                                thread::spawn(move || {
+                                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        static DECRYPT_SEQ: std::sync::atomic::AtomicU64 =
+                                            std::sync::atomic::AtomicU64::new(0);
+                                        let ts_ns = std::time::SystemTime::now()
+                                            .duration_since(std::time::UNIX_EPOCH)
+                                            .unwrap_or_default()
+                                            .as_nanos();
+                                        let seq = DECRYPT_SEQ.fetch_add(1, Ordering::Relaxed);
+                                        let dir = std::env::temp_dir().join(format!(
+                                            "futilewire_wdec_{}_{}_{}",
+                                            std::process::id(),
+                                            ts_ns,
+                                            seq
+                                        ));
+                                        struct TempDecryptDirGuard(Option<PathBuf>);
+                                        impl Drop for TempDecryptDirGuard {
+                                            fn drop(&mut self) {
+                                                if let Some(ref d) = self.0
+                                                    && let Ok(m) = std::fs::symlink_metadata(d)
+                                                    && !m.file_type().is_symlink()
+                                                    && m.file_type().is_dir()
+                                                    && d.file_name()
+                                                        .and_then(|n| n.to_str())
+                                                        .is_some_and(|s| s.starts_with("futilewire_wdec_"))
+                                                {
+                                                    let _ = std::fs::remove_dir_all(d);
+                                                }
+                                            }
+                                        }
+                                        if futilewire_core::extract::try_is_inside_capture_tree(
+                                            &src, &dir,
+                                        )
+                                        .unwrap_or(true)
+                                        {
+                                            return Err(
+                                                "安全拒绝：系统临时目录位于原抓包目录树内（例如抓包直接位于临时目录或家目录根），拒绝自动写入临时解密文件"
+                                                    .to_string(),
+                                            );
+                                        }
+                                        {
+                                            #[cfg_attr(not(unix), allow(unused_mut))]
+                                            let mut db = std::fs::DirBuilder::new();
+                                            #[cfg(unix)]
+                                            {
+                                                use std::os::unix::fs::DirBuilderExt as _;
+                                                db.mode(0o700);
+                                            }
+                                            db.create(&dir)
+                                                .map_err(|e| format!("创建隔离目录失败：{e}"))?;
+                                        }
+                                        let mut dir_guard = TempDecryptDirGuard(Some(dir.clone()));
+                                        let out_pcap = dir.join("decrypted.pcap");
+                                        if let Err(e) =
+                                            bridge.decrypt_wifi_to_pcap(&src, &out_pcap, &wpa_pwds)
+                                        {
+                                            return Err(e.to_string());
+                                        }
+                                        dir_guard.0 = None;
+                                        Ok(out_pcap)
+                                    }))
+                                    .unwrap_or_else(|_| Err("解密后台线程发生内部异常".to_string()));
+                                    let cleanup_on_drop = res.as_ref().ok().cloned();
+                                    if tx
+                                        .send(WorkerEvent::WifiDecryptDone {
+                                            capture_gen,
+                                            decrypt_gen,
+                                            result: res,
+                                        })
+                                        .is_err()
+                                        && let Some(orphan) = cleanup_on_drop
+                                    {
+                                        let _ = Self::remove_ephemeral_decrypt_path(&orphan);
+                                    }
+                                });
+                            }
+                            WirelessAction::EnrichBluetoothTshark => {
+                                let capture_gen = self.capture_gen;
+                                self.bt_enrich_gen = self.bt_enrich_gen.wrapping_add(1);
+                                let enrich_gen = self.bt_enrich_gen;
+                                let src = cap.path.clone();
+                                let bridge = self.tshark.clone();
+                                let tx = self.tx.clone();
+                                self.wireless_ui.enriching_bt = true;
+                                self.wireless_ui.status_msg =
+                                    Some(("正在执行 tshark 交叉统计...".to_string(), false));
+                                thread::spawn(move || {
+                                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        const TSHARK_BT_LIMIT: usize = 2000;
+                                        let mut out = BtEnrichOutcome {
+                                            limit: TSHARK_BT_LIMIT,
+                                            ..Default::default()
+                                        };
+                                        match bridge.extract_bt_att_rows_bounded(&src, TSHARK_BT_LIMIT) {
+                                            Ok((att, trunc)) => {
+                                                out.att_rows = att.len();
+                                                out.att_truncated = trunc;
+                                            }
+                                            Err(TsharkError::FieldMissing(_)) => {
+                                                out.att_missing = true;
+                                            }
+                                            Err(e) => return Err(e.to_string()),
+                                        }
+                                        match bridge.extract_bt_obex_rows_bounded(&src, TSHARK_BT_LIMIT) {
+                                            Ok((obex, trunc)) => {
+                                                out.obex_rows = obex.len();
+                                                out.obex_truncated = trunc;
+                                            }
+                                            Err(TsharkError::FieldMissing(_)) => {
+                                                out.obex_missing = true;
+                                            }
+                                            Err(e) => return Err(e.to_string()),
+                                        }
+                                        Ok(out)
+                                    }))
+                                    .unwrap_or_else(|_| Err("tshark 统计后台线程发生内部异常".to_string()));
+                                    let _ = tx.send(WorkerEvent::BtTsharkEnrichDone {
+                                        capture_gen,
+                                        enrich_gen,
+                                        result,
+                                    });
+                                });
+                            }
+                            WirelessAction::QuarantineObex(idx) => {
+                                if let Some(obex) = self.bt_report.obex_files.get(idx) {
+                                    let qdir = default_quarantine_dir();
+                                    let evidence_path = self.evidence_capture_path(&cap);
+                                    match write_quarantined_artifact(
+                                        &obex.artifact,
+                                        evidence_path,
+                                        &qdir,
+                                    ) {
+                                        Ok(p) => {
+                                            self.wireless_ui.status_msg = Some((
+                                                format!("已只读隔离落盘：{}", p.display()),
+                                                false,
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            self.wireless_ui.status_msg =
+                                                Some((format!("隔离失败：{e}"), true));
+                                        }
+                                    }
+                                }
+                            }
+                            WirelessAction::ExportObex(idx) => {
+                                if let Some(obex) = self.bt_report.obex_files.get(idx)
+                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    let evidence_path = self.evidence_capture_path(&cap);
+                                    let in_cap_dir =
+                                        futilewire_core::extract::try_is_inside_capture_tree(
+                                            evidence_path,
+                                            &dir,
+                                        )
+                                        .unwrap_or(true);
+                                    if in_cap_dir {
+                                        self.wireless_ui.status_msg = Some((
+                                            "安全拒绝：禁止将 OBEX 文件导出至原始抓包目录或其子目录内"
+                                                .to_string(),
+                                            true,
+                                        ));
+                                    } else {
+                                        match futilewire_core::export_artifact_checked(
+                                            &obex.artifact,
+                                            &dir,
+                                            Some(evidence_path),
+                                            false,
+                                        ) {
+                                            Ok(p) => {
+                                                self.wireless_ui.status_msg = Some((
+                                                    format!("已安全导出 OBEX 文件：{}", p.display()),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.wireless_ui.status_msg =
+                                                    Some((format!("导出失败：{e}"), true));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             });
 
         if !self.sidebar_pinned {
             self.show_autohide_sidebar(&ctx);
         }
+    }
+}
+
+impl Drop for FutilewireApp {
+    fn drop(&mut self) {
+        self.cancel_workbench_tasks();
+        self.cancel_decode_task(false);
+        if let Some(prev) = self.index_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.loading_path = None;
+        while let Ok(ev) = self.rx.try_recv() {
+            if let WorkerEvent::WifiDecryptDone {
+                result: Ok(path), ..
+            } = ev
+            {
+                let _ = Self::remove_ephemeral_decrypt_path(&path);
+            }
+        }
+        self.cleanup_temp_decrypt_files(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wireless_reset_clears_wpa_pwd_and_enrich_outcome_handles_missing_and_trunc() {
+        let mut ui = WirelessUiState {
+            wpa_pwd_input: "secret:ssid".to_string(),
+            enriching_bt: true,
+            ..Default::default()
+        };
+        ui.reset_for_new_capture(true, false);
+        assert!(ui.wpa_pwd_input.is_empty());
+        assert!(!ui.enriching_bt);
+
+        let mut bt = BtReport::default();
+        let all_missing = BtEnrichOutcome {
+            att_missing: true,
+            obex_missing: true,
+            limit: 2000,
+            ..Default::default()
+        };
+        apply_bt_enrich_outcome(&mut bt, &all_missing);
+        assert!(!bt.tshark_enriched);
+
+        let zero_ok = BtEnrichOutcome {
+            limit: 2000,
+            ..Default::default()
+        };
+        apply_bt_enrich_outcome(&mut bt, &zero_ok);
+        assert!(!bt.tshark_enriched);
+
+        let hit_trunc = BtEnrichOutcome {
+            att_rows: 2000,
+            att_truncated: true,
+            limit: 2000,
+            ..Default::default()
+        };
+        let msg = apply_bt_enrich_outcome(&mut bt, &hit_trunc);
+        assert!(bt.tshark_enriched);
+        assert!(msg.contains("上限"));
+
+        assert_eq!(bytes_to_hex_fast(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn prefs_save_to_refuses_symlink_and_writes_atomically() {
+        let dir =
+            std::env::temp_dir().join(format!("futilewire_gui_prefs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("prefs.json");
+        let prefs = UserPrefs::default();
+        UserPrefs::save_to(&target, &prefs).expect("atomic save");
+        assert!(target.is_file());
+        let loaded: UserPrefs =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(loaded.theme, prefs.theme);
+        // open_dir_safely must reject a regular file target instead of invoking explorer/xdg-open.
+        assert!(crate::workbench::open_dir_safely(&target).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut ov = OverviewUiState::default();
+        ov.reset_caches();
+        assert!(ov.search.is_empty());
     }
 }

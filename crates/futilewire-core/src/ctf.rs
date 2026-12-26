@@ -1473,6 +1473,8 @@ mod tests {
             reassembled_frags: HashMap::new(),
             non_stream_endpoints: HashMap::new(),
             tcp_flags_per_pkt: Vec::new(),
+            btsnoop_datalink: 0,
+            btsnoop_flags: Vec::new(),
             max_global_bytes: 64 * 1024 * 1024,
             base_ts_us: 0,
         }

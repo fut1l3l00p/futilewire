@@ -36,11 +36,17 @@ pub enum FragmentOutcome {
     Dropped,
 }
 
+/// Hard upper bound on concurrently buffered IPv4 fragment groups.
+pub const MAX_ACTIVE_FRAGMENTS: usize = 4096;
+
+const EXPIRE_EVERY_PUSHES: u64 = 256;
+
 #[derive(Clone, Debug)]
 struct FragmentEntry {
     fragments: BTreeMap<usize, Vec<u8>>,
     bytes: usize,
     first_seen_us: i64,
+    order: u64,
     total_len: Option<usize>,
 }
 
@@ -49,8 +55,13 @@ struct FragmentEntry {
 pub struct IpFragmentReassembler {
     max_frag_count: usize,
     max_frag_bytes: usize,
+    max_total_bytes: usize,
     frag_timeout_us: i64,
     entries: HashMap<FragmentKey, FragmentEntry>,
+    total_bytes: usize,
+    pushes: u64,
+    next_order: u64,
+    last_expire_us: Option<i64>,
     pub drops: u64,
 }
 
@@ -66,19 +77,26 @@ impl IpFragmentReassembler {
         Self {
             max_frag_count,
             max_frag_bytes,
+            max_total_bytes: ReassemblyConfig::default().max_global_bytes,
             frag_timeout_us,
             entries: HashMap::new(),
+            total_bytes: 0,
+            pushes: 0,
+            next_order: 0,
+            last_expire_us: None,
             drops: 0,
         }
     }
 
     /// Create a reassembler from a [`ReassemblyConfig`].
     pub fn with_config(config: &ReassemblyConfig) -> Self {
-        Self::new(
+        let mut reassembler = Self::new(
             config.max_frag_count,
             config.max_frag_bytes,
             config.frag_timeout_us,
-        )
+        );
+        reassembler.max_total_bytes = config.max_global_bytes;
+        reassembler
     }
 
     /// Total number of dropped fragment groups (limits, oversize, or timeout).
@@ -100,9 +118,47 @@ impl IpFragmentReassembler {
             .map(|(k, _)| *k)
             .collect();
         for key in expired {
-            if self.entries.remove(&key).is_some() {
+            if let Some(entry) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
                 self.drops = self.drops.saturating_add(1);
             }
+        }
+        self.last_expire_us = Some(now_us);
+    }
+
+    fn should_expire(&mut self, now_us: i64) -> bool {
+        if self.pushes.is_multiple_of(EXPIRE_EVERY_PUSHES) {
+            return true;
+        }
+        match self.last_expire_us {
+            None => true,
+            Some(last) => now_us.saturating_sub(last) > self.frag_timeout_us,
+        }
+    }
+
+    fn evict_oldest_except(&mut self, skip: Option<FragmentKey>) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(k, _)| Some(**k) != skip)
+            .min_by_key(|(_, e)| (e.first_seen_us, e.order))
+            .map(|(k, _)| *k);
+        let Some(key) = oldest else {
+            return false;
+        };
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            self.drops = self.drops.saturating_add(1);
+        }
+        true
+    }
+
+    fn remove_entry(&mut self, key: FragmentKey) -> bool {
+        if let Some(entry) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+            true
+        } else {
+            false
         }
     }
 
@@ -115,7 +171,10 @@ impl IpFragmentReassembler {
         payload: &[u8],
         now_us: i64,
     ) -> FragmentOutcome {
-        self.expire(now_us);
+        if self.should_expire(now_us) {
+            self.expire(now_us);
+        }
+        self.pushes = self.pushes.saturating_add(1);
 
         let end = match fragment_offset.checked_add(payload.len()) {
             Some(v) => v,
@@ -137,12 +196,33 @@ impl IpFragmentReassembler {
 
         let prefer_new = !self.entries.contains_key(&key);
         if prefer_new {
+            while self.entries.len() >= MAX_ACTIVE_FRAGMENTS {
+                if !self.evict_oldest_except(Some(key)) {
+                    break;
+                }
+            }
+        }
+        if self.total_bytes.saturating_add(payload.len()) > self.max_total_bytes {
+            while self.total_bytes.saturating_add(payload.len()) > self.max_total_bytes {
+                if !self.evict_oldest_except(Some(key)) {
+                    break;
+                }
+            }
+            if self.total_bytes.saturating_add(payload.len()) > self.max_total_bytes {
+                self.drop_key(key);
+                return FragmentOutcome::Dropped;
+            }
+        }
+        if prefer_new {
+            let order = self.next_order;
+            self.next_order = self.next_order.saturating_add(1);
             self.entries.insert(
                 key,
                 FragmentEntry {
                     fragments: BTreeMap::new(),
                     bytes: 0,
                     first_seen_us: now_us,
+                    order,
                     total_len: None,
                 },
             );
@@ -150,8 +230,10 @@ impl IpFragmentReassembler {
 
         let mut drop_decision = false;
         let mut complete = None;
+        let mut byte_delta: isize = 0;
         {
             let entry = self.entries.get_mut(&key).expect("entry just inserted");
+            let mut accepted = false;
             let is_duplicate = entry.fragments.contains_key(&fragment_offset);
             if is_duplicate {
                 let old_len = entry
@@ -162,6 +244,8 @@ impl IpFragmentReassembler {
                 if payload.len() >= old_len {
                     entry.bytes = entry.bytes.saturating_sub(old_len) + payload.len();
                     entry.fragments.insert(fragment_offset, payload.to_vec());
+                    byte_delta = payload.len() as isize - old_len as isize;
+                    accepted = true;
                 }
                 if entry.bytes > self.max_frag_bytes {
                     drop_decision = true;
@@ -174,16 +258,23 @@ impl IpFragmentReassembler {
                 } else {
                     entry.bytes = new_bytes;
                     entry.fragments.insert(fragment_offset, payload.to_vec());
+                    byte_delta = payload.len() as isize;
+                    accepted = true;
                 }
             }
             if !drop_decision {
-                if !more_fragments {
+                if accepted && !more_fragments {
                     entry.total_len = Some(end);
                 }
                 if let Some(total_len) = entry.total_len {
                     complete = reassemble_entry(entry, total_len);
                 }
             }
+        }
+        if byte_delta > 0 {
+            self.total_bytes = self.total_bytes.saturating_add(byte_delta as usize);
+        } else if byte_delta < 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(byte_delta.unsigned_abs());
         }
 
         if drop_decision {
@@ -192,7 +283,7 @@ impl IpFragmentReassembler {
         }
 
         if let Some(data) = complete {
-            self.entries.remove(&key);
+            self.remove_entry(key);
             return FragmentOutcome::Complete(data);
         }
 
@@ -200,7 +291,7 @@ impl IpFragmentReassembler {
     }
 
     fn drop_key(&mut self, key: FragmentKey) {
-        if self.entries.remove(&key).is_some() {
+        if self.remove_entry(key) {
             self.drops = self.drops.saturating_add(1);
         } else if !self.entries.contains_key(&key) {
             // A fresh fragment that failed validation was still counted as a drop.
@@ -472,6 +563,25 @@ mod tests {
         );
         assert_eq!(r.drops(), 1);
         assert_eq!(r.pending(), 1);
+    }
+
+    #[test]
+    fn active_fragment_table_is_bounded_with_oldest_eviction() {
+        let mut r = IpFragmentReassembler::new(16, 1024 * 1024, 30_000_000);
+        let total = MAX_ACTIVE_FRAGMENTS + 128;
+        for i in 0..total {
+            let key = FragmentKey::new(
+                Ipv4Addr::new(10, 0, (i >> 8) as u8, (i & 0xff) as u8),
+                Ipv4Addr::new(10, 1, 0, 1),
+                i as u16,
+                17,
+            );
+            let outcome = r.push(key, 0, true, b"abcd", i as i64);
+            assert_eq!(outcome, FragmentOutcome::Pending);
+            assert!(r.pending() <= MAX_ACTIVE_FRAGMENTS);
+        }
+        assert!(r.pending() <= MAX_ACTIVE_FRAGMENTS);
+        assert!(r.drops() > 0);
     }
 
     #[test]

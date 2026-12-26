@@ -23,6 +23,7 @@ pub enum ArtifactSource {
     FtpData,
     SmtpAttachment,
     CarvedPolyglot,
+    BluetoothObex,
 }
 
 /// Risk flags attached to an extracted artifact.
@@ -113,19 +114,17 @@ fn embed_magic_ac() -> &'static AhoCorasick {
     })
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
+const MAX_EMBED_MAGIC_OFFSETS: usize = 64;
+const MAX_CARVED_PER_ARTIFACT: usize = 16;
+const MAX_CARVED_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CARVED_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_EXTRACTED_ARTIFACTS: usize = 4096;
+const MAX_SMTP_ATTACHMENTS_PER_STREAM: usize = 256;
+const MAX_FTP_CTRL_PACKETS: usize = 16_384;
+const MAX_FTP_TRANSFERS_PER_CONTROL: usize = 256;
+const MAX_EXPORT_COLLISIONS: usize = 1000;
 
-fn find_subslice_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if from >= haystack.len() {
-        return None;
-    }
-    find_subslice(&haystack[from..], needle).map(|p| p + from)
-}
+use crate::http::{find_subslice, find_subslice_from};
 
 fn hex_sha256(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
@@ -418,6 +417,9 @@ fn embedded_magic_offsets(data: &[u8], skip_php_tags: bool) -> Vec<usize> {
             continue;
         }
         offsets.push(start);
+        if offsets.len() >= MAX_EMBED_MAGIC_OFFSETS {
+            break;
+        }
     }
     offsets.sort_unstable();
     offsets
@@ -601,6 +603,146 @@ fn build_artifact(
     }
 }
 
+const MAX_DROPPED_PLACEHOLDERS: usize = 8;
+
+struct ArtifactBudget {
+    remaining: usize,
+    built: usize,
+    max_artifacts: usize,
+    dropped_placeholders: usize,
+}
+
+impl ArtifactBudget {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            built: 0,
+            max_artifacts: MAX_EXTRACTED_ARTIFACTS,
+            dropped_placeholders: 0,
+        }
+    }
+
+    fn can_push(&self) -> bool {
+        self.built < self.max_artifacts
+    }
+
+    fn can_record_dropped(&self) -> bool {
+        self.can_push() && self.dropped_placeholders < MAX_DROPPED_PLACEHOLDERS
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &mut self,
+        id: usize,
+        parent_id: Option<usize>,
+        stream_id: u32,
+        source: ArtifactSource,
+        filename: String,
+        declared_mime: String,
+        data: &[u8],
+        max_file_bytes: usize,
+    ) -> Option<ExtractedArtifact> {
+        if !self.can_push() {
+            return None;
+        }
+        self.built += 1;
+        let truncated_by_cap = data.len() > max_file_bytes;
+        let take = data.len().min(max_file_bytes);
+        let content_retained = take <= self.remaining;
+        if !content_retained {
+            if self.dropped_placeholders >= MAX_DROPPED_PLACEHOLDERS {
+                return None;
+            }
+            self.dropped_placeholders += 1;
+            return Some(ExtractedArtifact {
+                id,
+                parent_id,
+                stream_id,
+                source,
+                filename,
+                declared_mime,
+                detected_mime: "application/octet-stream".to_string(),
+                detected_ext: "bin".to_string(),
+                size: take,
+                sha256: String::new(),
+                md5: String::new(),
+                entropy: 0.0,
+                risks: Vec::new(),
+                notes: vec!["全局内存预算不足，已跳过正文保留与深度内容分析".to_string()],
+                tail_offset: None,
+                truncated: true,
+                content_retained: false,
+                data: Vec::new(),
+            });
+        }
+        let slice = &data[..take];
+        let analysis = analyze_file(&filename, &declared_mime, slice);
+        self.remaining -= take;
+        Some(ExtractedArtifact {
+            id,
+            parent_id,
+            stream_id,
+            source,
+            filename,
+            declared_mime,
+            detected_mime: analysis.detected_mime,
+            detected_ext: analysis.detected_ext,
+            size: take,
+            sha256: analysis.sha256,
+            md5: analysis.md5,
+            entropy: analysis.entropy,
+            risks: analysis.risks,
+            notes: analysis.notes,
+            tail_offset: analysis.tail_offset,
+            truncated: truncated_by_cap,
+            content_retained: true,
+            data: slice.to_vec(),
+        })
+    }
+}
+
+/// Hard cap enforced directly by [`build_obex_artifact`] so direct callers cannot allocate unbounded artifact bodies.
+pub const MAX_OBEX_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Build an artifact for a file transferred over a Bluetooth OBEX stream.
+/// Reuses the same validation, hashing, entropy, and risk analysis pipeline as
+/// HTTP/FTP/SMTP artifacts and enforces [`MAX_OBEX_ARTIFACT_BYTES`] internally.
+pub fn build_obex_artifact(
+    id: usize,
+    stream_id: u32,
+    filename: String,
+    declared_mime: String,
+    mut data: Vec<u8>,
+    mut truncated: bool,
+) -> ExtractedArtifact {
+    if data.len() > MAX_OBEX_ARTIFACT_BYTES {
+        data.truncate(MAX_OBEX_ARTIFACT_BYTES);
+        truncated = true;
+    }
+    let analysis = analyze_file(&filename, &declared_mime, &data);
+    let size = data.len();
+    ExtractedArtifact {
+        id,
+        parent_id: None,
+        stream_id,
+        source: ArtifactSource::BluetoothObex,
+        filename,
+        declared_mime,
+        detected_mime: analysis.detected_mime,
+        detected_ext: analysis.detected_ext,
+        size,
+        sha256: analysis.sha256,
+        md5: analysis.md5,
+        entropy: analysis.entropy,
+        risks: analysis.risks,
+        notes: analysis.notes,
+        tail_offset: analysis.tail_offset,
+        truncated,
+        content_retained: true,
+        data,
+    }
+}
+
 fn guess_response_filename(txn: &HttpTransaction, id: usize) -> String {
     if let Some(name) = &txn.resp_filename {
         let trimmed = name.trim();
@@ -696,13 +838,21 @@ fn extract_http(
     index: &CaptureIndex,
     txns: &[HttpTransaction],
     max_file_bytes: usize,
+    budget: &mut ArtifactBudget,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
     for txn in txns {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            break;
+        }
+        if !budget.can_push() || (budget.remaining == 0 && !budget.can_record_dropped()) {
+            break;
+        }
         if should_keep_http_response(txn) {
             let id = out.len();
             let filename = guess_response_filename(txn, id);
-            out.push(build_artifact(
+            let Some(artifact) = budget.build(
                 id,
                 None,
                 txn.stream_id,
@@ -711,16 +861,22 @@ fn extract_http(
                 txn.content_type.clone(),
                 &txn.resp_body,
                 max_file_bytes,
-            ));
+            ) else {
+                break;
+            };
+            out.push(artifact);
         }
         for upload in &txn.uploads {
+            if !budget.can_push() || (budget.remaining == 0 && !budget.can_record_dropped()) {
+                break;
+            }
             let id = out.len();
             let filename = if upload.filename.trim().is_empty() {
                 format!("upload_{id}.bin")
             } else {
                 upload.filename.clone()
             };
-            out.push(build_artifact(
+            let Some(artifact) = budget.build(
                 id,
                 None,
                 txn.stream_id,
@@ -729,7 +885,10 @@ fn extract_http(
                 upload.content_type.clone(),
                 &upload.data,
                 max_file_bytes,
-            ));
+            ) else {
+                break;
+            };
+            out.push(artifact);
         }
     }
     let _ = index;
@@ -829,15 +988,47 @@ fn stream_is_ftp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     })
 }
 
+/// Linear-time O(N + M) ASCII case-insensitive substring search (KMP).
 fn find_subslice_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+    let m = needle_lower.len();
+    if m == 0 || m > haystack.len() {
         return None;
     }
-    haystack.windows(needle_lower.len()).position(|w| {
-        w.iter()
-            .zip(needle_lower)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-    })
+    if m == 1 {
+        let b = needle_lower[0];
+        return haystack.iter().position(|x| x.to_ascii_lowercase() == b);
+    }
+    let mut lps = vec![0usize; m];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < m {
+        if needle_lower[i] == needle_lower[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    let mut hi = 0usize;
+    let mut ni = 0usize;
+    while hi < haystack.len() {
+        if haystack[hi].to_ascii_lowercase() == needle_lower[ni] {
+            hi += 1;
+            ni += 1;
+            if ni == m {
+                return Some(hi - m);
+            }
+        } else if ni != 0 {
+            ni = lps[ni - 1];
+        } else {
+            hi += 1;
+        }
+    }
+    None
 }
 
 fn unstuff_smtp_dots(raw: &[u8]) -> Vec<u8> {
@@ -1044,23 +1235,109 @@ enum PendingFtpCmd {
     },
 }
 
-fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
+/// Diagnostics returned alongside extracted artifacts so callers can report I/O errors or cancellation.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractDiagnostics {
+    pub cancelled: bool,
+    pub read_errors: u64,
+    pub open_error: Option<String>,
+    pub truncated: bool,
+}
+
+fn normalized_ip_pair(
+    a: std::net::IpAddr,
+    b: std::net::IpAddr,
+) -> (std::net::IpAddr, std::net::IpAddr) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn build_ftp_stream_port_index(
+    index: &CaptureIndex,
+) -> std::collections::HashMap<(std::net::IpAddr, std::net::IpAddr, u16), Vec<u32>> {
+    let mut map: std::collections::HashMap<(std::net::IpAddr, std::net::IpAddr, u16), Vec<u32>> =
+        std::collections::HashMap::new();
+    for s in &index.streams {
+        if s.proto != TransportProto::Tcp {
+            continue;
+        }
+        let pair = normalized_ip_pair(s.src_ip, s.dst_ip);
+        map.entry((pair.0, pair.1, s.src_port))
+            .or_default()
+            .push(s.id);
+        if s.dst_port != s.src_port {
+            map.entry((pair.0, pair.1, s.dst_port))
+                .or_default()
+                .push(s.id);
+        }
+    }
+    map
+}
+
+fn find_closest_ftp_stream<'a>(
+    index: &'a CaptureIndex,
+    port_index: &std::collections::HashMap<(std::net::IpAddr, std::net::IpAddr, u16), Vec<u32>>,
+    consumed_streams: &BTreeSet<u32>,
+    control: &StreamSummary,
+    port: u16,
+    cmd_pkt: u32,
+) -> Option<&'a StreamSummary> {
+    let pair = normalized_ip_pair(control.src_ip, control.dst_ip);
+    let ids = port_index.get(&(pair.0, pair.1, port))?;
+    ids.iter()
+        .filter(|id| **id != control.id && !consumed_streams.contains(id))
+        .filter_map(|&id| index.streams.get(id as usize))
+        .min_by_key(|s| {
+            if s.first_pkt >= cmd_pkt {
+                (0u8, s.first_pkt - cmd_pkt)
+            } else {
+                (1u8, cmd_pkt - s.first_pkt)
+            }
+        })
+}
+
+fn extract_ftp(
+    index: &CaptureIndex,
+    max_file_bytes: usize,
+    budget: &mut ArtifactBudget,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    diag: &mut ExtractDiagnostics,
+) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
+    if !budget.can_push() || budget.remaining == 0 {
+        return out;
+    }
+    let has_ftp_stream = index.streams.iter().any(|s| stream_is_ftp(index, s));
+    if !has_ftp_stream {
+        return out;
+    }
+    let mut file = match std::fs::File::open(&index.path) {
+        Ok(f) => f,
+        Err(err) => {
+            diag.open_error = Some(err.to_string());
+            diag.read_errors = diag.read_errors.saturating_add(1);
+            return out;
+        }
+    };
+    let port_index = build_ftp_stream_port_index(index);
     let mut consumed_streams: BTreeSet<u32> = BTreeSet::new();
 
     for control in &index.streams {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            diag.cancelled = true;
+            break;
+        }
+        if !budget.can_push() || budget.remaining == 0 {
+            break;
+        }
         if !stream_is_ftp(index, control) {
             continue;
         }
-        // Collect control segments per direction, reassemble by wrapping TCP sequence
-        // number with overlap/resegmentation trimming, then merge client/server lines
-        // while preserving each direction's strict TCP sequence order (L-09, N-02, R-02).
         let pkt_indices = index.packets_for_stream(control.id);
 
         let mut pending_data_port: Option<u16> = None;
         let mut waiting_cmds: std::collections::VecDeque<PendingFtpCmd> =
             std::collections::VecDeque::new();
-        let mut transfers: Vec<(bool, String, u16, u32)> = Vec::new(); // (is_retr, filename, port, cmd_pkt)
+        let mut transfers: Vec<(bool, String, u16, u32)> = Vec::new();
         let mut pending_dir_cmd = false;
         let mut seen_list_data_ports: Vec<(u16, u32)> = Vec::new();
         let mut server_ip: Option<std::net::IpAddr> = if control.dst_port == 21 {
@@ -1070,16 +1347,41 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
         } else {
             None
         };
+        const MAX_FTP_CTRL_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_FTP_CTRL_SEGS: usize = 8192;
         let mut a2b_segs: Vec<FtpCtrlSeg> = Vec::new();
         let mut b2a_segs: Vec<FtpCtrlSeg> = Vec::new();
+        let mut ctrl_bytes_used = 0usize;
 
-        for &pkt_idx in pkt_indices {
+        for (ctrl_pkts_scanned, &pkt_idx) in pkt_indices.iter().enumerate() {
+            if ctrl_pkts_scanned >= MAX_FTP_CTRL_PACKETS
+                || a2b_segs.len() + b2a_segs.len() >= MAX_FTP_CTRL_SEGS
+                || ctrl_bytes_used >= MAX_FTP_CTRL_BYTES
+            {
+                diag.truncated = true;
+                break;
+            }
+            if (ctrl_pkts_scanned & 63) == 0
+                && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                diag.cancelled = true;
+                return out;
+            }
             let rec = match index.packets.get(pkt_idx as usize) {
                 Some(r) => r,
                 None => continue,
             };
-            let Ok(bytes) = index.read_packet_bytes(pkt_idx as usize) else {
+            // Skip obviously empty header-only Ethernet/IPv4/TCP frames without disk I/O.
+            if rec.caplen == 0 {
                 continue;
+            }
+            let bytes = match index.read_packet_bytes_from(&mut file, pkt_idx as usize) {
+                Ok(b) => b,
+                Err(_) => {
+                    diag.read_errors = diag.read_errors.saturating_add(1);
+                    diag.truncated = true;
+                    continue;
+                }
             };
             let mut parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
             let payload_buf;
@@ -1094,11 +1396,18 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
             if payload.is_empty() {
                 continue;
             }
+            let room = MAX_FTP_CTRL_BYTES.saturating_sub(ctrl_bytes_used);
+            if room == 0 {
+                diag.truncated = true;
+                break;
+            }
+            let take = payload.len().min(room);
+            ctrl_bytes_used = ctrl_bytes_used.saturating_add(take);
             let is_b2a = index.packet_is_b2a_fast(pkt_idx as usize);
             let seg = FtpCtrlSeg {
                 seq: parsed.tcp_seq,
                 pkt_idx,
-                data: payload.to_vec(),
+                data: payload[..take].to_vec(),
             };
             if is_b2a {
                 b2a_segs.push(seg);
@@ -1110,8 +1419,6 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
         let a2b_lines = assemble_ftp_control_lines(&a2b_segs);
         let b2a_lines = assemble_ftp_control_lines(&b2a_segs);
 
-        // Two-pointer merge keeps each direction strictly in TCP sequence order
-        // while interleaving client commands and server replies by packet index.
         let mut ia = 0usize;
         let mut ib = 0usize;
         let mut ordered_lines: Vec<(bool, u32, &str)> =
@@ -1157,9 +1464,19 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                             is_retr,
                             filename,
                             cmd_pkt,
-                        }) => transfers.push((is_retr, filename, p, cmd_pkt)),
+                        }) => {
+                            if transfers.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                                transfers.push((is_retr, filename, p, cmd_pkt));
+                            } else {
+                                diag.truncated = true;
+                            }
+                        }
                         Some(PendingFtpCmd::List { cmd_pkt }) => {
-                            seen_list_data_ports.push((p, cmd_pkt))
+                            if seen_list_data_ports.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                                seen_list_data_ports.push((p, cmd_pkt));
+                            } else {
+                                diag.truncated = true;
+                            }
                         }
                         None => pending_data_port = Some(p),
                     }
@@ -1168,7 +1485,6 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 if pending_dir_cmd && trimmed.starts_with("226") {
                     pending_dir_cmd = false;
                 }
-                // Never treat server lines (e.g. `211-Features: ... MLSD`) as client commands!
                 continue;
             }
 
@@ -1178,9 +1494,19 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                         is_retr,
                         filename,
                         cmd_pkt,
-                    }) => transfers.push((is_retr, filename, p, cmd_pkt)),
+                    }) => {
+                        if transfers.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                            transfers.push((is_retr, filename, p, cmd_pkt));
+                        } else {
+                            diag.truncated = true;
+                        }
+                    }
                     Some(PendingFtpCmd::List { cmd_pkt }) => {
-                        seen_list_data_ports.push((p, cmd_pkt))
+                        if seen_list_data_ports.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                            seen_list_data_ports.push((p, cmd_pkt));
+                        } else {
+                            diag.truncated = true;
+                        }
                     }
                     None => pending_data_port = Some(p),
                 }
@@ -1195,9 +1521,15 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 || upper.starts_with("MLSD ")
             {
                 if let Some(p) = pending_data_port.take() {
-                    seen_list_data_ports.push((p, pkt_idx));
-                } else {
+                    if seen_list_data_ports.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                        seen_list_data_ports.push((p, pkt_idx));
+                    } else {
+                        diag.truncated = true;
+                    }
+                } else if waiting_cmds.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
                     waiting_cmds.push_back(PendingFtpCmd::List { cmd_pkt: pkt_idx });
+                } else {
+                    diag.truncated = true;
                 }
                 pending_dir_cmd = true;
                 continue;
@@ -1208,71 +1540,65 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 if !name.is_empty() {
                     pending_dir_cmd = false;
                     if let Some(port) = pending_data_port.take() {
-                        transfers.push((is_retr, name, port, pkt_idx));
-                    } else {
+                        if transfers.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
+                            transfers.push((is_retr, name, port, pkt_idx));
+                        } else {
+                            diag.truncated = true;
+                        }
+                    } else if waiting_cmds.len() < MAX_FTP_TRANSFERS_PER_CONTROL {
                         waiting_cmds.push_back(PendingFtpCmd::Transfer {
                             is_retr,
                             filename: name,
                             cmd_pkt: pkt_idx,
                         });
+                    } else {
+                        diag.truncated = true;
                     }
                 }
                 continue;
             }
         }
 
-        // Mark directory listing data streams as consumed so later fallback never picks them.
         for (list_port, list_cmd_pkt) in seen_list_data_ports {
-            let listing_stream = index
-                .streams
-                .iter()
-                .filter(|s| {
-                    !consumed_streams.contains(&s.id)
-                        && s.id != control.id
-                        && s.proto == TransportProto::Tcp
-                        && (s.src_port == list_port || s.dst_port == list_port)
-                        && ((s.src_ip == control.src_ip && s.dst_ip == control.dst_ip)
-                            || (s.src_ip == control.dst_ip && s.dst_ip == control.src_ip))
-                })
-                .min_by_key(|s| {
-                    if s.first_pkt >= list_cmd_pkt {
-                        (0u8, s.first_pkt - list_cmd_pkt)
-                    } else {
-                        (1u8, list_cmd_pkt - s.first_pkt)
-                    }
-                });
-            if let Some(ds) = listing_stream {
+            if let Some(ds) = find_closest_ftp_stream(
+                index,
+                &port_index,
+                &consumed_streams,
+                control,
+                list_port,
+                list_cmd_pkt,
+            ) {
                 consumed_streams.insert(ds.id);
             }
         }
 
         for (is_retr, filename, port, cmd_pkt) in transfers {
-            let matches_port_and_host = |s: &&StreamSummary| -> bool {
-                !consumed_streams.contains(&s.id)
-                    && s.id != control.id
-                    && s.proto == TransportProto::Tcp
-                    && (s.src_port == port || s.dst_port == port)
-                    && ((s.src_ip == control.src_ip && s.dst_ip == control.dst_ip)
-                        || (s.src_ip == control.dst_ip && s.dst_ip == control.src_ip))
-            };
-            // Prefer the closest unconsumed data stream near/after cmd_pkt.
-            let data_stream = index
-                .streams
-                .iter()
-                .filter(matches_port_and_host)
-                .min_by_key(|s| {
-                    if s.first_pkt >= cmd_pkt {
-                        (0u8, s.first_pkt - cmd_pkt)
-                    } else {
-                        (1u8, cmd_pkt - s.first_pkt)
-                    }
-                });
-            let Some(data_stream) = data_stream else {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                diag.cancelled = true;
+                break;
+            }
+            if !budget.can_push() || budget.remaining == 0 {
+                break;
+            }
+            let Some(data_stream) = find_closest_ftp_stream(
+                index,
+                &port_index,
+                &consumed_streams,
+                control,
+                port,
+                cmd_pkt,
+            ) else {
                 continue;
             };
             consumed_streams.insert(data_stream.id);
-            let Ok(data_payload) = index.follow_stream(data_stream.id, max_file_bytes) else {
-                continue;
+            let ftp_limit = max_file_bytes.min(budget.remaining);
+            let data_payload = match index.follow_stream(data_stream.id, ftp_limit) {
+                Ok(p) => p,
+                Err(_) => {
+                    diag.read_errors = diag.read_errors.saturating_add(1);
+                    diag.truncated = true;
+                    continue;
+                }
             };
             let server_is_data_src = match server_ip {
                 Some(ip) => data_stream.src_ip == ip,
@@ -1303,7 +1629,7 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 continue;
             }
             let id = out.len();
-            out.push(build_artifact(
+            let Some(artifact) = budget.build(
                 id,
                 None,
                 data_stream.id,
@@ -1312,7 +1638,10 @@ fn extract_ftp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArti
                 String::new(),
                 &bytes,
                 max_file_bytes,
-            ));
+            ) else {
+                break;
+            };
+            out.push(artifact);
         }
     }
     out
@@ -1462,6 +1791,7 @@ fn parse_mime_part(
     part: &[u8],
     fallback_index: usize,
     strip_terminal_dot: bool,
+    max_part_bytes: usize,
 ) -> Option<(String, String, Vec<u8>)> {
     let sep = find_subslice(part, b"\r\n\r\n")
         .map(|p| (p, 4))
@@ -1493,27 +1823,42 @@ fn parse_mime_part(
     if !is_attachment && filename.is_none() && !disp_lower.contains("filename=") {
         return None;
     }
-    let mut body = body_raw.to_vec();
     // Trim the CRLF that precedes the next MIME boundary or the SMTP end-of-data dot.
-    while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
-        body.pop();
+    let mut body_end = body_raw.len();
+    while body_end > 0 && matches!(body_raw[body_end - 1], b'\r' | b'\n') {
+        body_end -= 1;
     }
     if strip_terminal_dot
-        && body.last() == Some(&b'.')
-        && body.len() >= 2
-        && body[body.len() - 2] == b'\n'
+        && body_end > 0
+        && body_raw[body_end - 1] == b'.'
+        && body_end >= 2
+        && body_raw[body_end - 2] == b'\n'
     {
-        body.pop();
-        while body.last().is_some_and(|b| *b == b'\r' || *b == b'\n') {
-            body.pop();
+        body_end -= 1;
+        while body_end > 0 && matches!(body_raw[body_end - 1], b'\r' | b'\n') {
+            body_end -= 1;
         }
     }
+    let body = &body_raw[..body_end];
     let data = if transfer_encoding.contains("base64") {
-        decode_base64_text(&body).unwrap_or(body)
+        let max_encoded = max_part_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(64);
+        let raw = &body[..body.len().min(max_encoded)];
+        let mut decoded = decode_base64_text(raw).unwrap_or_else(|| raw.to_vec());
+        if decoded.len() > max_part_bytes {
+            decoded.truncate(max_part_bytes);
+        }
+        decoded
     } else if transfer_encoding.contains("quoted-printable") {
-        decode_quoted_printable(&body)
+        let mut decoded = decode_quoted_printable(&body[..body.len().min(max_part_bytes)]);
+        if decoded.len() > max_part_bytes {
+            decoded.truncate(max_part_bytes);
+        }
+        decoded
     } else {
-        body
+        body[..body.len().min(max_part_bytes)].to_vec()
     };
     let name = filename.unwrap_or_else(|| format!("smtp_attachment_{fallback_index}.bin"));
     let mime = content_type
@@ -1525,8 +1870,15 @@ fn parse_mime_part(
     Some((name, mime, data))
 }
 
-fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
-    let mut attachments = Vec::new();
+fn for_each_smtp_attachment<F>(
+    raw: &[u8],
+    max_part_bytes: usize,
+    max_attachments: usize,
+    budget: &mut ArtifactBudget,
+    mut on_part: F,
+) where
+    F: FnMut(String, String, Vec<u8>, &mut ArtifactBudget) -> bool,
+{
     let mut boundary: Option<String> = None;
     if let Some(header_end) = find_subslice(raw, b"\r\n\r\n") {
         let top = String::from_utf8_lossy(&raw[..header_end]);
@@ -1540,13 +1892,20 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
             }
         }
     }
-    if let Some(boundary) = boundary {
+    if let Some(boundary) = boundary
+        && !boundary.is_empty()
+        && boundary.len() <= 256
+    {
         let delim = format!("--{boundary}");
         let delim = delim.as_bytes();
         let mut search_from = 0usize;
         let mut current_start: Option<usize> = None;
         let mut idx = 0usize;
-        while let Some(rel) = find_subslice_from(raw, delim, search_from) {
+        while idx < max_attachments
+            && budget.can_push()
+            && budget.remaining > 0
+            && let Some(rel) = find_subslice_from(raw, delim, search_from)
+        {
             let after = rel + delim.len();
             let is_closing = raw.get(after..after + 2) == Some(b"--");
             if let Some(start) = current_start {
@@ -1556,11 +1915,19 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
                 } else if end >= 1 && raw[end - 1] == b'\n' {
                     end -= 1;
                 }
+                let eff_cap = max_part_bytes;
                 if end > start
-                    && let Some((name, mime, data)) = parse_mime_part(&raw[start..end], idx, false)
+                    && eff_cap > 0
+                    && let Some((name, mime, mut data)) =
+                        parse_mime_part(&raw[start..end], idx, false, eff_cap)
                 {
+                    if data.len() > eff_cap {
+                        data.truncate(eff_cap);
+                    }
                     idx += 1;
-                    attachments.push((name, mime, data));
+                    if !on_part(name, mime, data, budget) {
+                        break;
+                    }
                 }
             }
             if is_closing {
@@ -1575,10 +1942,39 @@ fn parse_smtp_attachments(raw: &[u8]) -> Vec<(String, String, Vec<u8>)> {
             current_start = Some(part_start);
             search_from = part_start;
         }
-    } else if let Some((name, mime, data)) = parse_mime_part(raw, 0, true) {
-        attachments.push((name, mime, data));
+    } else if max_attachments > 0 && budget.can_push() && budget.remaining > 0 {
+        let eff_cap = max_part_bytes;
+        if let Some((name, mime, mut data)) = parse_mime_part(raw, 0, true, eff_cap) {
+            if data.len() > eff_cap {
+                data.truncate(eff_cap);
+            }
+            let _ = on_part(name, mime, data, budget);
+        }
     }
-    attachments
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn parse_smtp_attachments(
+    raw: &[u8],
+    max_part_bytes: usize,
+    max_attachments: usize,
+    remaining_global_bytes: usize,
+) -> Vec<(String, String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut budget = ArtifactBudget::new(remaining_global_bytes);
+    for_each_smtp_attachment(
+        raw,
+        max_part_bytes,
+        max_attachments,
+        &mut budget,
+        |n, m, d, b| {
+            b.remaining = b.remaining.saturating_sub(d.len());
+            out.push((n, m, d));
+            true
+        },
+    );
+    out
 }
 
 fn stream_is_smtp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
@@ -1603,27 +1999,56 @@ fn stream_is_smtp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
     })
 }
 
-fn extract_smtp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArtifact> {
+fn extract_smtp(
+    index: &CaptureIndex,
+    max_file_bytes: usize,
+    budget: &mut ArtifactBudget,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    diag: &mut ExtractDiagnostics,
+) -> Vec<ExtractedArtifact> {
     let mut out = Vec::new();
     for stream in &index.streams {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            diag.cancelled = true;
+            break;
+        }
+        if !budget.can_push() || budget.remaining == 0 {
+            break;
+        }
         if !stream_is_smtp(index, stream) {
             continue;
         }
-        let follow_limit = max_file_bytes.saturating_mul(4).max(1024 * 1024);
-        let Ok(payload) = index.follow_stream(stream.id, follow_limit) else {
-            continue;
+        let follow_limit = max_file_bytes
+            .saturating_mul(2)
+            .max(64 * 1024)
+            .min(budget.remaining.saturating_add(64 * 1024));
+        let payload = match index.follow_stream(stream.id, follow_limit) {
+            Ok(p) => p,
+            Err(_) => {
+                diag.read_errors = diag.read_errors.saturating_add(1);
+                diag.truncated = true;
+                continue;
+            }
         };
         let mut a2b = Vec::new();
         let mut b2a = Vec::new();
-        for seg in &payload.segments {
+        for seg in payload.segments {
             if seg.is_b2a {
                 b2a.extend_from_slice(&seg.data);
             } else {
                 a2b.extend_from_slice(&seg.data);
             }
         }
-        for buf in [&a2b, &b2a] {
-            let unstuffed = unstuff_smtp_dots(buf);
+        for buf in [a2b, b2a] {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                diag.cancelled = true;
+                return out;
+            }
+            if buf.is_empty() || !budget.can_push() || budget.remaining == 0 {
+                continue;
+            }
+            let unstuffed = unstuff_smtp_dots(&buf);
+            drop(buf);
             let has_marker = find_subslice_ascii_ci(&unstuffed, b"content-disposition:").is_some()
                 || find_subslice_ascii_ci(&unstuffed, b"content-type:").is_some()
                 || find_subslice_ascii_ci(&unstuffed, b"filename=").is_some()
@@ -1631,19 +2056,35 @@ fn extract_smtp(index: &CaptureIndex, max_file_bytes: usize) -> Vec<ExtractedArt
             if !has_marker {
                 continue;
             }
-            for (name, mime, data) in parse_smtp_attachments(&unstuffed) {
-                let id = out.len();
-                out.push(build_artifact(
-                    id,
-                    None,
-                    stream.id,
-                    ArtifactSource::SmtpAttachment,
-                    name,
-                    mime,
-                    &data,
-                    max_file_bytes,
-                ));
-            }
+            let rem_slots = budget.max_artifacts.saturating_sub(budget.built);
+            let max_att = MAX_SMTP_ATTACHMENTS_PER_STREAM.min(rem_slots);
+            for_each_smtp_attachment(
+                &unstuffed,
+                max_file_bytes,
+                max_att,
+                budget,
+                |name, mime, data, b| {
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        diag.cancelled = true;
+                        return false;
+                    }
+                    let id = out.len();
+                    let Some(artifact) = b.build(
+                        id,
+                        None,
+                        stream.id,
+                        ArtifactSource::SmtpAttachment,
+                        name,
+                        mime,
+                        &data,
+                        max_file_bytes,
+                    ) else {
+                        return false;
+                    };
+                    out.push(artifact);
+                    b.can_push() && b.remaining > 0
+                },
+            );
         }
     }
     out
@@ -1655,32 +2096,64 @@ pub fn extract_artifacts(
     txns: &[HttpTransaction],
     max_file_bytes: usize,
 ) -> Vec<ExtractedArtifact> {
-    let mut out = extract_http(index, txns, max_file_bytes);
-    out.extend(extract_ftp(index, max_file_bytes));
-    out.extend(extract_smtp(index, max_file_bytes));
+    extract_artifacts_cancellable(index, txns, max_file_bytes, None).0
+}
+
+/// Cancellable variant of [`extract_artifacts`] returning extraction diagnostics.
+pub fn extract_artifacts_cancellable(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    max_file_bytes: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> (Vec<ExtractedArtifact>, ExtractDiagnostics) {
+    let mut diag = ExtractDiagnostics::default();
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        diag.cancelled = true;
+        return (Vec::new(), diag);
+    }
+    let http_retained_bytes: usize = txns
+        .iter()
+        .map(|t| {
+            let uploads_bytes: usize = t.uploads.iter().map(|u| u.data.len()).sum();
+            t.req_body
+                .len()
+                .saturating_add(t.resp_body.len())
+                .saturating_add(uploads_bytes)
+        })
+        .sum();
+    let mut budget =
+        ArtifactBudget::new(index.max_global_bytes.saturating_sub(http_retained_bytes));
+    let mut out = extract_http(index, txns, max_file_bytes, &mut budget, cancel);
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        diag.cancelled = true;
+        return (out, diag);
+    }
+    if budget.can_push() && budget.remaining > 0 {
+        out.extend(extract_ftp(
+            index,
+            max_file_bytes,
+            &mut budget,
+            cancel,
+            &mut diag,
+        ));
+    }
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        diag.cancelled = true;
+        return (out, diag);
+    }
+    if budget.can_push() && budget.remaining > 0 {
+        out.extend(extract_smtp(
+            index,
+            max_file_bytes,
+            &mut budget,
+            cancel,
+            &mut diag,
+        ));
+    }
     for (i, artifact) in out.iter_mut().enumerate() {
         artifact.id = i;
     }
-    // Share the single global memory budget with HTTP transactions already retained (N-16).
-    let http_retained_bytes: usize = txns
-        .iter()
-        .map(|t| t.req_body.len().saturating_add(t.resp_body.len()))
-        .sum();
-    let mut global_used = 0usize;
-    let budget = index.max_global_bytes.saturating_sub(http_retained_bytes);
-    let mut exhausted = false;
-    for artifact in &mut out {
-        if exhausted || global_used.saturating_add(artifact.data.len()) > budget {
-            artifact.data.clear();
-            artifact.truncated = true;
-            artifact.content_retained = false;
-            global_used = budget;
-            exhausted = true;
-        } else {
-            global_used += artifact.data.len();
-        }
-    }
-    out
+    (out, diag)
 }
 
 fn strip_extension(name: &str) -> &str {
@@ -1701,7 +2174,20 @@ pub fn carve_polyglot_children_with_base_id(
     parent: &ExtractedArtifact,
     base_id: usize,
 ) -> Vec<ExtractedArtifact> {
-    if parent.data.is_empty() {
+    let mut rem_bytes = MAX_CARVED_TOTAL_BYTES;
+    let mut rem_slots = MAX_CARVED_PER_ARTIFACT;
+    carve_polyglot_children_with_budget(parent, base_id, &mut rem_bytes, &mut rem_slots)
+}
+
+/// Carve embedded polyglot children while enforcing both per-parent and caller-shared
+/// global byte/count budgets (DS3-03).
+pub fn carve_polyglot_children_with_budget(
+    parent: &ExtractedArtifact,
+    base_id: usize,
+    global_remaining_bytes: &mut usize,
+    global_remaining_slots: &mut usize,
+) -> Vec<ExtractedArtifact> {
+    if parent.data.is_empty() || *global_remaining_bytes == 0 || *global_remaining_slots == 0 {
         return Vec::new();
     }
     let mut starts = BTreeSet::new();
@@ -1720,8 +2206,20 @@ pub fn carve_polyglot_children_with_base_id(
     }
     let mut children = Vec::new();
     let mut seen_slices: BTreeSet<String> = BTreeSet::new();
+    let mut carved_bytes = 0usize;
     for start in starts {
-        let slice = &parent.data[start..];
+        if children.len() >= MAX_CARVED_PER_ARTIFACT || *global_remaining_slots == 0 {
+            break;
+        }
+        let per_parent_rem = MAX_CARVED_TOTAL_BYTES.saturating_sub(carved_bytes);
+        let remaining = per_parent_rem.min(*global_remaining_bytes);
+        if remaining == 0 {
+            break;
+        }
+        let Some(raw_slice) = parent.data.get(start..) else {
+            continue;
+        };
+        let slice = &raw_slice[..raw_slice.len().min(remaining)];
         if slice.is_empty() {
             continue;
         }
@@ -1744,6 +2242,10 @@ pub fn carve_polyglot_children_with_base_id(
             slice,
             slice.len().max(1),
         );
+        let used = child.data.len();
+        carved_bytes = carved_bytes.saturating_add(used);
+        *global_remaining_bytes = global_remaining_bytes.saturating_sub(used);
+        *global_remaining_slots = global_remaining_slots.saturating_sub(1);
         children.push(child);
     }
     children
@@ -1768,54 +2270,217 @@ fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
-fn normalize_dir_path(path: &Path) -> PathBuf {
+fn normalize_dir_path_checked(path: &Path) -> Result<PathBuf, CoreError> {
     if let Ok(c) = std::fs::canonicalize(path) {
-        return strip_verbatim_prefix(c);
+        return Ok(strip_verbatim_prefix(c));
+    }
+    if path.exists() {
+        return Err(CoreError::Malformed(format!(
+            "无法规范化已存在路径（安全拒绝）：{}",
+            path.display()
+        )));
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join(path)
+        std::env::current_dir()?.join(path)
     };
-    let mut clean = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                clean.pop();
-            }
-            other => clean.push(other.as_os_str()),
-        }
+    // Do NOT lexically collapse `..` before resolving symlinks (R2-01).
+    // When `canonicalize` fails (e.g. target does not exist yet), reject any `..`
+    // component outright (fail-closed) so symlink+`..` cannot disagree with OS semantics.
+    if abs.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：未解析路径中包含 `..`，无法可靠判定目录边界：{}",
+            path.display()
+        )));
     }
-    // Walk up to the nearest existing ancestor so nonexistent child paths
-    // still match canonicalized Windows/Unix prefixes (L-15).
     let mut suffix = Vec::new();
-    let mut cur = clean.as_path();
+    let mut cur = abs.as_path();
     while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            suffix.push(name.to_os_string());
+        match cur.components().next_back() {
+            Some(Component::ParentDir) => {
+                return Err(CoreError::Malformed(format!(
+                    "安全拒绝：不存在路径后缀中包含 `..`，无法可靠判定目录边界：{}",
+                    path.display()
+                )));
+            }
+            Some(Component::CurDir) => {}
+            Some(other) => suffix.push(other.as_os_str().to_os_string()),
+            None => break,
         }
         match cur.parent() {
             Some(p) if p != cur => cur = p,
-            _ => return strip_verbatim_prefix(clean),
+            _ => {
+                return Err(CoreError::Malformed(format!(
+                    "无法定位已存在祖先目录（安全拒绝）：{}",
+                    path.display()
+                )));
+            }
         }
     }
     let mut base = std::fs::canonicalize(cur)
         .map(strip_verbatim_prefix)
-        .unwrap_or_else(|_| strip_verbatim_prefix(cur.to_path_buf()));
+        .map_err(|e| CoreError::Malformed(format!("无法规范化祖先目录 {}：{e}", cur.display())))?;
     for part in suffix.into_iter().rev() {
         base.push(part);
     }
-    base
+    Ok(base)
+}
+
+/// Fail-closed containment check: returns true when `candidate` is `base` or nested inside it,
+/// or returns `Err` when an existing path/ancestor cannot be canonicalized.
+pub fn try_is_same_or_inside_dir(base: &Path, candidate: &Path) -> Result<bool, CoreError> {
+    let base_norm = normalize_dir_path_checked(base)?;
+    let cand_norm = normalize_dir_path_checked(candidate)?;
+    Ok(cand_norm == base_norm || cand_norm.starts_with(&base_norm))
 }
 
 /// Returns true when `candidate` is the same directory as `base` or nested inside it.
+/// Fails closed (returns `true`) if canonicalization fails on an existing path/ancestor.
 pub fn is_same_or_inside_dir(base: &Path, candidate: &Path) -> bool {
-    let base_norm = normalize_dir_path(base);
-    let cand_norm = normalize_dir_path(candidate);
-    cand_norm == base_norm || cand_norm.starts_with(&base_norm)
+    try_is_same_or_inside_dir(base, candidate).unwrap_or(true)
+}
+
+/// Returns true when `candidate` is inside either the raw capture directory or the
+/// canonical target directory (handles symlinked capture files, P2-3).
+/// Fails closed (returns `Err`) when an existing or symlinked capture path cannot be canonicalized.
+pub fn try_is_inside_capture_tree(
+    capture_path: &Path,
+    candidate: &Path,
+) -> Result<bool, CoreError> {
+    let raw_parent = capture_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if try_is_same_or_inside_dir(raw_parent, candidate)? {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(capture_path) {
+        Ok(meta) => {
+            let canon_cap = std::fs::canonicalize(capture_path).map_err(|err| {
+                CoreError::Malformed(format!(
+                    "无法规范化抓包路径 {}（{}）：拒绝绕过边界校验",
+                    capture_path.display(),
+                    if meta.file_type().is_symlink() {
+                        format!("悬空或不可访问的符号链接：{err}")
+                    } else {
+                        err.to_string()
+                    }
+                ))
+            })?;
+            if let Some(canon_parent) = canon_cap.parent().filter(|p| !p.as_os_str().is_empty())
+                && try_is_same_or_inside_dir(canon_parent, candidate)?
+            {
+                return Ok(true);
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn check_private_dir_permissions(meta: &std::fs::Metadata, dir: &Path) -> Result<(), CoreError> {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: POSIX `geteuid()` takes no arguments, has no preconditions, and returns the calling process's effective UID.
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    let mode = meta.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(CoreError::Malformed(format!(
+            "隔离目录权限过宽（0o{mode:03o}），必须为 0700 私有目录：{}",
+            dir.display()
+        )));
+    }
+    // SAFETY: `geteuid()` is a trivial POSIX getter with no pointer arguments or memory-safety preconditions.
+    let euid = unsafe { geteuid() };
+    if meta.uid() != euid {
+        return Err(CoreError::Malformed(format!(
+            "隔离目录属主与当前进程不匹配：{}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_private_dir_permissions(_meta: &std::fs::Metadata, _dir: &Path) -> Result<(), CoreError> {
+    Ok(())
+}
+
+fn remove_temp_file_best_effort(path: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+        && !meta.file_type().is_symlink()
+    {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn set_file_handle_readonly(file: &std::fs::File) -> Result<(), CoreError> {
+    let mut perms = file.metadata()?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        perms.set_mode(0o400);
+    }
+    #[cfg(not(unix))]
+    {
+        perms.set_readonly(true);
+    }
+    file.set_permissions(perms)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if !link_meta.file_type().is_file() || link_meta.file_type().is_symlink() {
+        return Err(CoreError::Malformed(format!(
+            "目标不是普通文件：{}",
+            path.display()
+        )));
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let file_meta = file.metadata()?;
+    if !file_meta.file_type().is_file() || file_meta.file_type().is_symlink() {
+        return Err(CoreError::Malformed(format!(
+            "目标打开后不是普通文件：{}",
+            path.display()
+        )));
+    }
+    set_file_handle_readonly(&file)
+}
+
+#[cfg(windows)]
+fn finalize_placed_readonly(path: &Path) -> Result<(), CoreError> {
+    if let Err(err) = set_path_readonly_no_follow(path) {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            remove_temp_file_best_effort(path);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Write an artifact into a content-addressed quarantine file, refusing to
@@ -1825,19 +2490,38 @@ pub fn write_quarantined_artifact(
     capture_path: &Path,
     quarantine_dir: &Path,
 ) -> Result<PathBuf, CoreError> {
-    if let Some(capture_parent) = capture_path.parent() {
-        let capture_dir = if capture_parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            capture_parent
-        };
-        if is_same_or_inside_dir(capture_dir, quarantine_dir) {
-            return Err(CoreError::Malformed(
-                "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
-            ));
-        }
+    if try_is_inside_capture_tree(capture_path, quarantine_dir)? {
+        return Err(CoreError::Malformed(
+            "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
+        ));
     }
-    std::fs::create_dir_all(quarantine_dir)?;
+    match std::fs::symlink_metadata(quarantine_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CoreError::Malformed(
+                    "隔离目录路径为符号链接或非目录，拒绝写入".to_string(),
+                ));
+            }
+            check_private_dir_permissions(&meta, quarantine_dir)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut db = std::fs::DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db.mode(0o700);
+            }
+            db.create(quarantine_dir)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if try_is_inside_capture_tree(capture_path, quarantine_dir)? {
+        return Err(CoreError::Malformed(
+            "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
+        ));
+    }
     let sha_is_valid =
         artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit());
     let data_sha = hex_sha256(&artifact.data);
@@ -1862,17 +2546,90 @@ pub fn write_quarantined_artifact(
     let target_sha = sha.to_ascii_lowercase();
     let dest = quarantine_dir.join(format!("{sha}.bin"));
     let dest_matches = |path: &Path| -> Result<bool, CoreError> {
-        let bytes = std::fs::read(path)?;
-        Ok(hex_sha256(&bytes).eq_ignore_ascii_case(&target_sha))
-    };
-    if dest.exists() {
-        if dest_matches(&dest)? {
-            return Ok(dest);
+        use std::io::Read as _;
+        let link_meta = std::fs::symlink_metadata(path)?;
+        if !link_meta.file_type().is_file() || link_meta.file_type().is_symlink() {
+            return Err(CoreError::Malformed(format!(
+                "隔离目标不是普通文件：{}",
+                path.display()
+            )));
         }
-        return Err(CoreError::Malformed(format!(
-            "隔离文件哈希不匹配：{}",
-            dest.display()
-        )));
+        let mut file = std::fs::File::open(path)?;
+        let file_meta = file.metadata()?;
+        if !file_meta.file_type().is_file() {
+            return Err(CoreError::Malformed(format!(
+                "隔离目标打开后不是普通文件：{}",
+                path.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+                return Err(CoreError::Malformed(format!(
+                    "隔离目标在校验期间发生替换：{}",
+                    path.display()
+                )));
+            }
+            if file_meta.nlink() != 1 {
+                return Err(CoreError::Malformed(format!(
+                    "隔离目标存在硬链接（nlink={}），拒绝复用：{}",
+                    file_meta.nlink(),
+                    path.display()
+                )));
+            }
+            if file_meta.mode() & 0o222 != 0 {
+                return Err(CoreError::Malformed(format!(
+                    "隔离目标非只读（mode=0o{:o}），拒绝复用：{}",
+                    file_meta.mode() & 0o777,
+                    path.display()
+                )));
+            }
+        }
+        let max_verify_bytes = if truncated_empty {
+            (artifact.size as u64).min(512 * 1024 * 1024)
+        } else {
+            artifact.data.len() as u64
+        };
+        if (!truncated_empty && file_meta.len() != max_verify_bytes)
+            || file_meta.len() > max_verify_bytes
+        {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut read_total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            read_total = read_total.saturating_add(n as u64);
+            if read_total > max_verify_bytes {
+                return Ok(false);
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(&target_sha))
+    };
+    match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(CoreError::Malformed(format!(
+                    "隔离目标不是普通文件，拒绝覆盖：{}",
+                    dest.display()
+                )));
+            }
+            if dest_matches(&dest)? {
+                return Ok(dest);
+            }
+            return Err(CoreError::Malformed(format!(
+                "隔离文件哈希不匹配：{}",
+                dest.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
     if truncated_empty && !data_sha.eq_ignore_ascii_case(&target_sha) {
         return Err(CoreError::Malformed(
@@ -1880,35 +2637,81 @@ pub fn write_quarantined_artifact(
         ));
     }
     static TEMP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let serial = TEMP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = quarantine_dir.join(format!("{sha}.tmp.{}.{}", std::process::id(), serial));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let mut file = std::fs::File::create(&tmp)?;
-        if let Err(err) = file.write_all(&artifact.data).and_then(|_| file.flush()) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    match std::fs::rename(&tmp, &dest) {
-        Ok(()) => {}
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
-            if dest.exists() {
-                if dest_matches(&dest)? {
-                    return Ok(dest);
-                }
-                return Err(CoreError::Malformed(format!(
-                    "隔离文件哈希不匹配：{}",
-                    dest.display()
-                )));
+    let mut created: Option<(PathBuf, std::fs::File)> = None;
+    for _ in 0..8 {
+        let serial = TEMP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = quarantine_dir.join(format!(
+            "{sha}.tmp.{}.{}.{}",
+            std::process::id(),
+            nanos,
+            serial
+        ));
+        match options.open(&candidate) {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
             }
-            return Err(err.into());
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
     }
-    if let Ok(metadata) = std::fs::metadata(&dest) {
-        let mut perms = metadata.permissions();
-        perms.set_readonly(true);
-        let _ = std::fs::set_permissions(&dest, perms);
+    let Some((tmp, mut file)) = created else {
+        return Err(CoreError::Malformed(
+            "无法创建唯一的隔离临时文件".to_string(),
+        ));
+    };
+    let write_res = file
+        .write_all(&artifact.data)
+        .and_then(|_| file.flush())
+        .map_err(CoreError::from);
+    #[cfg(unix)]
+    let write_res = write_res.and_then(|_| set_file_handle_readonly(&file));
+    if let Err(err) = write_res {
+        drop(file);
+        remove_temp_file_best_effort(&tmp);
+        return Err(err);
+    }
+    drop(file);
+    match std::fs::rename(&tmp, &dest) {
+        Ok(()) => {
+            #[cfg(windows)]
+            finalize_placed_readonly(&dest)?;
+        }
+        Err(err) => {
+            remove_temp_file_best_effort(&tmp);
+            match std::fs::symlink_metadata(&dest) {
+                Ok(meta) => {
+                    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                        return Err(CoreError::Malformed(format!(
+                            "隔离目标不是普通文件，拒绝覆盖：{}",
+                            dest.display()
+                        )));
+                    }
+                    if dest_matches(&dest)? {
+                        return Ok(dest);
+                    }
+                    return Err(CoreError::Malformed(format!(
+                        "隔离文件哈希不匹配：{}",
+                        dest.display()
+                    )));
+                }
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(err.into());
+                }
+                Err(meta_err) => return Err(meta_err.into()),
+            }
+        }
     }
     Ok(dest)
 }
@@ -1952,6 +2755,19 @@ pub fn is_dangerous_extension(name: &str) -> bool {
             | "elf"
             | "so"
             | "dylib"
+            | "svg"
+            | "html"
+            | "htm"
+            | "mjs"
+            | "cjs"
+            | "lnk"
+            | "vbe"
+            | "ps2"
+            | "psm1"
+            | "msc"
+            | "cpl"
+            | "chm"
+            | "reg"
     )
 }
 
@@ -2020,10 +2836,22 @@ fn split_name_for_collision(name: &str) -> (&str, &str) {
 }
 
 /// Export an artifact into `dest_dir` with a sanitized, collision-free name.
-/// Refuses to write a 0-byte file for artifacts whose body was dropped by budget limits (N-01).
+/// Uses atomic temp-file write + rename + handle-level read-only permissions and
+/// refuses to write a 0-byte file for artifacts whose body was dropped by budget limits.
 pub fn export_artifact(
     artifact: &ExtractedArtifact,
     dest_dir: &Path,
+    preserve_name: bool,
+) -> Result<PathBuf, CoreError> {
+    export_artifact_checked(artifact, dest_dir, None, preserve_name)
+}
+
+/// Library-checked variant of [`export_artifact`] that also refuses `dest_dir` inside
+/// `capture_path`'s directory tree when `capture_path` is provided.
+pub fn export_artifact_checked(
+    artifact: &ExtractedArtifact,
+    dest_dir: &Path,
+    capture_path: Option<&Path>,
     preserve_name: bool,
 ) -> Result<PathBuf, CoreError> {
     if !artifact.content_retained || (artifact.truncated && artifact.data.is_empty()) {
@@ -2032,7 +2860,33 @@ pub fn export_artifact(
             artifact.filename, artifact.size
         )));
     }
-    std::fs::create_dir_all(dest_dir)?;
+    if let Some(cap) = capture_path
+        && try_is_inside_capture_tree(cap, dest_dir)?
+    {
+        return Err(CoreError::Malformed(
+            "导出目录不能位于原抓包文件所在目录及其子目录内".to_string(),
+        ));
+    }
+    match std::fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(CoreError::Malformed(
+                    "导出目录为符号链接或非目录，拒绝写入".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dest_dir)?;
+        }
+        Err(err) => return Err(err.into()),
+    }
+    if let Some(cap) = capture_path
+        && try_is_inside_capture_tree(cap, dest_dir)?
+    {
+        return Err(CoreError::Malformed(
+            "导出目录不能位于原抓包文件所在目录及其子目录内".to_string(),
+        ));
+    }
     let base_name = if preserve_name {
         let raw = if artifact.filename.trim().is_empty() {
             format!("artifact_{}.bin", artifact.id)
@@ -2046,17 +2900,68 @@ pub fn export_artifact(
         } else {
             artifact.detected_ext.as_str()
         };
-        let ext = sanitize_filename(ext_raw);
-        let sha = if artifact.sha256.is_empty() {
-            hex_sha256(&artifact.data)
+        let sanitized_ext = sanitize_filename(ext_raw);
+        let ext = if sanitized_ext.is_empty()
+            || is_dangerous_extension(&format!("artifact.{sanitized_ext}"))
+        {
+            "bin".to_string()
         } else {
-            artifact.sha256.clone()
+            sanitized_ext
         };
+        let sha = hex_sha256(&artifact.data);
         format!("{sha}.{ext}")
     };
     let (stem, ext) = split_name_for_collision(&base_name);
-    let mut n = 0usize;
-    loop {
+
+    static EXPORT_TMP_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut tmp_opts = std::fs::OpenOptions::new();
+    tmp_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        tmp_opts.mode(0o600);
+    }
+    let mut tmp_created = None;
+    for _ in 0..16 {
+        let serial = EXPORT_TMP_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = dest_dir.join(format!(
+            ".futilewire_export.{}.{}.{}",
+            std::process::id(),
+            nanos,
+            serial
+        ));
+        match tmp_opts.open(&tmp_path) {
+            Ok(f) => {
+                tmp_created = Some((tmp_path, f));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let Some((tmp_path, mut tmp_file)) = tmp_created else {
+        return Err(CoreError::Malformed(
+            "无法创建唯一的导出临时文件".to_string(),
+        ));
+    };
+    let write_res = tmp_file
+        .write_all(&artifact.data)
+        .and_then(|_| tmp_file.flush())
+        .map_err(CoreError::from);
+    #[cfg(unix)]
+    let write_res = write_res.and_then(|_| set_file_handle_readonly(&tmp_file));
+    if let Err(err) = write_res {
+        drop(tmp_file);
+        remove_temp_file_best_effort(&tmp_path);
+        return Err(err);
+    }
+    drop(tmp_file);
+
+    for n in 0..MAX_EXPORT_COLLISIONS {
         let candidate_name = if n == 0 {
             base_name.clone()
         } else if ext.is_empty() {
@@ -2065,20 +2970,488 @@ pub fn export_artifact(
             format!("{stem}_{n}.{ext}")
         };
         let candidate = dest_dir.join(candidate_name);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                file.write_all(&artifact.data)?;
-                file.flush()?;
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                remove_temp_file_best_effort(&tmp_path);
+                return Err(err.into());
+            }
+        }
+        // Use hard_link (atomic no-overwrite on both Unix & Windows) then unlink tmp,
+        // falling back to rename only when hard_link is unsupported by the filesystem.
+        match std::fs::hard_link(&tmp_path, &candidate) {
+            Ok(()) => {
+                remove_temp_file_best_effort(&tmp_path);
+                #[cfg(windows)]
+                finalize_placed_readonly(&candidate)?;
                 return Ok(candidate);
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                n += 1;
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::Unsupported {
+                    if std::fs::symlink_metadata(&candidate).is_ok() {
+                        continue;
+                    }
+                    if let Err(ren_err) = std::fs::rename(&tmp_path, &candidate) {
+                        remove_temp_file_best_effort(&tmp_path);
+                        return Err(ren_err.into());
+                    }
+                    #[cfg(windows)]
+                    finalize_placed_readonly(&candidate)?;
+                    return Ok(candidate);
+                }
+                remove_temp_file_best_effort(&tmp_path);
+                return Err(err.into());
             }
-            Err(err) => return Err(err.into()),
         }
+    }
+    remove_temp_file_best_effort(&tmp_path);
+    Err(CoreError::Malformed(format!(
+        "导出文件名冲突超过上限 {MAX_EXPORT_COLLISIONS} 次：{base_name}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use crate::model::{CaptureFormat, CaptureStats, PacketRecord, ReassemblyConfig};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_base(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "futilewire_extract_test_{}_{}_{}",
+            std::process::id(),
+            n,
+            label
+        ))
+    }
+
+    fn tcp_frame(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        seq: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0u8; 6]);
+        frame.extend_from_slice(&[1u8; 6]);
+        frame.extend_from_slice(&[0x08, 0x00]);
+        let total_len = (20 + 20 + payload.len()) as u16;
+        frame.push(0x45);
+        frame.push(0);
+        frame.extend_from_slice(&total_len.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&[0x40, 0x00]);
+        frame.push(64);
+        frame.push(6);
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(&sport.to_be_bytes());
+        frame.extend_from_slice(&dport.to_be_bytes());
+        frame.extend_from_slice(&seq.to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes());
+        frame.push(0x50);
+        frame.push(0x18);
+        frame.extend_from_slice(&64240u16.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 0]);
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    struct FrameSpec {
+        stream_id: u32,
+        is_b2a: bool,
+        bytes: Vec<u8>,
+    }
+
+    fn stream_summary(
+        id: u32,
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        app_proto: Option<&str>,
+        packets: u32,
+    ) -> StreamSummary {
+        StreamSummary {
+            id,
+            proto_stream_ord: id,
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(Ipv4Addr::from(src)),
+            dst_ip: IpAddr::V4(Ipv4Addr::from(dst)),
+            src_port: sport,
+            dst_port: dport,
+            packet_count: packets,
+            bytes_a2b: 0,
+            bytes_b2a: 0,
+            first_pkt: 0,
+            last_pkt: packets.saturating_sub(1),
+            truncated: false,
+            app_proto: app_proto.map(str::to_string),
+        }
+    }
+
+    fn build_index(frames: &[FrameSpec], streams: Vec<StreamSummary>) -> CaptureIndex {
+        let path = temp_base("capture.bin");
+        let mut file = std::fs::File::create(&path).expect("create temp capture");
+        let mut records = Vec::new();
+        let mut offset = 0u64;
+        let mut dir_b2a = vec![0u8; frames.len().div_ceil(8)];
+        for (i, spec) in frames.iter().enumerate() {
+            file.write_all(&spec.bytes).expect("write frame");
+            records.push(PacketRecord {
+                file_offset: offset,
+                ts_rel_us: i as i64,
+                caplen: spec.bytes.len() as u32,
+                origlen: spec.bytes.len() as u32,
+                stream_id: spec.stream_id,
+                proto_flags: proto::TCP,
+                link_type: 1,
+            });
+            offset += spec.bytes.len() as u64;
+            if spec.is_b2a {
+                dir_b2a[i / 8] |= 1 << (i % 8);
+            }
+        }
+        let mut stream_packets = vec![Vec::new(); streams.len()];
+        for (i, spec) in frames.iter().enumerate() {
+            if let Some(list) = stream_packets.get_mut(spec.stream_id as usize) {
+                list.push(i as u32);
+            }
+        }
+        CaptureIndex {
+            path,
+            format: CaptureFormat::Pcap,
+            base_ts_us: 0,
+            packets: records,
+            dir_b2a,
+            streams,
+            meta: std::collections::HashMap::new(),
+            secrets: Vec::new(),
+            stats: CaptureStats::default(),
+            stream_packets,
+            ts_missing: vec![0u8; frames.len().div_ceil(8)],
+            reassembled_frags: std::collections::HashMap::new(),
+            non_stream_endpoints: std::collections::HashMap::new(),
+            tcp_flags_per_pkt: Vec::new(),
+            btsnoop_datalink: 0,
+            btsnoop_flags: Vec::new(),
+            max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+        }
+    }
+
+    fn multipart_smtp_payload() -> Vec<u8> {
+        b"From: a@b\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"BOUND\"\r\n\r\n--BOUND\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"att.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJDRA==\r\n--BOUND--\r\n".to_vec()
+    }
+
+    #[test]
+    fn extract_artifacts_budget_is_enforced_incrementally_across_sources() {
+        let client = [10, 0, 0, 1];
+        let server = [10, 0, 0, 2];
+        let smtp_client = [10, 0, 0, 3];
+        let smtp_server = [10, 0, 0, 4];
+        let frames = vec![
+            FrameSpec {
+                stream_id: 0,
+                is_b2a: false,
+                bytes: tcp_frame(client, server, 40000, 21, 1, b"RETR file.bin\r\n"),
+            },
+            FrameSpec {
+                stream_id: 0,
+                is_b2a: true,
+                bytes: tcp_frame(
+                    server,
+                    client,
+                    21,
+                    40000,
+                    1,
+                    b"227 Entering Passive Mode (10,0,0,2,200,1)\r\n",
+                ),
+            },
+            FrameSpec {
+                stream_id: 1,
+                is_b2a: false,
+                bytes: tcp_frame(server, client, 51201, 40001, 1, b"FTPDAT"),
+            },
+            FrameSpec {
+                stream_id: 2,
+                is_b2a: false,
+                bytes: tcp_frame(
+                    smtp_client,
+                    smtp_server,
+                    45000,
+                    25,
+                    1,
+                    &multipart_smtp_payload(),
+                ),
+            },
+        ];
+        let streams = vec![
+            stream_summary(0, client, server, 40000, 21, Some("FTP"), 2),
+            stream_summary(1, server, client, 51201, 40001, None, 1),
+            stream_summary(2, smtp_client, smtp_server, 45000, 25, Some("SMTP"), 1),
+        ];
+        let mut index = build_index(&frames, streams);
+        index.max_global_bytes = 20;
+        let txn = HttpTransaction {
+            stream_id: 0,
+            path: "/a.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            resp_body: b"HTTP12".to_vec(),
+            ..Default::default()
+        };
+        let artifacts = extract_artifacts(&index, &[txn], 4096);
+        assert!(artifacts.len() >= 3, "artifacts={artifacts:?}");
+        assert!(
+            artifacts
+                .iter()
+                .any(|a| a.source == ArtifactSource::HttpResponse)
+        );
+        assert!(
+            artifacts
+                .iter()
+                .any(|a| a.source == ArtifactSource::FtpData)
+        );
+        assert!(
+            artifacts
+                .iter()
+                .any(|a| a.source == ArtifactSource::SmtpAttachment)
+        );
+        let retained: usize = artifacts.iter().map(|a| a.data.len()).sum();
+        assert!(retained <= 20 - 6, "retained={retained}");
+        assert!(artifacts.iter().any(|a| !a.content_retained && a.truncated));
+        let _ = std::fs::remove_file(&index.path);
+    }
+
+    #[test]
+    fn carve_polyglot_children_are_bounded_for_repeated_magic() {
+        let mut data = b"HEADER".to_vec();
+        let unit = b"PK\x03\x04";
+        while data.len() < 2_500_000 {
+            data.extend_from_slice(unit);
+        }
+        let parent =
+            build_obex_artifact(1, 0, "parent.bin".to_string(), String::new(), data, false);
+        let started = Instant::now();
+        let children = carve_polyglot_children(&parent);
+        let elapsed = started.elapsed();
+        assert!(!children.is_empty());
+        assert!(children.len() <= MAX_CARVED_PER_ARTIFACT);
+        let total: usize = children.iter().map(|c| c.data.len()).sum();
+        assert!(total <= MAX_CARVED_TOTAL_BYTES, "total={total}");
+        assert!(elapsed.as_secs() < 10, "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn quarantine_refuses_directory_target_without_touching_it() {
+        let base = temp_base("qdir");
+        let cap_dir = base.join("caps");
+        let qdir = base.join("q");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let artifact = build_obex_artifact(
+            1,
+            0,
+            "x.bin".to_string(),
+            String::new(),
+            b"quarantine-test".to_vec(),
+            false,
+        );
+        let dest = qdir.join(format!("{}.bin", artifact.sha256));
+        std::fs::create_dir(&dest).unwrap();
+        let err = write_quarantined_artifact(&artifact, &cap_dir.join("cap.pcap"), &qdir)
+            .expect_err("directory target must be rejected");
+        assert!(err.to_string().contains("普通文件"), "err={err}");
+        assert!(dest.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_refuses_symlink_target_without_touching_victim() {
+        let base = temp_base("qsymlink");
+        let cap_dir = base.join("caps");
+        let qdir = base.join("q");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let artifact = build_obex_artifact(
+            1,
+            0,
+            "x.bin".to_string(),
+            String::new(),
+            b"quarantine-test".to_vec(),
+            false,
+        );
+        let dest = qdir.join(format!("{}.bin", artifact.sha256));
+        let victim = base.join("victim.txt");
+        std::fs::write(&victim, b"victim-data").unwrap();
+        std::os::unix::fs::symlink(&victim, &dest).unwrap();
+        let err = write_quarantined_artifact(&artifact, &cap_dir.join("cap.pcap"), &qdir)
+            .expect_err("symlink target must be rejected");
+        assert!(err.to_string().contains("普通文件"), "err={err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim-data");
+        assert!(std::fs::symlink_metadata(&dest).unwrap().is_symlink());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_export_strips_dangerous_extensions_to_bin() {
+        let base = temp_base("safe_ext");
+        std::fs::create_dir_all(&base).unwrap();
+        let php_art = build_artifact(
+            1,
+            None,
+            0,
+            ArtifactSource::HttpResponse,
+            "shell.php".to_string(),
+            "text/plain".to_string(),
+            b"<?php echo 'hello'; ?>",
+            1024,
+        );
+        assert_eq!(php_art.detected_ext, "php");
+        let exported = export_artifact(&php_art, &base, false).expect("default export");
+        assert_eq!(
+            exported.extension().and_then(|s| s.to_str()),
+            Some("bin"),
+            "default export must strip dangerous .php extension: {}",
+            exported.display()
+        );
+        let preserved = export_artifact(&php_art, &base, true).expect("preserve name export");
+        assert_eq!(
+            preserved.extension().and_then(|s| s.to_str()),
+            Some("php"),
+            "explicit preserve_name should keep .php extension: {}",
+            preserved.display()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn carve_polyglot_with_budget_enforces_global_cap() {
+        let mut data = vec![0xAA; 16];
+        data.extend_from_slice(b"%PDF-1.4\n");
+        data.extend_from_slice(&[0xBB; 100]);
+        data.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        data.extend_from_slice(&[0xCC; 100]);
+        let parent = build_artifact(
+            1,
+            None,
+            0,
+            ArtifactSource::HttpResponse,
+            "poly.jpg".to_string(),
+            "image/jpeg".to_string(),
+            &data,
+            1024,
+        );
+        let mut rem_bytes = 64usize;
+        let mut rem_slots = 1usize;
+        let children =
+            carve_polyglot_children_with_budget(&parent, 10, &mut rem_bytes, &mut rem_slots);
+        assert_eq!(children.len(), 1);
+        assert!(children[0].data.len() <= 64);
+        assert_eq!(rem_slots, 0);
+        let none = carve_polyglot_children_with_budget(&parent, 20, &mut rem_bytes, &mut rem_slots);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn containment_fails_closed_on_parent_dir_in_nonexistent_suffix_and_export_sanitizes_sha() {
+        let base = temp_base("r2_sec");
+        std::fs::create_dir_all(&base).unwrap();
+        let tricky = base.join("does_not_exist").join("..").join("escape");
+        assert!(
+            try_is_same_or_inside_dir(&base, &tricky).is_err(),
+            "nonexistent suffix containing `..` must fail closed"
+        );
+        assert!(is_same_or_inside_dir(&base, &tricky));
+
+        let mut bad_sha = build_artifact(
+            1,
+            None,
+            0,
+            ArtifactSource::HttpResponse,
+            "ok.txt".to_string(),
+            "text/plain".to_string(),
+            b"hello",
+            1024,
+        );
+        bad_sha.sha256 = "../evil".to_string();
+        let exported = export_artifact(&bad_sha, &base, false).expect("safe recomputed sha export");
+        assert_eq!(exported.parent(), Some(base.as_path()));
+        assert!(!exported.to_string_lossy().contains("evil"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn smtp_base64_cap_is_exact_and_export_checked_blocks_capture_dir() {
+        let b64_5bytes = base64::engine::general_purpose::STANDARD.encode(b"12345");
+        let part = format!(
+            "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"exact.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64_5bytes}\r\n"
+        );
+        let (_, _, data) = parse_mime_part(part.as_bytes(), 0, false, 4).expect("mime part");
+        assert_eq!(data.len(), 4);
+        assert_eq!(data, b"1234");
+
+        let cap_dir = temp_base("export_checked_cap");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        let cap_file = cap_dir.join("ev.pcap");
+        std::fs::write(&cap_file, b"pcap").unwrap();
+        let art = build_artifact(
+            0,
+            None,
+            0,
+            ArtifactSource::HttpResponse,
+            "ok.txt".to_string(),
+            "text/plain".to_string(),
+            b"abc",
+            1024,
+        );
+        assert!(export_artifact_checked(&art, &cap_dir, Some(&cap_file), false).is_err());
+
+        let out_dir = temp_base("export_checked_out");
+        let saved =
+            export_artifact_checked(&art, &out_dir, Some(&cap_file), false).expect("export");
+        assert!(std::fs::metadata(&saved).unwrap().permissions().readonly());
+        let entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(entries.len(), 1, "orphan temp file leaked: {entries:?}");
+        assert_eq!(entries[0], saved);
+        let _ = std::fs::remove_dir_all(&cap_dir);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn budget_zero_stops_placeholder_flood() {
+        let mut idx = build_index(&[], Vec::new());
+        idx.max_global_bytes = 0;
+        let txns: Vec<HttpTransaction> = (0..200)
+            .map(|i| HttpTransaction {
+                stream_id: i,
+                path: format!("/f{i}.bin"),
+                content_type: "application/octet-stream".to_string(),
+                resp_body: b"PAYLOAD".to_vec(),
+                ..Default::default()
+            })
+            .collect();
+        let artifacts = extract_artifacts(&idx, &txns, 1024);
+        assert!(artifacts.len() <= MAX_DROPPED_PLACEHOLDERS);
+        assert!(
+            artifacts
+                .iter()
+                .all(|a| !a.content_retained && a.sha256.is_empty())
+        );
+        let _ = std::fs::remove_file(&idx.path);
     }
 }

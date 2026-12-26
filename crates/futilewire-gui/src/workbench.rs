@@ -4,8 +4,8 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    carve_polyglot_children_with_base_id, default_quarantine_dir, export_artifact,
-    is_dangerous_extension, write_quarantined_artifact,
+    MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, carve_polyglot_children_with_budget,
+    default_quarantine_dir, is_dangerous_extension, write_quarantined_artifact,
 };
 
 use crate::hex::show_hex_view;
@@ -26,6 +26,7 @@ pub enum ArtifactFilter {
     Upload,
     Ftp,
     Smtp,
+    Obex,
     Carved,
 }
 
@@ -118,6 +119,7 @@ fn source_label(src: ArtifactSource) -> &'static str {
         ArtifactSource::FtpData => "FTP文件",
         ArtifactSource::SmtpAttachment => "SMTP附件",
         ArtifactSource::CarvedPolyglot => "夹带剥离",
+        ArtifactSource::BluetoothObex => "蓝牙OBEX",
     }
 }
 
@@ -145,6 +147,7 @@ pub fn show_workbench(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
+    evidence_capture_path: &std::path::Path,
     artifacts: &mut Vec<ExtractedArtifact>,
     http_paths: &[HttpPathNode],
     clues: &[ClueHit],
@@ -209,7 +212,8 @@ pub fn show_workbench(
 
     match state.sub_tab {
         WorkbenchSubTab::Artifacts => {
-            action = show_artifacts_tab(ui, t, cap, artifacts, state).or(action);
+            action =
+                show_artifacts_tab(ui, t, cap, evidence_capture_path, artifacts, state).or(action);
         }
         WorkbenchSubTab::HttpTree => {
             action = show_http_tree_tab(ui, t, cap, http_paths, state).or(action);
@@ -233,10 +237,11 @@ fn show_artifacts_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
+    evidence_capture_path: &std::path::Path,
     artifacts: &mut Vec<ExtractedArtifact>,
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
-    let capture_path = cap.path.as_path();
+    let capture_path = evidence_capture_path;
     let mut action = None;
 
     // Filter + export toolbar
@@ -248,6 +253,7 @@ fn show_artifacts_tab(
                 (ArtifactFilter::Upload, "上传"),
                 (ArtifactFilter::Ftp, "FTP"),
                 (ArtifactFilter::Smtp, "SMTP"),
+                (ArtifactFilter::Obex, "蓝牙OBEX"),
                 (ArtifactFilter::Carved, "夹带剥离"),
             ] {
                 ui.selectable_value(&mut state.artifact_filter, val, label);
@@ -269,38 +275,52 @@ fn show_artifacts_tab(
                     .clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
-                    let preserve = state.export_preserve_name;
-                    let mut ok_cnt = 0usize;
-                    let mut skipped_cnt = 0usize;
-                    let mut err_cnt = 0usize;
-                    let mut dangerous_cnt = 0usize;
-                    for a in artifacts.iter() {
-                        if a.truncated && a.data.is_empty() {
-                            skipped_cnt += 1;
-                            continue;
+                    if futilewire_core::extract::try_is_inside_capture_tree(capture_path, &dir)
+                        .unwrap_or(true)
+                    {
+                        state.status_msg = Some((
+                            "安全拒绝：禁止将文件导出至原始抓包目录或其子目录内".to_string(),
+                            true,
+                        ));
+                    } else {
+                        let preserve = state.export_preserve_name;
+                        let mut ok_cnt = 0usize;
+                        let mut skipped_cnt = 0usize;
+                        let mut err_cnt = 0usize;
+                        let mut dangerous_cnt = 0usize;
+                        for a in artifacts.iter() {
+                            if a.truncated && a.data.is_empty() {
+                                skipped_cnt += 1;
+                                continue;
+                            }
+                            if preserve && is_dangerous_extension(&a.filename) {
+                                dangerous_cnt += 1;
+                            }
+                            match futilewire_core::export_artifact_checked(
+                                a,
+                                &dir,
+                                Some(capture_path),
+                                preserve,
+                            ) {
+                                Ok(_) => ok_cnt += 1,
+                                Err(_) => err_cnt += 1,
+                            }
                         }
-                        if preserve && is_dangerous_extension(&a.filename) {
-                            dangerous_cnt += 1;
-                        }
-                        match export_artifact(a, &dir, preserve) {
-                            Ok(_) => ok_cnt += 1,
-                            Err(_) => err_cnt += 1,
-                        }
+                        let skip_suffix = if skipped_cnt > 0 {
+                            format!("，跳过 {skipped_cnt} 个预算未保留正文")
+                        } else {
+                            String::new()
+                        };
+                        let warn_suffix = if dangerous_cnt > 0 {
+                            format!("（提醒：{dangerous_cnt} 个文件保留了潜在危险后缀）")
+                        } else {
+                            String::new()
+                        };
+                        state.status_msg = Some((
+                            format!("批量导出完成：成功 {ok_cnt} 个{skip_suffix}，失败 {err_cnt} 个 → {}{warn_suffix}", dir.display()),
+                            err_cnt > 0 || dangerous_cnt > 0,
+                        ));
                     }
-                    let skip_suffix = if skipped_cnt > 0 {
-                        format!("，跳过 {skipped_cnt} 个预算未保留正文")
-                    } else {
-                        String::new()
-                    };
-                    let warn_suffix = if dangerous_cnt > 0 {
-                        format!("（提醒：{dangerous_cnt} 个文件保留了潜在危险后缀）")
-                    } else {
-                        String::new()
-                    };
-                    state.status_msg = Some((
-                        format!("批量导出完成：成功 {ok_cnt} 个{skip_suffix}，失败 {err_cnt} 个 → {}{warn_suffix}", dir.display()),
-                        err_cnt > 0 || dangerous_cnt > 0,
-                    ));
                 }
 
                 if let Some(sel) = state.selected_artifact_idx
@@ -316,22 +336,36 @@ fn show_artifacts_tab(
                         .clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
-                    let preserve = state.export_preserve_name;
-                    let dangerous = preserve && is_dangerous_extension(&art.filename);
-                    match export_artifact(art, &dir, preserve) {
-                        Ok(path) => {
-                            let warn = if dangerous {
-                                "（警告：已按用户选择保留潜在危险后缀）"
-                            } else {
-                                ""
-                            };
-                            state.status_msg = Some((
-                                format!("已导出：{}{warn}", path.display()),
-                                dangerous,
-                            ));
-                        }
-                        Err(e) => {
-                            state.status_msg = Some((format!("导出失败：{e}"), true));
+                    if futilewire_core::extract::try_is_inside_capture_tree(capture_path, &dir)
+                        .unwrap_or(true)
+                    {
+                        state.status_msg = Some((
+                            "安全拒绝：禁止将文件导出至原始抓包目录或其子目录内".to_string(),
+                            true,
+                        ));
+                    } else {
+                        let preserve = state.export_preserve_name;
+                        let dangerous = preserve && is_dangerous_extension(&art.filename);
+                        match futilewire_core::export_artifact_checked(
+                            art,
+                            &dir,
+                            Some(capture_path),
+                            preserve,
+                        ) {
+                            Ok(path) => {
+                                let warn = if dangerous {
+                                    "（警告：已按用户选择保留潜在危险后缀）"
+                                } else {
+                                    ""
+                                };
+                                state.status_msg = Some((
+                                    format!("已导出：{}{warn}", path.display()),
+                                    dangerous,
+                                ));
+                            }
+                            Err(e) => {
+                                state.status_msg = Some((format!("导出失败：{e}"), true));
+                            }
                         }
                     }
                 }
@@ -355,6 +389,7 @@ fn show_artifacts_tab(
                 ArtifactFilter::Upload => a.source == ArtifactSource::HttpUpload,
                 ArtifactFilter::Ftp => a.source == ArtifactSource::FtpData,
                 ArtifactFilter::Smtp => a.source == ArtifactSource::SmtpAttachment,
+                ArtifactFilter::Obex => a.source == ArtifactSource::BluetoothObex,
                 ArtifactFilter::Carved => a.source == ArtifactSource::CarvedPolyglot,
             };
             let risk_ok = !state.risk_only || !a.risks.is_empty();
@@ -642,34 +677,61 @@ fn show_artifacts_tab(
                                 if let Ok(entries) = std::fs::read_dir(&qdir) {
                                     for entry in entries.flatten() {
                                         let path = entry.path();
-                                        if path.is_file() {
-                                            let managed = path
-                                                .file_name()
-                                                .and_then(|n| n.to_str())
-                                                .is_some_and(is_quarantine_managed_file);
-                                            if !managed {
+                                        let Ok(link_meta) = std::fs::symlink_metadata(&path) else {
+                                            skipped += 1;
+                                            continue;
+                                        };
+                                        if link_meta.file_type().is_symlink()
+                                            || !link_meta.file_type().is_file()
+                                        {
+                                            skipped += 1;
+                                            continue;
+                                        }
+                                        let managed = path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(is_quarantine_managed_file);
+                                        if !managed {
+                                            skipped += 1;
+                                            continue;
+                                        }
+                                        #[cfg(unix)]
+                                        {
+                                            use std::os::unix::fs::MetadataExt as _;
+                                            if link_meta.nlink() != 1 {
                                                 skipped += 1;
                                                 continue;
                                             }
-                                            if let Ok(meta) = std::fs::metadata(&path) {
-                                                let mut perms = meta.permissions();
-                                                if perms.readonly() {
-                                                    #[cfg(unix)]
-                                                    {
-                                                        use std::os::unix::fs::PermissionsExt as _;
-                                                        perms.set_mode(0o600);
-                                                    }
-                                                    #[cfg(not(unix))]
-                                                    #[allow(
-                                                        clippy::permissions_set_readonly_false
-                                                    )]
-                                                    perms.set_readonly(false);
-                                                    let _ = std::fs::set_permissions(&path, perms);
+                                        }
+                                        let mut perms = link_meta.permissions();
+                                        if perms.readonly() {
+                                            #[cfg(unix)]
+                                            {
+                                                use std::os::unix::fs::{
+                                                    MetadataExt as _, PermissionsExt as _,
+                                                };
+                                                if let Ok(f) = std::fs::File::open(&path)
+                                                    && let Ok(open_meta) = f.metadata()
+                                                    && open_meta.dev() == link_meta.dev()
+                                                    && open_meta.ino() == link_meta.ino()
+                                                    && open_meta.nlink() == 1
+                                                {
+                                                    perms.set_mode(0o600);
+                                                    let _ = f.set_permissions(perms);
+                                                } else {
+                                                    skipped += 1;
+                                                    continue;
                                                 }
                                             }
-                                            if std::fs::remove_file(&path).is_ok() {
-                                                removed += 1;
+                                            #[cfg(not(unix))]
+                                            {
+                                                #[allow(clippy::permissions_set_readonly_false)]
+                                                perms.set_readonly(false);
+                                                let _ = std::fs::set_permissions(&path, perms);
                                             }
+                                        }
+                                        if std::fs::remove_file(&path).is_ok() {
+                                            removed += 1;
                                         }
                                     }
                                 }
@@ -739,13 +801,9 @@ fn show_artifacts_tab(
         }
         if open_quarantine_clicked {
             let qdir = default_quarantine_dir();
-            let _ = std::fs::create_dir_all(&qdir);
-            #[cfg(windows)]
-            let _ = std::process::Command::new("explorer").arg(&qdir).spawn();
-            #[cfg(target_os = "macos")]
-            let _ = std::process::Command::new("open").arg(&qdir).spawn();
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let _ = std::process::Command::new("xdg-open").arg(&qdir).spawn();
+            if let Err(msg) = open_dir_safely(&qdir) {
+                state.status_msg = Some((msg, true));
+            }
         }
         if clean_quarantine_clicked {
             let qdir = default_quarantine_dir();
@@ -754,14 +812,16 @@ fn show_artifacts_tab(
             if let Ok(entries) = std::fs::read_dir(&qdir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if path.is_file()
+                    if let Ok(link_meta) = std::fs::symlink_metadata(&path)
+                        && !link_meta.file_type().is_symlink()
+                        && link_meta.file_type().is_file()
                         && path
                             .file_name()
                             .and_then(|n| n.to_str())
                             .is_some_and(is_quarantine_managed_file)
                     {
                         count += 1;
-                        bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        bytes += link_meta.len();
                     }
                 }
             }
@@ -776,9 +836,21 @@ fn show_artifacts_tab(
         if carve_clicked {
             let mut existing_hashes: HashSet<String> =
                 artifacts.iter().map(|a| a.sha256.clone()).collect();
+            let used_carved_bytes: usize = artifacts
+                .iter()
+                .filter(|a| a.source == ArtifactSource::CarvedPolyglot)
+                .map(|a| a.data.len())
+                .fold(0usize, usize::saturating_add);
+            let mut rem_bytes = MAX_CARVED_GLOBAL_BYTES.saturating_sub(used_carved_bytes);
+            let mut rem_slots = MAX_EXTRACTED_ARTIFACTS.saturating_sub(artifacts.len());
             let next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
             let parent_name = artifacts[sel].filename.clone();
-            let carved = carve_polyglot_children_with_base_id(&artifacts[sel], next_base);
+            let carved = carve_polyglot_children_with_budget(
+                &artifacts[sel],
+                next_base,
+                &mut rem_bytes,
+                &mut rem_slots,
+            );
             let mut added = 0usize;
             for mut child in carved {
                 if existing_hashes.insert(child.sha256.clone()) {
@@ -1113,4 +1185,74 @@ fn show_bookmarks_tab(
     }
 
     action
+}
+
+/// Safely open a quarantine directory using an absolute OS executable path
+/// after verifying the target is a real directory (not a symlink).
+pub(crate) fn open_dir_safely(dir: &std::path::Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "安全拒绝：隔离目录是符号链接或非目录：{}",
+                    dir.display()
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut db = std::fs::DirBuilder::new();
+            db.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db.mode(0o700);
+            }
+            db.create(dir)
+                .map_err(|e| format!("创建隔离目录失败：{e}"))?;
+        }
+        Err(err) => return Err(format!("读取隔离目录元数据失败：{err}")),
+    }
+
+    #[cfg(windows)]
+    {
+        let sys_root = std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "无法定位系统目录 SystemRoot".to_string())?;
+        let explorer = sys_root.join("explorer.exe");
+        if !explorer.is_file() {
+            return Err(format!("未找到系统文件管理器：{}", explorer.display()));
+        }
+        std::process::Command::new(explorer)
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let open_bin = std::path::Path::new("/usr/bin/open");
+        if !open_bin.is_file() {
+            return Err("未找到系统命令 /usr/bin/open".to_string());
+        }
+        std::process::Command::new(open_bin)
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let opener = ["/usr/bin/xdg-open", "/bin/xdg-open"]
+            .into_iter()
+            .map(std::path::Path::new)
+            .find(|p| p.is_file())
+            .ok_or_else(|| "未找到系统命令 /usr/bin/xdg-open".to_string())?;
+        std::process::Command::new(opener)
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        Ok(())
+    }
 }

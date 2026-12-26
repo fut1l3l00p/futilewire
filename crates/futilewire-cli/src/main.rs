@@ -1,18 +1,19 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, ExtractedArtifact, FilterError,
-    IntelReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS,
-    ReassemblyConfig, WebshellKeyConfig, YaraMatch, analyze_dns_covert, analyze_icmp_covert,
-    analyze_intel, analyze_proxy_tunnels, analyze_sql_blind, analyze_usb_hid, analyze_webshells,
-    audit_http_transactions, auto_decode, build_storyline, carve_polyglot_children_with_base_id,
-    compile_yara_rules, export_artifact, extract_artifacts, extract_http_transactions,
-    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_yara_rules_file,
+    BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, ExtractedArtifact,
+    FilterError, IntelReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
+    MAX_WEBSHELL_KEYS, ReassemblyConfig, WebshellKeyConfig, WifiReport, YaraMatch,
+    analyze_bluetooth, analyze_dns_covert, analyze_icmp_covert, analyze_intel,
+    analyze_proxy_tunnels, analyze_sql_blind, analyze_usb_hid, analyze_webshells, analyze_wifi,
+    audit_http_transactions, auto_decode, build_storyline, compile_yara_rules, export_artifact,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
+    index_capture, is_yara_enabled, load_yara_rules_file, render_hc22000,
     render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
-use futilewire_tshark::TsharkBridge;
+use futilewire_tshark::{TsharkBridge, TsharkError};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -198,6 +199,35 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 无线流量专项分析（WiFi 802.11 / .hc22000 导出 / wpa-pwd 解密回灌 / 蓝牙 BLE & OBEX）
+    Wireless {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 分析模式：wifi、bt 或 all
+        #[arg(long, default_value = "all", value_parser = ["wifi", "bt", "all"])]
+        mode: String,
+        /// 纯 Rust 导出 Hashcat 22000 (.hc22000) 文件（禁止写入原抓包目录）
+        #[arg(long)]
+        export_hc22000: Option<PathBuf>,
+        /// 导出蓝牙 OBEX 提取文件的目标目录（禁止写入原抓包目录）
+        #[arg(long)]
+        extract_obex: Option<PathBuf>,
+        /// 保留 OBEX 原始文件名（默认使用哈希命名；仍会清洗危险字符）
+        #[arg(long)]
+        preserve_name: bool,
+        /// 使用 tshark 经 wpa-pwd（pass 或 pass:ssid）解密 WiFi 抓包后回灌分析（可重复指定）
+        #[arg(long = "wpa-pwd")]
+        wpa_pwds: Vec<String>,
+        /// 保存解密回灌后的临时 PCAP 路径（省略则使用系统临时目录）
+        #[arg(long)]
+        decrypted_out: Option<PathBuf>,
+        /// 当本机 tshark 可用时对蓝牙 ATT/OBEX 做交叉字段补全统计
+        #[arg(long)]
+        tshark_enrich: bool,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Serialize)]
@@ -226,71 +256,60 @@ struct FilterReport {
     sample_frames: Vec<u32>,
 }
 
-fn normalize_components(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Resolve an output path (which may not exist yet) to an absolute,
-/// symlink-resolved form for containment checks.
-fn resolve_target_path(path: &Path) -> Result<PathBuf, String> {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|err| format!("无法获取当前目录：{err}"))?
-            .join(path)
-    };
-    let mut existing = abs.clone();
-    let mut suffix = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        if !existing.pop() {
-            break;
-        }
-    }
-    let mut base = if existing.exists() {
-        std::fs::canonicalize(&existing).unwrap_or(existing)
-    } else {
-        existing
-    };
-    for part in suffix.iter().rev() {
-        base.push(part);
-    }
-    Ok(normalize_components(&base))
-}
-
-fn capture_directory(file: &Path) -> Result<PathBuf, String> {
-    let parent = file
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::canonicalize(parent)
-        .map_err(|err| format!("无法解析抓包文件所在目录 {}：{err}", parent.display()))
-}
-
 fn ensure_output_outside_capture_tree(file: &Path, out: &Path) -> Result<(), String> {
-    let cap_dir = capture_directory(file)?;
-    let out_target = resolve_target_path(out)?;
-    if out_target.starts_with(&cap_dir) {
+    let target_dir = if out.is_dir() {
+        out
+    } else {
+        out.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    };
+    let inside = futilewire_core::extract::try_is_inside_capture_tree(file, target_dir)
+        .map_err(|e| format!("无法校验导出路径边界（安全拒绝）：{e}"))?;
+    if inside {
         return Err(
             "导出目录不能位于原抓包文件所在目录或其子目录内（禁止向抓包目录树写入文件）"
                 .to_string(),
         );
+    }
+    Ok(())
+}
+
+/// Write bytes exclusively to a new file outside the capture directory tree,
+/// refusing symlinks, directories, and existing regular/hard-linked files.
+fn safe_write_new_file(capture: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure_output_outside_capture_tree(capture, out)?;
+    if let Ok(meta) = std::fs::symlink_metadata(out) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "安全拒绝：目标路径是符号链接或非常规文件 {}",
+                out.display()
+            ));
+        }
+        return Err(format!(
+            "安全拒绝：目标文件已存在（请指定新路径，防止覆盖证据）{}",
+            out.display()
+        ));
+    }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败：{e}"))?;
+        ensure_output_outside_capture_tree(capture, out)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(out)
+        .map_err(|e| format!("排他创建输出文件失败 {}：{e}", out.display()))?;
+    use std::io::Write as _;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+        drop(f);
+        let _ = std::fs::remove_file(out);
+        return Err(format!("写入文件失败 {}：{e}", out.display()));
     }
     Ok(())
 }
@@ -467,8 +486,19 @@ fn run() -> Result<(), String> {
             if carve_polyglot {
                 let mut next_base = artifacts.iter().map(|a| a.id).max().unwrap_or(0) + 1;
                 let mut carved = Vec::new();
+                let mut rem_bytes = futilewire_core::MAX_CARVED_GLOBAL_BYTES;
+                let mut rem_slots =
+                    futilewire_core::MAX_EXTRACTED_ARTIFACTS.saturating_sub(artifacts.len());
                 for a in &artifacts {
-                    let children = carve_polyglot_children_with_base_id(a, next_base);
+                    if rem_bytes == 0 || rem_slots == 0 {
+                        break;
+                    }
+                    let children = futilewire_core::carve_polyglot_children_with_budget(
+                        a,
+                        next_base,
+                        &mut rem_bytes,
+                        &mut rem_slots,
+                    );
                     next_base = next_base.saturating_add(children.len());
                     carved.extend(children);
                 }
@@ -520,14 +550,24 @@ fn run() -> Result<(), String> {
                 struct ExtractJsonItem<'a> {
                     #[serde(flatten)]
                     artifact: &'a ExtractedArtifact,
+                    exported_path: Option<String>,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    skipped_reason: Option<&'static str>,
                     #[serde(skip_serializing_if = "Option::is_none")]
                     yara_hits: Option<&'a [YaraMatch]>,
                 }
                 let items: Vec<ExtractJsonItem<'_>> = artifacts
                     .iter()
+                    .zip(exported_paths.iter())
                     .zip(artifact_yara_hits.iter())
-                    .map(|(a, hits)| ExtractJsonItem {
+                    .map(|((a, exp), hits)| ExtractJsonItem {
                         artifact: a,
+                        exported_path: exp.as_ref().map(|p| p.display().to_string()),
+                        skipped_reason: if exp.is_none() {
+                            Some("budget_content_not_retained")
+                        } else {
+                            None
+                        },
                         yara_hits: hits.as_deref(),
                     })
                     .collect();
@@ -654,7 +694,11 @@ fn run() -> Result<(), String> {
                         .map(|sid| index.proto_stream_ord_for(sid).unwrap_or(sid));
                     println!(
                         "  [{:?}] {} | 流={:?} 帧={:?} | {}",
-                        h.kind, h.source, stream_ord, h.frame_number, h.matched
+                        h.kind,
+                        futilewire_core::sanitize_terminal_inline(&h.source),
+                        stream_ord,
+                        h.frame_number,
+                        futilewire_core::sanitize_terminal_inline(&h.matched)
                     );
                 }
             }
@@ -712,13 +756,7 @@ fn run() -> Result<(), String> {
                 render_storyline_markdown(&report)
             };
             if let Some(out) = out {
-                let target_dir = out
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                ensure_output_outside_capture_tree(&file, target_dir)?;
-                std::fs::write(&out, format!("{rendered}\n"))
-                    .map_err(|e| format!("写入报告失败 {}：{e}", out.display()))?;
+                safe_write_new_file(&file, &out, format!("{rendered}\n").as_bytes())?;
                 println!("已写入攻击线报告：{}", out.display());
             } else {
                 println!("{rendered}");
@@ -773,6 +811,9 @@ fn run() -> Result<(), String> {
                         ops.push(DecodeOp::from_cli_name(part).map_err(|e| e.to_string())?);
                     }
                 }
+                if ops.is_empty() {
+                    return Err("参数错误：--chain 未包含任何有效解码算子".to_string());
+                }
                 run_decode_chain(&bytes, &ops, &limits).map_err(|e| e.to_string())?
             } else {
                 auto_decode(&bytes, &limits)
@@ -792,7 +833,10 @@ fn run() -> Result<(), String> {
                 if let Some(reason) = &res.stopped_reason {
                     println!("提示：{reason}");
                 }
-                println!("{}", res.final_text);
+                println!(
+                    "{}",
+                    futilewire_core::sanitize_terminal_text(&res.final_text, true)
+                );
             }
         }
         Commands::WebAudit { file, limit, json } => {
@@ -820,7 +864,7 @@ fn run() -> Result<(), String> {
                         f.location,
                         f.rule,
                         f.decode_chain,
-                        f.decoded_excerpt
+                        futilewire_core::sanitize_terminal_inline(&f.decoded_excerpt)
                     );
                 }
             }
@@ -837,6 +881,9 @@ fn run() -> Result<(), String> {
                 return Err(format!(
                     "参数错误：模式 '{mode}' 不支持 --full 或 -o/--out（仅 icmp/dns 支持）"
                 ));
+            }
+            if matches!(mode.as_str(), "icmp" | "dns") && full && out.is_some() {
+                return Err("参数错误：--full 与 -o/--out 不能同时使用".to_string());
             }
             if export_index != 0 && out.is_none() {
                 return Err("参数错误：--index 仅在与 -o/--out 搭配导出时使用".to_string());
@@ -857,7 +904,7 @@ fn run() -> Result<(), String> {
                         .count();
                     let total = s.chars().count();
                     if total == 0 || printable * 20 >= total * 17 {
-                        return s.to_string();
+                        return futilewire_core::sanitize_terminal_text(s, true);
                     }
                 }
                 format!("[hex] {}", bytes_to_hex(data))
@@ -885,7 +932,7 @@ fn run() -> Result<(), String> {
                                 r.path,
                                 r.probe_count,
                                 r.true_baseline,
-                                r.recovered
+                                futilewire_core::sanitize_terminal_inline(&r.recovered)
                             );
                         }
                     }
@@ -899,13 +946,7 @@ fn run() -> Result<(), String> {
                                 res.len()
                             ));
                         };
-                        let target_dir = out_path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."));
-                        ensure_output_outside_capture_tree(&file, target_dir)?;
-                        std::fs::write(&out_path, &target.decoded_bytes)
-                            .map_err(|e| format!("写入载荷失败 {}：{e}", out_path.display()))?;
+                        safe_write_new_file(&file, &out_path, &target.decoded_bytes)?;
                         if target.payload_truncated {
                             eprintln!(
                                 "警告：该候选载荷因预算限制已截断（写出 {} 字节）",
@@ -995,13 +1036,7 @@ fn run() -> Result<(), String> {
                                 res.len()
                             ));
                         };
-                        let target_dir = out_path
-                            .parent()
-                            .filter(|p| !p.as_os_str().is_empty())
-                            .unwrap_or_else(|| Path::new("."));
-                        ensure_output_outside_capture_tree(&file, target_dir)?;
-                        std::fs::write(&out_path, &target.raw_bytes)
-                            .map_err(|e| format!("写入载荷失败 {}：{e}", out_path.display()))?;
+                        safe_write_new_file(&file, &out_path, &target.raw_bytes)?;
                         if target.payload_truncated {
                             eprintln!(
                                 "警告：该候选载荷因预算限制已截断（写出 {} 字节）",
@@ -1439,6 +1474,494 @@ fn run() -> Result<(), String> {
                             s.reason,
                             s.frame_number
                         );
+                    }
+                }
+            }
+        }
+        Commands::Wireless {
+            file,
+            mode,
+            export_hc22000,
+            extract_obex,
+            preserve_name,
+            wpa_pwds,
+            decrypted_out,
+            tshark_enrich,
+            json,
+        } => {
+            if mode == "bt" && export_hc22000.is_some() {
+                return Err("参数冲突：--export-hc22000 不能与 --mode bt 同时使用".to_string());
+            }
+            if mode == "wifi" && extract_obex.is_some() {
+                return Err("参数冲突：--extract-obex 不能与 --mode wifi 同时使用".to_string());
+            }
+            if mode == "bt" && !wpa_pwds.is_empty() {
+                return Err("参数冲突：--wpa-pwd 不能与 --mode bt 同时使用".to_string());
+            }
+            if mode == "wifi" && tshark_enrich {
+                return Err("参数冲突：--tshark-enrich 不能与 --mode wifi 同时使用".to_string());
+            }
+            if wpa_pwds.iter().any(|p| p.trim().is_empty()) {
+                return Err("参数错误：--wpa-pwd 不能为空或纯空白".to_string());
+            }
+            if decrypted_out.is_some() && wpa_pwds.is_empty() {
+                return Err("参数冲突：--decrypted-out 需要配合 --wpa-pwd 使用".to_string());
+            }
+            if preserve_name && extract_obex.is_none() {
+                return Err("参数冲突：--preserve-name 需要配合 --extract-obex 使用".to_string());
+            }
+            if let Some(ref out_hc) = export_hc22000 {
+                ensure_output_outside_capture_tree(&file, out_hc)?;
+            }
+            if let Some(ref out_dir) = extract_obex {
+                ensure_output_outside_capture_tree(&file, out_dir)?;
+            }
+            if let Some(ref dec_out) = decrypted_out {
+                ensure_output_outside_capture_tree(&file, dec_out)?;
+            }
+
+            struct TempFileGuard(Option<PathBuf>);
+            impl Drop for TempFileGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.0.take() {
+                        let _ = std::fs::remove_file(&p);
+                        if let Some(dir) = p.parent() {
+                            let _ = std::fs::remove_dir(dir);
+                        }
+                    }
+                }
+            }
+
+            let mut active_file = file.clone();
+            let mut decrypted_path: Option<PathBuf> = None;
+            let mut _temp_decrypt_guard = TempFileGuard(None);
+
+            if !wpa_pwds.is_empty() {
+                let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                if !bridge.is_available() {
+                    return Err(format!(
+                        "wpa-pwd 解密回灌需要本机可用 tshark：{}",
+                        bridge.summary_line()
+                    ));
+                }
+                let mut is_ephemeral_temp = false;
+                let target = if let Some(ref p) = decrypted_out {
+                    ensure_output_outside_capture_tree(&file, p)?;
+                    if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建目录失败：{e}"))?;
+                        ensure_output_outside_capture_tree(&file, p)?;
+                    }
+                    p.clone()
+                } else {
+                    static CLI_DECRYPT_SEQ: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let seq = CLI_DECRYPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let dir = std::env::temp_dir().join(format!(
+                        "futilewire_wdec_{}_{}_{}",
+                        std::process::id(),
+                        ts,
+                        seq
+                    ));
+                    if ensure_output_outside_capture_tree(&file, &dir).is_err() {
+                        return Err(
+                            "安全拒绝：当前系统临时目录位于抓包文件所在目录树内（例如抓包直接位于临时目录或用户家目录根），请显式指定 --decrypted-out <抓包目录树外路径>"
+                                .to_string(),
+                        );
+                    }
+                    {
+                        #[cfg_attr(not(unix), allow(unused_mut))]
+                        let mut db = std::fs::DirBuilder::new();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt as _;
+                            db.mode(0o700);
+                        }
+                        db.create(&dir)
+                            .map_err(|e| format!("创建临时目录失败：{e}"))?;
+                    }
+                    is_ephemeral_temp = true;
+                    dir.join("decrypted.pcap")
+                };
+                ensure_output_outside_capture_tree(&file, &target)?;
+                let dec_res = bridge
+                    .decrypt_wifi_to_pcap(&file, &target, &wpa_pwds)
+                    .map_err(|e| e.to_string());
+                if let Err(err) = dec_res {
+                    if is_ephemeral_temp && let Some(dir) = target.parent() {
+                        let _ = std::fs::remove_dir(dir);
+                    }
+                    return Err(err);
+                }
+                // Arm cleanup guard ONLY after this invocation successfully created the file (DS3-02).
+                if is_ephemeral_temp {
+                    _temp_decrypt_guard.0 = Some(target.clone());
+                }
+                decrypted_path = Some(target.clone());
+                active_file = target;
+            }
+
+            let index = index_capture(&active_file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+
+            let run_wifi = mode == "wifi" || mode == "all";
+            let run_bt = mode == "bt" || mode == "all";
+
+            let wifi: Option<WifiReport> = if run_wifi {
+                Some(analyze_wifi(&index).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
+            let mut bt: Option<BtReport> = if run_bt {
+                Some(analyze_bluetooth(&index).map_err(|e| e.to_string())?)
+            } else {
+                None
+            };
+
+            if tshark_enrich && let Some(ref mut bt_rep) = bt {
+                const TSHARK_BT_LIMIT: usize = 2000;
+                let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                if bridge.is_available() {
+                    let mut useful_rows = 0usize;
+                    let mut att_missing = false;
+                    let mut obex_missing = false;
+                    let (att_rows, att_trunc) =
+                        match bridge.extract_bt_att_rows_bounded(&active_file, TSHARK_BT_LIMIT) {
+                            Ok((rows, trunc)) => {
+                                useful_rows += rows.len();
+                                (rows.len(), trunc)
+                            }
+                            Err(TsharkError::FieldMissing(_)) => {
+                                att_missing = true;
+                                bt_rep
+                                    .notes
+                                    .push("tshark 缺少 btatt 字段，跳过 ATT 交叉计数".to_string());
+                                (0, false)
+                            }
+                            Err(e) => {
+                                bt_rep
+                                    .notes
+                                    .push(format!("tshark ATT 交叉计数已跳过（{e}）"));
+                                (0, false)
+                            }
+                        };
+                    let (obex_rows, obex_trunc) =
+                        match bridge.extract_bt_obex_rows_bounded(&active_file, TSHARK_BT_LIMIT) {
+                            Ok((rows, trunc)) => {
+                                useful_rows += rows.len();
+                                (rows.len(), trunc)
+                            }
+                            Err(TsharkError::FieldMissing(_)) => {
+                                obex_missing = true;
+                                bt_rep
+                                    .notes
+                                    .push("tshark 缺少 obex 字段，跳过 OBEX 交叉计数".to_string());
+                                (0, false)
+                            }
+                            Err(e) => {
+                                bt_rep
+                                    .notes
+                                    .push(format!("tshark OBEX 交叉计数已跳过（{e}）"));
+                                (0, false)
+                            }
+                        };
+                    if att_missing && obex_missing {
+                        bt_rep
+                            .notes
+                            .push("tshark 缺少全部蓝牙交叉统计字段，未完成交叉计数".to_string());
+                    } else {
+                        let trunc_hint = if att_trunc || obex_trunc {
+                            format!("（已达 {TSHARK_BT_LIMIT} 行上限，结果可能截断）")
+                        } else {
+                            String::new()
+                        };
+                        if useful_rows > 0 {
+                            bt_rep.tshark_enriched = true;
+                        }
+                        bt_rep.notes.push(format!(
+                            "tshark 交叉计数：ATT 行 {att_rows} 条，OBEX 行 {obex_rows} 条{trunc_hint}"
+                        ));
+                    }
+                } else {
+                    bt_rep
+                        .notes
+                        .push(format!("跳过 tshark 交叉计数：{}", bridge.summary_line()));
+                }
+            }
+
+            let mut exported_hc_path: Option<String> = None;
+            let mut exported_hc_lines = 0usize;
+            if let (Some(out_hc), Some(w)) = (export_hc22000.as_ref(), wifi.as_ref()) {
+                let rendered = render_hc22000(w);
+                if rendered.is_empty() {
+                    eprintln!(
+                        "提示：未提取到有效 PMKID 或 EAPOL 握手，跳过写入空文件 {}",
+                        out_hc.display()
+                    );
+                } else {
+                    safe_write_new_file(&file, out_hc, rendered.as_bytes())?;
+                    exported_hc_lines = w.hc22000_entries.len();
+                    exported_hc_path = Some(out_hc.display().to_string());
+                }
+            }
+
+            let mut exported_obex_paths: Vec<String> = Vec::new();
+            if let (Some(out_dir), Some(b)) = (extract_obex.as_ref(), bt.as_ref()) {
+                ensure_output_outside_capture_tree(&file, out_dir)?;
+                if b.obex_files.is_empty() {
+                    eprintln!(
+                        "提示：未提取到可导出的蓝牙 OBEX 文件，跳过创建目录 {}",
+                        out_dir.display()
+                    );
+                } else {
+                    std::fs::create_dir_all(out_dir)
+                        .map_err(|e| format!("创建 OBEX 导出目录失败：{e}"))?;
+                    ensure_output_outside_capture_tree(&file, out_dir)?;
+                    for obex in &b.obex_files {
+                        if preserve_name
+                            && futilewire_core::is_dangerous_extension(&obex.artifact.filename)
+                        {
+                            eprintln!(
+                                "警告：已按 --preserve-name 保留潜在危险后缀文件 {}",
+                                futilewire_core::sanitize_terminal_inline(&obex.artifact.filename)
+                            );
+                        }
+                        let path = futilewire_core::export_artifact_checked(
+                            &obex.artifact,
+                            out_dir,
+                            Some(&file),
+                            preserve_name,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        exported_obex_paths.push(path.display().to_string());
+                    }
+                }
+            }
+
+            drop(_temp_decrypt_guard);
+
+            if json {
+                #[derive(Serialize)]
+                struct WirelessCliOutput {
+                    file: String,
+                    mode: String,
+                    decrypted_pcap: Option<String>,
+                    exported_hc22000: Option<String>,
+                    exported_hc22000_lines: usize,
+                    exported_obex: Vec<String>,
+                    wifi: Option<WifiReport>,
+                    bluetooth: Option<BtReport>,
+                }
+                let out = WirelessCliOutput {
+                    file: file.display().to_string(),
+                    mode,
+                    decrypted_pcap: decrypted_path
+                        .filter(|_| decrypted_out.is_some())
+                        .map(|p| p.display().to_string()),
+                    exported_hc22000: exported_hc_path,
+                    exported_hc22000_lines: exported_hc_lines,
+                    exported_obex: exported_obex_paths,
+                    wifi,
+                    bluetooth: bt,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("文件：{}", file.display());
+                if decrypted_out.is_some()
+                    && let Some(p) = &decrypted_path
+                {
+                    println!("已保存解密回灌抓包：{}", p.display());
+                }
+                if let Some(ref w) = wifi {
+                    println!(
+                        "\n[WiFi 802.11] 总包 {} | 管理 {} | 控制 {} | 数据 {} | EAPOL {} | 加密数据 {} | FCS剥离 {}",
+                        w.total_wifi_packets,
+                        w.mgmt_packets,
+                        w.ctrl_packets,
+                        w.data_packets,
+                        w.eapol_packets,
+                        w.protected_data_packets,
+                        w.fcs_stripped_packets
+                    );
+                    println!(
+                        "  AP {} | 客户端 {} | 伪AP预警 {} | Deauth/Disassoc {} | .hc22000 {} 行",
+                        w.aps.len(),
+                        w.clients.len(),
+                        w.rogue_aps.len(),
+                        w.total_deauth_frames,
+                        w.hc22000_entries.len()
+                    );
+                    let mut wifi_flags: Vec<&str> = Vec::new();
+                    if w.aps_truncated {
+                        wifi_flags.push("AP列表");
+                    }
+                    if w.clients_truncated {
+                        wifi_flags.push("客户端列表");
+                    }
+                    if w.deauth_truncated {
+                        wifi_flags.push("Deauth事件");
+                    }
+                    if w.hc22000_truncated {
+                        wifi_flags.push("hc22000握手");
+                    }
+                    if !wifi_flags.is_empty() {
+                        println!("  [截断] 已达上限：{}", wifi_flags.join("、"));
+                    }
+                    if w.cancelled {
+                        println!("  [提示] WiFi 分析已取消，结果可能不完整");
+                    }
+                    if w.read_errors > 0 {
+                        println!("  [错误] WiFi 读包失败 {} 次", w.read_errors);
+                    }
+                    if w.aps.len() > 30 {
+                        println!("  （AP 列表仅显示前 30 / 共 {} 条）", w.aps.len());
+                    }
+                    for ap in w.aps.iter().take(30) {
+                        let safe_ssid = futilewire_core::sanitize_terminal_inline(&ap.ssid);
+                        let ssid = if safe_ssid.is_empty() {
+                            "<隐藏>".to_string()
+                        } else if ap.hidden {
+                            format!("{safe_ssid} [隐藏反推]")
+                        } else {
+                            safe_ssid
+                        };
+                        println!(
+                            "  [AP] {} SSID={ssid} ch={} enc={:?} beacon={} cli={} deauth={}",
+                            ap.bssid,
+                            ap.channel
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            ap.encryption,
+                            ap.beacon_count,
+                            ap.client_count,
+                            ap.deauth_count + ap.disassoc_count
+                        );
+                    }
+                    for r in &w.rogue_aps {
+                        println!(
+                            "  [伪AP | {}] SSID={} BSSIDs={} ({})",
+                            r.severity,
+                            futilewire_core::sanitize_terminal_inline(&r.ssid),
+                            r.bssids.join(", "),
+                            futilewire_core::sanitize_terminal_inline(&r.detail)
+                        );
+                    }
+                    if let Some(out_hc) = &exported_hc_path {
+                        println!("  已导出 .hc22000：{out_hc} ({exported_hc_lines} 行)");
+                    }
+                }
+                if let Some(ref b) = bt {
+                    println!(
+                        "\n[蓝牙 / BLE] 总包 {} | Cmd {} | Event {} | ACL {} | SCO {} | L2CAP {} | ATT {} | RFCOMM {} | OBEX {} | HID {}",
+                        b.total_bt_packets,
+                        b.hci_cmd_packets,
+                        b.hci_event_packets,
+                        b.hci_acl_packets,
+                        b.hci_sco_packets,
+                        b.l2cap_packets,
+                        b.att_packets,
+                        b.rfcomm_packets,
+                        b.obex_packets,
+                        b.hid_packets
+                    );
+                    println!(
+                        "  设备 {} | 广播 {} | ATT Handle {} | RFCOMM 流 {} | OBEX 文件 {} | HID 报告 {}",
+                        b.devices.len(),
+                        b.adv_reports.len(),
+                        b.att_handles.len(),
+                        b.rfcomm_channels.len(),
+                        b.obex_files.len(),
+                        b.hid_reports.len()
+                    );
+                    let mut bt_flags: Vec<&str> = Vec::new();
+                    if b.devices_truncated {
+                        bt_flags.push("设备");
+                    }
+                    if b.adv_truncated {
+                        bt_flags.push("广播");
+                    }
+                    if b.att_truncated {
+                        bt_flags.push("ATT句柄");
+                    }
+                    if b.rfcomm_truncated {
+                        bt_flags.push("RFCOMM");
+                    }
+                    if b.obex_truncated {
+                        bt_flags.push("OBEX");
+                    }
+                    if b.hid_truncated {
+                        bt_flags.push("HID");
+                    }
+                    if !bt_flags.is_empty() {
+                        println!("  [截断] 已达上限：{}", bt_flags.join("、"));
+                    }
+                    if b.cancelled {
+                        println!("  [提示] 蓝牙分析已取消，结果可能不完整");
+                    }
+                    if b.read_errors > 0 {
+                        println!("  [错误] 蓝牙读包失败 {} 次", b.read_errors);
+                    }
+                    if b.devices.len() > 20 {
+                        println!("  （设备列表仅显示前 20 / 共 {} 条）", b.devices.len());
+                    }
+                    for d in b.devices.iter().take(20) {
+                        let name = d
+                            .name
+                            .as_deref()
+                            .map(futilewire_core::sanitize_terminal_inline)
+                            .unwrap_or_else(|| "-".to_string());
+                        println!(
+                            "  [设备] {} {name} ({}) adv={} rssi={}",
+                            d.address,
+                            if d.is_ble { "BLE" } else { "Classic" },
+                            d.adv_count,
+                            d.rssi_last
+                                .map(|r| format!("{r}dBm"))
+                                .unwrap_or_else(|| "-".to_string())
+                        );
+                    }
+                    if b.att_handles.len() > 20 {
+                        println!("  （ATT 列表仅显示前 20 / 共 {} 条）", b.att_handles.len());
+                    }
+                    for h in b.att_handles.iter().take(20) {
+                        let preview = if h.ascii_preview.is_empty() {
+                            h.sample_hex.clone()
+                        } else {
+                            futilewire_core::sanitize_terminal_inline(&h.ascii_preview)
+                        };
+                        println!(
+                            "  [ATT] conn=0x{:04x} handle=0x{:04x} r/w={}/{} n/i={}/{} {}B | {preview}",
+                            h.conn_handle,
+                            h.att_handle,
+                            h.read_count,
+                            h.write_count,
+                            h.notify_count,
+                            h.indicate_count,
+                            h.total_bytes,
+                        );
+                    }
+                    for f in &b.obex_files {
+                        println!(
+                            "  [OBEX] {} ({} B, {}, sha256={}...)",
+                            futilewire_core::sanitize_terminal_inline(&f.artifact.filename),
+                            f.artifact.size,
+                            f.artifact.detected_mime,
+                            &f.artifact.sha256[..f.artifact.sha256.len().min(16)]
+                        );
+                    }
+                    if !exported_obex_paths.is_empty() {
+                        println!("  已导出 OBEX 文件 {} 个", exported_obex_paths.len());
+                    }
+                    for n in &b.notes {
+                        println!("  [说明] {}", futilewire_core::sanitize_terminal_inline(n));
                     }
                 }
             }

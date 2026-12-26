@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
-use crate::error::FilterError;
+use crate::bluetooth::analyze_bluetooth;
+use crate::error::{CoreError, FilterError};
 use crate::extract::*;
 use crate::filter::filter_packets;
 use crate::http::*;
@@ -129,6 +130,8 @@ fn build_index(frames: Vec<FrameSpec>, streams: Vec<StreamSummary>) -> CaptureIn
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
         tcp_flags_per_pkt: Vec::new(),
+        btsnoop_datalink: 0,
+        btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     }
 }
@@ -582,6 +585,8 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
         tcp_flags_per_pkt: Vec::new(),
+        btsnoop_datalink: 0,
+        btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     let hits = find_default_clues(&index, std::slice::from_ref(&txn), 64);
@@ -658,6 +663,8 @@ fn frame_time_relative_filter_works() {
         reassembled_frags: std::collections::HashMap::new(),
         non_stream_endpoints: std::collections::HashMap::new(),
         tcp_flags_per_pkt: Vec::new(),
+        btsnoop_datalink: 0,
+        btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
     };
     assert_eq!(
@@ -1606,28 +1613,84 @@ fn ipv6_endpoint_formats_with_brackets_and_stream_ords_align() {
 }
 
 #[test]
-fn btsnoop_datalink_1003_and_1004_parse_as_bluetooth() {
-    for dl in [1003u32, 1004u32] {
+fn btsnoop_rejects_unsupported_version_and_bcsp_h5_datalinks() {
+    for (ver, dl) in [(2u32, 1002u32), (1, 1003), (1, 1004), (1, 9999)] {
         let mut raw = Vec::new();
         raw.extend_from_slice(b"btsnoop\0");
-        raw.extend_from_slice(&1u32.to_be_bytes());
+        raw.extend_from_slice(&ver.to_be_bytes());
         raw.extend_from_slice(&dl.to_be_bytes());
-        let pkt = [0x01u8, 0x03, 0x0c, 0x00];
-        raw.extend_from_slice(&(pkt.len() as u32).to_be_bytes());
-        raw.extend_from_slice(&(pkt.len() as u32).to_be_bytes());
-        raw.extend_from_slice(&0x01u32.to_be_bytes()); // recv
-        raw.extend_from_slice(&0u32.to_be_bytes());
-        raw.extend_from_slice(&0x00dc_ddb3_0f2f_8000i64.to_be_bytes());
-        raw.extend_from_slice(&pkt);
-        let path = temp_path(&format!("btsnoop_{dl}.log"));
+        let path = temp_path(&format!("btsnoop_bad_{ver}_{dl}.log"));
         std::fs::write(&path, raw).unwrap();
-        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
-        assert_eq!(index.packets.len(), 1);
-        assert_eq!(index.stats.malformed_count, 0);
-        assert!(index.stats.has_bluetooth);
-        assert_eq!(index.packet_protocol_label(0), "Bluetooth");
+        let err = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap_err();
+        assert!(
+            matches!(err, CoreError::UnsupportedFormat(_)),
+            "expected UnsupportedFormat for ver={ver} dl={dl}, got {err:?}"
+        );
         let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn btsnoop_h1_1001_and_monitor_2001_parse_accurately() {
+    // H1 (1001): raw command without H4 type byte, flags=0x02 (cmd/tx)
+    let mut raw_h1 = Vec::new();
+    raw_h1.extend_from_slice(b"btsnoop\0");
+    raw_h1.extend_from_slice(&1u32.to_be_bytes());
+    raw_h1.extend_from_slice(&1001u32.to_be_bytes());
+    let cmd_body = [0x03u8, 0x0c, 0x00];
+    raw_h1.extend_from_slice(&(cmd_body.len() as u32).to_be_bytes());
+    raw_h1.extend_from_slice(&(cmd_body.len() as u32).to_be_bytes());
+    raw_h1.extend_from_slice(&0x02u32.to_be_bytes());
+    raw_h1.extend_from_slice(&0u32.to_be_bytes());
+    raw_h1.extend_from_slice(&0x00dc_ddb3_0f2f_8000i64.to_be_bytes());
+    raw_h1.extend_from_slice(&cmd_body);
+    let path_h1 = temp_path("btsnoop_h1_1001.log");
+    std::fs::write(&path_h1, raw_h1).unwrap();
+    let idx_h1 = index_capture(&path_h1, &ReassemblyConfig::default(), |_| {}).unwrap();
+    assert_eq!(idx_h1.packets[0].link_type, linktype::BLUETOOTH_HCI_H4);
+    let bt_h1 = analyze_bluetooth(&idx_h1).unwrap();
+    assert_eq!(bt_h1.hci_cmd_packets, 1);
+    let _ = std::fs::remove_file(&path_h1);
+
+    // Monitor (2001): BlueZ btmon stores opcode in record flags (low 16 bits) and raw HCI bytes in payload.
+    let mut raw_mon = Vec::new();
+    raw_mon.extend_from_slice(b"btsnoop\0");
+    raw_mon.extend_from_slice(&1u32.to_be_bytes());
+    raw_mon.extend_from_slice(&2001u32.to_be_bytes());
+    let push_mon_rec = |buf: &mut Vec<u8>, flags: u32, body: &[u8]| {
+        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&flags.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&0x00dc_ddb3_0f2f_8000i64.to_be_bytes());
+        buf.extend_from_slice(body);
+    };
+    push_mon_rec(&mut raw_mon, 0x0000_0002, &[0x03, 0x0c, 0x00]); // HCI Command TX
+    push_mon_rec(
+        &mut raw_mon,
+        0x0000_0003,
+        &[0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00],
+    ); // HCI Event RX
+    push_mon_rec(
+        &mut raw_mon,
+        0x0000_0005,
+        &[
+            0x01, 0x00, 0x08, 0x00, 0x04, 0x00, 0x04, 0x00, 0x12, 0x05, 0x00, b'H',
+        ],
+    ); // ACL RX ATT Write
+    let path_mon = temp_path("btsnoop_mon_2001.log");
+    std::fs::write(&path_mon, raw_mon).unwrap();
+    let idx_mon = index_capture(&path_mon, &ReassemblyConfig::default(), |_| {}).unwrap();
+    assert_eq!(
+        idx_mon.packets[0].link_type,
+        linktype::BLUETOOTH_LINUX_MONITOR
+    );
+    let bt_mon = analyze_bluetooth(&idx_mon).unwrap();
+    assert_eq!(bt_mon.hci_cmd_packets, 1);
+    assert_eq!(bt_mon.hci_event_packets, 1);
+    assert_eq!(bt_mon.hci_acl_packets, 1);
+    assert_eq!(bt_mon.att_packets, 1);
+    let _ = std::fs::remove_file(&path_mon);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use crate::model::{PacketLayer, TransportProto, proto};
+use crate::model::{PacketLayer, TransportProto, linktype, proto};
 
 /// IPv4 fragment metadata embedded in a [`ParsedPacket`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,33 +87,76 @@ fn field(pairs: &mut Vec<(String, String)>, key: &str, value: impl ToString) {
     pairs.push((key.to_string(), value.to_string()));
 }
 
+/// Normalize one raw `btsnoop` record into the wire layout expected by [`parse_packet`].
+/// - `1001` (H1 unencapsulated HCI): prepends the 1-byte H4 packet indicator derived from `flags`.
+/// - `2001` (BlueZ Monitor): prepends the 4-byte `(adapter_id, opcode)` big-endian header from `flags`.
+/// - `1002` (H4 HCI UART) or others: borrowed unchanged.
+pub fn normalize_btsnoop_record<'a>(
+    datalink: u32,
+    flags: u32,
+    raw: &'a [u8],
+) -> std::borrow::Cow<'a, [u8]> {
+    match datalink {
+        1001 => {
+            let is_rx = flags & 0x01 != 0;
+            let cmd_or_event = flags & 0x02 != 0;
+            let ptype = if cmd_or_event {
+                if is_rx { 0x04u8 } else { 0x01u8 }
+            } else {
+                0x02u8
+            };
+            let mut out = Vec::with_capacity(1 + raw.len());
+            out.push(ptype);
+            out.extend_from_slice(raw);
+            std::borrow::Cow::Owned(out)
+        }
+        2001 => {
+            let adapter_id = ((flags >> 16) & 0xffff) as u16;
+            let opcode = (flags & 0xffff) as u16;
+            let mut out = Vec::with_capacity(4 + raw.len());
+            out.extend_from_slice(&adapter_id.to_be_bytes());
+            out.extend_from_slice(&opcode.to_be_bytes());
+            out.extend_from_slice(raw);
+            std::borrow::Cow::Owned(out)
+        }
+        _ => std::borrow::Cow::Borrowed(raw),
+    }
+}
+
 /// Parse one captured packet using the specified link-layer type.
 pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
     let mut out = ParsedPacket::default();
     match link_type {
         1 => parse_ethernet(&mut out, bytes),
         0 => parse_loopback(&mut out, bytes),
-        101 => parse_raw_ip(&mut out, bytes),
+        linktype::RAW_IP => parse_raw_ip(&mut out, bytes),
+        linktype::IPV4 => parse_ipv4(&mut out, bytes, 0),
+        linktype::IPV6 => parse_ipv6(&mut out, bytes, 0),
         113 => parse_linux_sll(&mut out, bytes),
         276 => parse_linux_sll2(&mut out, bytes),
-        105 => {
+        linktype::IEEE802_11 => {
             out.proto_flags |= proto::WIRELESS_80211;
             parse_ieee80211(&mut out, bytes, false);
         }
-        127 => {
+        linktype::IEEE802_11_RADIOTAP => {
             out.proto_flags |= proto::WIRELESS_80211;
             parse_ieee80211(&mut out, bytes, true);
         }
-        195 | 200 | 201 | 254 => {
+        linktype::BLUETOOTH_HCI_H4 | linktype::BLUETOOTH_HCI_H4_WITH_PHDR => {
+            out.proto_flags |= proto::BLUETOOTH;
+            parse_bluetooth_hci(&mut out, bytes, link_type);
+        }
+        linktype::BLUETOOTH_LINUX_MONITOR => {
+            out.proto_flags |= proto::BLUETOOTH;
+            parse_bluetooth_monitor(&mut out, bytes);
+        }
+        linktype::BLUETOOTH_LE_LL => {
             out.proto_flags |= proto::BLUETOOTH;
             let mut fields = Vec::new();
             field(&mut fields, "link_type", link_type);
             field(&mut fields, "length", bytes.len());
-            if let Some(&first) = bytes.first() {
-                field(&mut fields, "hci.packet_type", format!("0x{first:02x}"));
-            }
-            push_layer(&mut out, "Bluetooth HCI", fields);
-            out.summary = format!("Bluetooth HCI ({} bytes)", bytes.len());
+            push_layer(&mut out, "Bluetooth BLE LL", fields);
+            out.summary = format!("Bluetooth BLE LL ({} bytes)", bytes.len());
         }
         189 | 220 | 249 => {
             let mut fields = Vec::new();
@@ -123,12 +166,8 @@ pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
             out.summary = format!("USB capture ({} bytes, linktype {link_type})", bytes.len());
         }
         _ => {
-            if bytes.first().is_some_and(|b| matches!(b >> 4, 4 | 6)) {
-                parse_raw_ip(&mut out, bytes);
-            } else {
-                out.proto_flags |= proto::MALFORMED;
-                out.summary = format!("Unsupported link type {link_type}");
-            }
+            out.proto_flags |= proto::MALFORMED;
+            out.summary = format!("Unsupported link type {link_type}");
         }
     }
     if out.summary.is_empty() {
@@ -263,23 +302,334 @@ fn parse_raw_ip_at(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
     }
 }
 
+fn parse_bluetooth_monitor(out: &mut ParsedPacket, bytes: &[u8]) {
+    let mut fields = Vec::new();
+    field(&mut fields, "link_type", linktype::BLUETOOTH_LINUX_MONITOR);
+    field(&mut fields, "length", bytes.len());
+    if bytes.len() < 4 {
+        out.proto_flags |= proto::TRUNCATED;
+        push_layer(out, "Bluetooth Linux Monitor", fields);
+        out.summary = "Truncated Bluetooth Linux Monitor header".to_string();
+        return;
+    }
+    let adapter_id = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let opcode = u16::from_be_bytes([bytes[2], bytes[3]]);
+    field(&mut fields, "btmon.adapter_id", adapter_id);
+    field(&mut fields, "btmon.opcode", format!("0x{opcode:04x}"));
+    push_layer(out, "Bluetooth Linux Monitor", fields);
+    let body = &bytes[4..];
+    match opcode {
+        0x0002 => out.summary = format!("btmon HCI Command ({} bytes)", body.len()),
+        0x0003 => out.summary = format!("btmon HCI Event ({} bytes)", body.len()),
+        0x0004 | 0x0005 => {
+            let mut wrapped = Vec::with_capacity(1 + body.len());
+            wrapped.push(0x02);
+            wrapped.extend_from_slice(body);
+            parse_bluetooth_acl(out, &wrapped);
+        }
+        0x0006 | 0x0007 => out.summary = format!("btmon HCI SCO ({} bytes)", body.len()),
+        _ => out.summary = format!("btmon opcode 0x{opcode:04x} ({} bytes)", body.len()),
+    }
+}
+
+fn parse_bluetooth_hci(out: &mut ParsedPacket, bytes: &[u8], link_type: u16) {
+    let mut fields = Vec::new();
+    field(&mut fields, "link_type", link_type);
+    field(&mut fields, "length", bytes.len());
+    let payload = if link_type == linktype::BLUETOOTH_HCI_H4_WITH_PHDR {
+        if bytes.len() < 4 {
+            out.proto_flags |= proto::TRUNCATED;
+            push_layer(out, "Bluetooth HCI", fields);
+            out.summary = "Truncated Bluetooth HCI pseudo-header".to_string();
+            return;
+        }
+        let dir = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        field(&mut fields, "hci.direction", format!("0x{dir:08x}"));
+        &bytes[4..]
+    } else {
+        bytes
+    };
+    let Some(&ptype) = payload.first() else {
+        push_layer(out, "Bluetooth HCI", fields);
+        out.summary = "Bluetooth HCI (0 bytes)".to_string();
+        return;
+    };
+    let ptype_name = match ptype {
+        0x01 => "Command",
+        0x02 => "ACL",
+        0x03 => "SCO",
+        0x04 => "Event",
+        _ => "Unknown",
+    };
+    field(&mut fields, "hci.packet_type", format!("0x{ptype:02x}"));
+    field(&mut fields, "hci.packet_type.name", ptype_name);
+    push_layer(out, "Bluetooth HCI", fields);
+    match ptype {
+        0x01 => {
+            if payload.len() >= 4 {
+                let opcode = u16::from_le_bytes([payload[1], payload[2]]);
+                out.summary = format!("HCI Command opcode 0x{opcode:04x}");
+            } else {
+                out.summary = "HCI Command".to_string();
+            }
+        }
+        0x02 => parse_bluetooth_acl(out, payload),
+        0x03 => {
+            out.summary = format!("HCI SCO ({} bytes)", payload.len());
+        }
+        0x04 => parse_bluetooth_event(out, payload),
+        _ => {
+            out.summary = format!(
+                "Bluetooth HCI packet type 0x{ptype:02x} ({} bytes)",
+                payload.len()
+            );
+        }
+    }
+}
+
+fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
+    if payload.len() < 3 {
+        out.summary = "HCI Event (truncated)".to_string();
+        return;
+    }
+    let event = payload[1];
+    let plen = payload[2] as usize;
+    let end = 3usize.saturating_add(plen).min(payload.len());
+    let params = &payload[3..end];
+    if event != 0x3e {
+        out.summary = format!("HCI Event 0x{event:02x} ({} bytes)", params.len());
+        return;
+    }
+    let Some(&sub) = params.first() else {
+        out.summary = "HCI LE Meta Event (truncated)".to_string();
+        return;
+    };
+    let sp = &params[1..];
+    match sub {
+        0x02 => {
+            let mut summary = "HCI LE Advertising Report".to_string();
+            if sp.len() >= 2 {
+                let num = sp[0];
+                let report = &sp[1..];
+                if report.len() >= 9 {
+                    let addr = mac_string_reversed(&report[2..8]);
+                    let data_len = report[8] as usize;
+                    let data_start = 9usize;
+                    let data_end = data_start.saturating_add(data_len).min(report.len());
+                    let data = &report[data_start..data_end];
+                    let name = parse_ad_name(data);
+                    let rssi = report.get(data_end).map(|&b| b as i8);
+                    summary.push_str(&format!(" reports={num} addr={addr}"));
+                    if let Some(n) = name {
+                        summary.push_str(&format!(" name=\"{n}\""));
+                    }
+                    if let Some(r) = rssi {
+                        summary.push_str(&format!(" rssi={r}"));
+                    }
+                } else {
+                    summary.push_str(&format!(" reports={num}"));
+                }
+            }
+            out.summary = summary;
+        }
+        0x01 | 0x0a => {
+            let label = if sub == 0x01 {
+                "HCI LE Connection Complete"
+            } else {
+                "HCI LE Enhanced Connection Complete"
+            };
+            if sp.len() >= 11 {
+                let status = sp[0];
+                let handle = u16::from_le_bytes([sp[1], sp[2]]) & 0x0fff;
+                let addr = mac_string_reversed(&sp[5..11]);
+                out.summary = format!("{label} status={status} handle=0x{handle:04x} peer={addr}");
+            } else {
+                out.summary = label.to_string();
+            }
+        }
+        0x0d => {
+            let mut summary = "HCI LE Extended Advertising Report".to_string();
+            if sp.len() > 24 {
+                let report = &sp[1..];
+                let addr = mac_string_reversed(&report[3..9]);
+                let data_len = report[23] as usize;
+                let data_end = (24 + data_len).min(report.len());
+                let data = &report[24..data_end];
+                let name = parse_ad_name(data);
+                let rssi = report[13] as i8;
+                summary.push_str(&format!(" addr={addr} rssi={rssi}"));
+                if let Some(n) = name {
+                    summary.push_str(&format!(" name=\"{n}\""));
+                }
+            }
+            out.summary = summary;
+        }
+        other => {
+            out.summary = format!("HCI LE Meta Event 0x{other:02x}");
+        }
+    }
+}
+
+fn parse_bluetooth_acl(out: &mut ParsedPacket, payload: &[u8]) {
+    if payload.len() < 5 {
+        out.summary = "HCI ACL (truncated)".to_string();
+        return;
+    }
+    let hdr = u16::from_le_bytes([payload[1], payload[2]]);
+    let conn = hdr & 0x0fff;
+    let pb = (hdr >> 12) & 0x03;
+    let dlen = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+    let end = 5usize.saturating_add(dlen).min(payload.len());
+    let data = &payload[5..end];
+    let mut summary = format!("HCI ACL conn=0x{conn:04x} pb={pb} len={dlen}");
+    if data.len() >= 4 {
+        let l2len = u16::from_le_bytes([data[0], data[1]]) as usize;
+        let cid = u16::from_le_bytes([data[2], data[3]]);
+        let l2_end = 4usize.saturating_add(l2len).min(data.len());
+        let l2 = &data[4..l2_end];
+        summary.push_str(&format!(" L2CAP cid=0x{cid:04x} len={l2len}"));
+        if cid == 0x0004 && !l2.is_empty() {
+            let op = l2[0];
+            summary.push_str(&format!(" ATT opcode=0x{op:02x}"));
+            if matches!(op, 0x0a | 0x0c | 0x12 | 0x16 | 0x52 | 0x1b | 0x1d) && l2.len() >= 3 {
+                let handle = u16::from_le_bytes([l2[1], l2[2]]);
+                summary.push_str(&format!(" handle=0x{handle:04x}"));
+                if matches!(op, 0x12 | 0x52 | 0x1b | 0x1d) && l2.len() > 3 {
+                    summary.push_str(&format!(" value={} bytes", l2.len() - 3));
+                }
+            }
+        } else if matches!(cid, 0x0001 | 0x0005) {
+            summary.push_str(" Signaling");
+        }
+    }
+    out.summary = summary;
+}
+
+fn mac_string_reversed(bytes: &[u8]) -> String {
+    let rev: Vec<u8> = bytes.iter().rev().copied().collect();
+    mac_string(&rev)
+}
+
+fn parse_ad_name(data: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos + 1 < data.len() {
+        let len = data[pos] as usize;
+        if len == 0 {
+            break;
+        }
+        if pos + 1 + len > data.len() {
+            break;
+        }
+        let ad_type = data[pos + 1];
+        if ad_type == 0x08 || ad_type == 0x09 {
+            let val = &data[pos + 2..pos + 1 + len];
+            let name = String::from_utf8_lossy(val);
+            let name = name.trim_matches('\0').to_string();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+        pos += 1 + len;
+    }
+    None
+}
+
+fn wifi_ie_summary(ies: &[u8]) -> (Option<String>, Option<u8>) {
+    let mut ssid = None;
+    let mut channel = None;
+    let mut pos = 0usize;
+    let mut guard = 0usize;
+    while pos + 2 <= ies.len() && guard < 256 {
+        guard += 1;
+        let tag = ies[pos];
+        let len = ies[pos + 1] as usize;
+        let start = pos + 2;
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end > ies.len() {
+            break;
+        }
+        let value = &ies[start..end];
+        match tag {
+            0 => {
+                let take = value.len().min(32);
+                let mut trimmed = &value[..take];
+                while trimmed.last() == Some(&0) {
+                    trimmed = &trimmed[..trimmed.len() - 1];
+                }
+                if !trimmed.is_empty() && !trimmed.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                    ssid = Some(String::from_utf8_lossy(trimmed).into_owned());
+                }
+            }
+            3 => {
+                if let Some(&ch) = value.first() {
+                    channel = Some(ch);
+                }
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+    (ssid, channel)
+}
+
+fn eapol_key_summary(raw: &[u8]) -> String {
+    if raw.len() < 4 {
+        return "EAPOL".to_string();
+    }
+    let eapol_type = raw[1];
+    if eapol_type != 3 {
+        return format!("EAPOL type={eapol_type}");
+    }
+    if raw.len() < 7 {
+        return "EAPOL-Key".to_string();
+    }
+    let ki = u16::from_be_bytes([raw[5], raw[6]]);
+    let ack = ki & 0x0080 != 0;
+    let mic = ki & 0x0100 != 0;
+    let install = ki & 0x0040 != 0;
+    let secure = ki & 0x0200 != 0;
+    let msg = if ack && !mic {
+        "M1"
+    } else if !ack && mic && !secure {
+        "M2"
+    } else if ack && mic && install {
+        "M3"
+    } else if !ack && mic && secure && !install {
+        "M4"
+    } else {
+        "M?"
+    };
+    format!("EAPOL-Key {msg} key_info=0x{ki:04x}")
+}
+
 fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
+    let mut meta = None;
     let mut start = 0usize;
     if radiotap {
-        if bytes.len() < 8 || bytes[0] != 0 {
+        let Some(m) = crate::wifi::parse_radiotap_meta(bytes) else {
             out.proto_flags |= proto::TRUNCATED;
-            out.summary = "Truncated Radiotap header".to_string();
+            out.summary = "Invalid Radiotap header".to_string();
             return;
-        }
-        let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
-        if len < 8 || len > bytes.len() {
-            out.proto_flags |= proto::TRUNCATED;
-            out.summary = "Invalid Radiotap length".to_string();
-            return;
-        }
-        start = len;
+        };
+        meta = Some(m);
+        start = m.header_len;
     }
-    let frame = &bytes[start..];
+    if start >= bytes.len() {
+        out.proto_flags |= proto::TRUNCATED;
+        out.summary = "Truncated 802.11 frame".to_string();
+        return;
+    }
+    let mut frame: &[u8] = &bytes[start..];
+    if meta.is_some_and(|m| m.has_fcs) {
+        if frame.len() <= 4 {
+            out.proto_flags |= proto::TRUNCATED;
+            out.summary = "Truncated 802.11 FCS".to_string();
+            return;
+        }
+        frame = &frame[..frame.len() - 4];
+    }
     if frame.len() < 2 {
         out.proto_flags |= proto::TRUNCATED;
         out.summary = "Truncated 802.11 frame".to_string();
@@ -287,7 +637,7 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
     }
     let fc = u16::from_le_bytes([frame[0], frame[1]]);
     let frame_type = (fc >> 2) & 0x3;
-    let subtype = (fc >> 4) & 0xf;
+    let subtype = ((fc >> 4) & 0xf) as u8;
     let flags = (fc >> 8) as u8;
     let to_ds = flags & 0x01 != 0;
     let from_ds = flags & 0x02 != 0;
@@ -297,6 +647,121 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
     field(&mut fields, "wlan.fc_type", frame_type);
     field(&mut fields, "wlan.fc_subtype", subtype);
     field(&mut fields, "wlan.flags", format!("0x{flags:02x}"));
+    if let Some(m) = meta {
+        if let Some(rssi) = m.rssi_dbm {
+            field(&mut fields, "radiotap.rssi_dbm", rssi);
+        }
+        if let Some(freq) = m.freq_mhz {
+            field(&mut fields, "radiotap.freq_mhz", freq);
+        }
+        if let Some(ch) = m.channel {
+            field(&mut fields, "radiotap.channel", ch);
+        }
+    }
+
+    if frame_type == 0 {
+        if frame.len() >= 24 {
+            let addr1 = mac_string(&frame[4..10]);
+            let addr2 = mac_string(&frame[10..16]);
+            let addr3 = mac_string(&frame[16..22]);
+            field(&mut fields, "wlan.da", &addr1);
+            field(&mut fields, "wlan.sa", &addr2);
+            field(&mut fields, "wlan.bssid", &addr3);
+            push_layer(out, "IEEE 802.11", fields);
+            let body = &frame[24..];
+            let display_ssid =
+                |ssid: Option<String>| -> String { ssid.unwrap_or_else(|| "<hidden>".to_string()) };
+            match subtype {
+                8 | 5 => {
+                    if body.len() >= 12 {
+                        let (ssid, ch) = wifi_ie_summary(&body[12..]);
+                        let label = if subtype == 8 {
+                            "Beacon"
+                        } else {
+                            "Probe Response"
+                        };
+                        out.summary = format!(
+                            "802.11 {label} SSID=\"{}\" BSSID={addr3} channel={}",
+                            display_ssid(ssid),
+                            ch.map_or_else(|| "?".to_string(), |c| c.to_string())
+                        );
+                    } else {
+                        out.summary = format!("802.11 management subtype={subtype}");
+                    }
+                }
+                4 => {
+                    let (ssid, ch) = wifi_ie_summary(body);
+                    out.summary = format!(
+                        "802.11 Probe Request SSID=\"{}\" STA={addr2} channel={}",
+                        display_ssid(ssid),
+                        ch.map_or_else(|| "?".to_string(), |c| c.to_string())
+                    );
+                }
+                0 | 2 => {
+                    let fixed = if subtype == 0 { 4usize } else { 10usize };
+                    let ies = body.get(fixed..).unwrap_or(&[]);
+                    let (ssid, _) = wifi_ie_summary(ies);
+                    let label = if subtype == 0 {
+                        "Association Request"
+                    } else {
+                        "Reassociation Request"
+                    };
+                    out.summary = format!(
+                        "802.11 {label} SSID=\"{}\" STA={addr2} BSSID={addr3}",
+                        display_ssid(ssid)
+                    );
+                }
+                10 | 12 => {
+                    let reason = if body.len() >= 2 {
+                        u16::from_le_bytes([body[0], body[1]])
+                    } else {
+                        0
+                    };
+                    let label = if subtype == 12 {
+                        "Deauthentication"
+                    } else {
+                        "Disassociation"
+                    };
+                    out.summary = format!(
+                        "802.11 {label} reason={reason} src={addr2} dst={addr1} bssid={addr3}"
+                    );
+                }
+                _ => {
+                    out.summary = format!("802.11 management subtype={subtype}");
+                }
+            }
+            return;
+        }
+        push_layer(out, "IEEE 802.11", fields);
+        out.proto_flags |= proto::TRUNCATED;
+        out.summary = format!("802.11 frame type={frame_type} subtype={subtype}");
+        return;
+    }
+    if frame_type == 1 {
+        push_layer(out, "IEEE 802.11", fields);
+        out.summary = format!("802.11 control subtype={subtype}");
+        return;
+    }
+    if frame.len() >= 24 {
+        let addr1 = mac_string(&frame[4..10]);
+        let addr2 = mac_string(&frame[10..16]);
+        let addr3 = mac_string(&frame[16..22]);
+        let (bssid, sa, da) = match (to_ds, from_ds) {
+            (false, false) => (addr3, addr2, addr1),
+            (true, false) => (addr1, addr2, addr3),
+            (false, true) => (addr2, addr3, addr1),
+            (true, true) => {
+                if frame.len() >= 30 {
+                    (addr1, mac_string(&frame[24..30]), addr3)
+                } else {
+                    (addr1, addr2, addr3)
+                }
+            }
+        };
+        field(&mut fields, "wlan.bssid", &bssid);
+        field(&mut fields, "wlan.sa", &sa);
+        field(&mut fields, "wlan.da", &da);
+    }
     push_layer(out, "IEEE 802.11", fields);
 
     if frame_type != 2 {
@@ -312,9 +777,9 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
         header_len += 6;
     }
     if subtype & 0x08 != 0 {
-        header_len += 2; // QoS control
+        header_len += 2;
         if flags & 0x80 != 0 {
-            header_len += 4; // HT control (Order bit)
+            header_len += 4;
         }
     }
     if frame.len() < header_len {
@@ -324,9 +789,12 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
     }
     let l3 = &frame[header_len..];
     if l3.len() >= 8 && l3[0] == 0xaa && l3[1] == 0xaa && l3[2] == 0x03 {
+        if l3[3..8] == [0x00, 0x00, 0x00, 0x88, 0x8e] {
+            out.summary = format!("802.11 {}", eapol_key_summary(&l3[8..]));
+            return;
+        }
         let ethertype = be16(l3, 6).unwrap_or(0);
-        let base = start + header_len + 8;
-        dispatch_ethertype(out, ethertype, &l3[8..], base);
+        dispatch_ethertype(out, ethertype, &l3[8..], start + header_len + 8);
     } else {
         out.summary = "802.11 data".to_string();
     }
@@ -1301,5 +1769,30 @@ mod tests {
         record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn raw_ipv4_228_and_ipv6_229_parse_and_control_chars_sanitized() {
+        let mut v4 = vec![0x45, 0x00, 0x00, 0x14, 0, 0, 0x40, 0, 64, 6, 0, 0];
+        v4.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+        let parsed_v4 = parse_packet(&v4, linktype::IPV4);
+        assert_ne!(parsed_v4.proto_flags & proto::IPV4, 0);
+        assert_eq!(parsed_v4.proto_flags & proto::MALFORMED, 0);
+
+        let mut v6 = vec![0x60, 0, 0, 0, 0, 0, 17, 64];
+        v6.extend_from_slice(&[0u8; 32]);
+        let parsed_v6 = parse_packet(&v6, linktype::IPV6);
+        assert_ne!(parsed_v6.proto_flags & proto::IPV6, 0);
+        assert_eq!(parsed_v6.proto_flags & proto::MALFORMED, 0);
+
+        let unk = parse_packet(&[0xde, 0xad, 0xbe, 0xef], 999);
+        assert_ne!(unk.proto_flags & proto::MALFORMED, 0);
+        assert!(unk.summary.starts_with("Unsupported link type "));
+
+        let escaped = crate::model::sanitize_terminal_inline("hi\x1b]0;pwn\x07\n");
+        assert!(!escaped.contains('\x1b'));
+        assert!(!escaped.contains('\x07'));
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("\\x1b"));
     }
 }

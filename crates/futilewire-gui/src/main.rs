@@ -10,6 +10,7 @@ mod intel_ui;
 mod overview;
 mod prefs;
 mod theme;
+mod wireless_ui;
 mod workbench;
 
 use std::path::PathBuf;

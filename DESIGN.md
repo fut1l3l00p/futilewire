@@ -21,9 +21,9 @@
 - **证据只读与提取隔离**：
   - 原始流量文件全程只读打开；
   - **严禁在原始 PCAP 所在目录自动创建或写入任何文件**；
-  - 自动提取文件默认落盘到用户指定隔离目录，或系统临时目录下的会话级只读子目录（退出时提示是否清理），采用内容寻址命名（SHA-256）、剥离可执行扩展名，仅在用户显式确认后受控导出。
+  - 自动提取文件默认落盘到用户指定隔离目录，或系统临时目录下的只读隔离目录（`futilewire_quarantine`；退出自动清理提示规划于 `v0.3.0`），采用内容寻址命名（SHA-256）、剥离可执行扩展名，仅在用户显式确认后受控导出。
 - **依赖安全基线**：规则引擎 `yara-x` 强制锁定 `>= 1.19.0`（基准 `1.25.0`），规避早期版本 `Rules::deserialize` 内存安全漏洞（`GHSA-2JX3-FF3V-J7JJ`），且仅加载受信任规则；默认不开启 `protoc` / `generate-module-docs` feature。
-- **加密流量边界**：离线无密钥时无法直接解密 HTTPS/QUIC 载荷；支持导入 `--keylog`（NSS Key Log Format）或 PCAPNG Decryption Secrets Block（DSB），以及已知 WiFi 密码（`wpa-pwd`）联动解密；无密钥时聚焦元数据（SNI/ALPN/证书）、熵值、包长分布与时序行为评分；启用 ECH（RFC 9849）时 SNI 与 ALPN 不可见。
+- **加密流量边界**：离线无密钥时无法直接解密 HTTPS/QUIC 载荷；已知 WiFi 密码（`wpa-pwd`）联动解密回灌已于 `v0.2.0` 落地（通过私有临时 `0o600` UAT 配置文件避免 argv 明文泄漏）；`--keylog`（NSS Key Log Format）与 PCAPNG Decryption Secrets Block（DSB）解密回灌规划于 `v0.3.0`。无密钥时聚焦元数据（SNI/ALPN/证书）、熵值、包长分布与时序行为评分；启用 ECH（RFC 9849）时 SNI 与 ALPN 不可见。
 
 ### 1.3 明确裁剪项（不做的范围）
 1. 不做二进制静态分诊工具；
@@ -102,12 +102,12 @@
 |---|---|---|---|
 | 工程组织 | Rust Workspace | `rustc >= 1.96` | 4 个 crate：`core`、`tshark`、`gui`、`cli` |
 | 抓包读取 | 纯 Rust 流式 PCAP/PCAPNG（含 DSB/SPB）+ `btsnoop` | 内置 | 零第三方读取依赖；单包硬上限 16 MB 防 OOM |
-| 协议解析 | 内置 L2–L4 解析 / `httparse` / `tls-parser` / `x509-parser` | 内置 / `1.10.1` / `0.12.2` / `0.18.1` | 配合有界 IP 分片（缓存重组结果供流追踪/详情）与 TCP 生命周期流重组 |
-| 规则与初筛 | `infer` / `aho-corasick` / `yara-x`（feature） | `0.22.0` / `1.1.5` / `1.25.0` | `yara-x >= 1.19.0`；禁开 `protoc` feature；M3 正式启用 |
-| 解码与压缩 | `base64` / `hex` / `flate2` / `brotli` / `zstd` / `encoding_rs` | `0.23.1` / `0.4.3` / `1.1.11` / `9.1.6` / `0.14.5` / `0.8.44` | 覆盖 `gzip`/`deflate`/`br`/`zstd` 与 GBK 等编码 |
-| 密码与哈希 | `aes` / `des` / `sm4` / `cbc` / `ecb` / `cipher` / `md-5` / `sha1` / `sha2` / `hmac` / `pbkdf2` | `0.9.4` / `0.9.0` / `0.6.0` / `0.2.1` / `0.2.1` / `0.5.2` / `0.11.0` / `0.11.0` / `0.11.3` / `0.13.0` / `0.13.0` | 多层解码、Webshell 与 WPA PMK/MIC 计算 |
-| 桌面 GUI | `eframe` / `egui` / `egui_extras` | `0.38.1` | 默认 `wgpu`，支持 `FUTILEWIRE_RENDERER=glow` 及失败自动回退 OpenGL (`glow`) |
-| 并发与 CLI | `crossbeam-channel` / `rayon` / `clap` / `serde` / `serde_json` / `regex` | `0.5.17` / `1.12.0` / `4.6.10` / `1.0.230` / `1.0.157` / `1.13.2` | 后台线程建索与检测，不阻塞 UI |
+| 协议解析 | 内置 L2–L4 解析 / `httparse` / `tls-parser` | 内置 / `1.10` / `0.12` | 配合有界 IP 分片（缓存重组结果供流追踪/详情）与 TCP 生命周期流重组 |
+| 规则与初筛 | `infer` / `aho-corasick` / `yara-x`（feature） | `0.22` / `1.1` / `1.25` | `yara-x >= 1.19.0`；禁开 `protoc` feature；M3 正式启用 |
+| 解码与压缩 | `base64` / `hex` / `flate2` / `brotli` / `zstd` / `encoding_rs` | `0.23` / `0.4` / `1.1` / `9.1` / `0.14` / `0.8` | 覆盖 `gzip`/`deflate`/`br`/`zstd` 与 GBK 等编码 |
+| 密码与哈希 | `aes` / `des` / `sm4` / `cbc` / `ecb` / `cipher` / `md-5` / `sha2` | `0.9` / `0.9` / `0.6` / `0.2` / `0.2` / `0.5` / `0.11` / `0.11` | 多层解码、Webshell 解密与校验哈希 |
+| 桌面 GUI | `eframe` / `egui` / `egui_extras` / `rfd` | `0.38` / `0.38` / `0.38` / `0.18` | 默认 `wgpu`，支持 `FUTILEWIRE_RENDERER=glow` 及失败自动回退 OpenGL (`glow`) |
+| 并发与 CLI | `crossbeam-channel` / `clap` / `serde` / `serde_json` / `regex` | `0.5` / `4.6` / `1.0` / `1.0` / `1.13` | 后台线程建索与检测，不阻塞 UI |
 
 ---
 
@@ -126,9 +126,9 @@
 | 单文件自动提取上限 | GUI `32 MB` / CLI `64 MB`（可配） | 超限截断并显式标记 `truncated = true`；导出默认 `<sha256>.<safe_ext>` |
 | 自动递归解码最大深度 | `8` 层 | 限制膨胀倍率 `<= 100x` 与单步输出 `<= 16 MB` |
 
-- **双层 Wireshark 显示过滤**：纯 Rust 高频字段毫秒级解析（含自动补全）+ 未覆盖字段自动走 `tshark -Y` 兜底。
+- **双层 Wireshark 显示过滤**：纯 Rust 高频字段毫秒级解析（含 `ip`/`ipv6`/`frame`/`wlan`/`bthci`）+ 未覆盖字段自动走 `tshark -Y` 兜底；`!=` 对多值字段采用 Wireshark 3.6+ 的 `all_ne` 语义（与 3.4/3.5 旧 `any_ne` 语义存在差异）。
 - **智能安全降噪**：一键折叠静态资源、全 404 路径、自定义白名单；折叠前校验方法、真实魔数、尾随夹带与响应熵/大小异常，命中即强制豁免并标红置顶。
-- **GUI 六大一级视图**：总览与线索 / 包与会话（含 HTTP 路径树与书签批注）/ 端点与心跳 / 攻击线 / 解码工作台 / 文件与专项（Artifacts / CTF / Wireless）。
+- **GUI 九大一级视图（`ActiveTab`）**：总览仪表盘 / 包列表 / 流追踪 / 文件与线索（Artifacts / HTTP 路径树 / 线索 / 书签）/ 解码工作台 / 渗透与 CTF 分析 / 端点与心跳 / 攻击线 / 无线专项（WiFi 802.11 与蓝牙 / BLE）。
 
 ### 支柱 2：Web 渗透全位置剥壳检测
 - 先重组 `chunked` 并解压 `gzip / deflate / br / zstd`，覆盖 URI、Query、全部请求头、POST Body 与异常响应体（含 HTML 注释与伪造 404 隐藏回显）。
@@ -145,7 +145,7 @@
 - 因果时间序离线攻击线，支持双向跳转及 Markdown / JSON 报告导出。
 
 ### 支柱 5：多协议文件提取、图种初筛与 CTF 专项
-- 覆盖 HTTP/1.x、FTP、SMTP、SMB（有 `tshark`）、OBEX 与 DNS/ICMP 重组片段；三步静态初筛：`infer` 真假类型校验 → `aho-corasick` 尾随夹带与第二层魔数扫描（支持虚拟子工件剥离）→ `yara-x` 规则扫描（M3 启用），全部内容寻址只读隔离落盘。
+- 覆盖 HTTP/1.x、FTP、SMTP、OBEX 与 DNS/ICMP 重组片段（SMB 提取经可选 `tshark` 规划于 `v0.3.0`）；三步静态初筛：`infer` 真假类型校验 → `aho-corasick` 尾随夹带与第二层魔数扫描（支持虚拟子工件剥离）→ `yara-x` 规则扫描（可选 feature），全部内容寻址只读隔离落盘。
 - CTF 专项：全局线索正则检索、SQL 布尔/时间盲注自动还原、DNS/ICMP 隐蔽信道重组、USB HID 键鼠还原与轨迹画布。
 
 ### 支柱 6：无线流量专项（WiFi 802.11 + 蓝牙 BLE / 经典蓝牙）
@@ -158,14 +158,18 @@
 
 ```text
 futilewire [FILE]                                             # 无黑框启动 GUI
+futilewire-cli env [--json]                                   # 检测本机环境与 tshark 可用状态
+futilewire-cli filter <FILE> <EXPR> [--json]                  # 执行 Wireshark 风格显示过滤（纯 Rust + tshark 兜底）
 futilewire-cli triage <FILE> [--json]                         # 快速输出总览与高危线索摘要
 futilewire-cli storyline <FILE> [--format md|json] [-o OUT]   # 导出完整离线因果攻击线报告
 futilewire-cli intel <FILE> [--beacons-only] [--limit 50] [--json]  # 端点风险、心跳周期与异常外联
-futilewire-cli extract <FILE> -o <DIR> [--carve-polyglot] [--yara] [--yara-rules <FILE>]  # 批量提取并可选 YARA-X 扫描
-futilewire-cli search <FILE> -r <REGEX> [--decoded]           # 跨协议及 URL/Base64/Hex 解码后文本全局正则检索（HTTP URL/头/正文 + 非 HTTP 流）
+futilewire-cli extract <FILE> -o <DIR> [--carve-polyglot] [--preserve-name] [--yara] [--yara-rules <FILE>] [--json]  # 批量提取并可选 YARA-X 扫描（JSON 含 exported_path / skipped_reason）
+futilewire-cli search <FILE> [-r <REGEX>] [--decoded] [--limit 100] [--json]  # 跨协议及解码后文本检索（省略 -r 时运行默认线索扫描）
 futilewire-cli decode [INPUT] [--chain ...] [--auto]          # 自动递归或手动链式多层解码（stdin 上限 64 MB）
-futilewire-cli web-audit <FILE> [--limit 500] [--json]        # Web 全位置剥壳归一化与漏洞矩阵检测
-futilewire-cli ctf <FILE> --mode sqli|icmp|dns|usb [--json]   # SQL 盲注 / ICMP & DNS 隐蔽信道 / USB HID 还原
+futilewire-cli web-audit <FILE> [--limit 200] [--json]        # Web 全位置剥壳归一化与漏洞矩阵检测
+futilewire-cli ctf <FILE> --mode sqli|icmp|dns|usb [--full] [-o <OUT> [--index N]] [--json]   # SQL 盲注 / ICMP & DNS 隐蔽信道 / USB HID 还原
+futilewire-cli webshell <FILE> [--key <pass-or-hex>]... [--no-defaults] [--tunnels-only] [--limit 200] [--json]  # Webshell 与代理隧道识别解密
+futilewire-cli wireless <FILE> [--mode wifi|bt|all] [--export-hc22000 <OUT>] [--extract-obex <DIR>] [--preserve-name] [--wpa-pwd <PASS[:SSID]>]... [--decrypted-out <PCAP>] [--tshark-enrich] [--json]  # WiFi / .hc22000 / wpa-pwd 回灌 / 蓝牙 BLE & OBEX（统一 1-based 帧号）
 # 预留：futilewire-cli mcp（本地只读 stdio MCP 服务）
 ```
 
@@ -182,11 +186,9 @@ futilewire/
 │   ├── futilewire-core/        # 纯 Rust 无头引擎
 │   ├── futilewire-tshark/      # tshark 探测、-G fields 动态缓存与桥接
 │   ├── futilewire-gui/         # futilewire（egui 桌面端，windows_subsystem = "windows"）
-│   └── futilewire-cli/         # futilewire-cli（原生控制台入口）
-├── rules/                      # 内置默认规则集
-└── tests/
-    ├── synthetic/              # 可提交至 Git 的合成/脱敏回归样本
-    └── local_samples/          # 本地私有验收样本（已 gitignore，禁止提交）
+│   └── futilewire-cli/         # futilewire-cli（原生控制台入口；集成测试在 crates/futilewire-cli/tests/）
+└── rules/                      # 内置默认规则集
+# 私有验收样本与本地夹具放在 gitignore 之外（切勿提交至仓库）
 ```
 
 ---
@@ -202,7 +204,7 @@ futilewire/
 |---|---|---|
 | **`v0.1.0`（M1a–M3，已交付）** | 紧凑索引 + 有界重组 + 双层过滤 + 文件提取/图种初筛 + 解码链 + Web 审计 + CTF 专项 + Webshell/隧道识别解密 + 端点风险/改进版心跳/攻击线 + 可选 CLI `yara-x` | 完成第十~十三次审计全部修复与回归测试（153/153 passed，MSRV 1.96 通过，零敏感信息）；M3 取舍：常见端口水平扫描 `dsts >= 20 && small_ratio >= 0.7`，垂直扫描排除 `total_stream_bytes > 1024 && bytes_b2a > 0` 的双向大流量 |
 | **`v0.1.x`** | 稳定性与体验修补 | 用户实机深度体验反馈的 Bug 修复、小规则与交互调整 |
-| **`v0.2.0`（无线专项版，原 M4 前移）** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、AP/客户端、隐藏 SSID、伪 AP 多 BSSID、Deauth 统计）、蓝牙（BLE ATT / OBEX / RFCOMM / 广播 / `btsnoop` 深度解析） | 无线样本准确导出 `.hc22000` 并解密回灌；BLE/OBEX 正常；无 `tshark` 优雅降级 |
+| **`v0.2.0`（无线专项版，待验收打 Tag）** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、AP/客户端、隐藏 SSID、伪 AP 多 BSSID、Deauth 统计）、蓝牙（`btsnoop` v1 H1/H4/Monitor、标准 `linktype` `187/201/254` 解析与 `251` BLE LL 计数提示、BLE ADV / ATT Handle / RFCOMM / OBEX TX-RX 分离文件提取 / HID）、统一 1-based 帧号、`wireless` CLI、`无线专项` GUI、可取消索引、`extract --json` `exported_path`/`skipped_reason` | 合成无线/蓝牙测试通过；真实 `BlueTrace.pcapng`（21.5 MB / 34,746 帧）与 `tshark 5.0.0` 全指标一致并还原 `yuji.jpg`；无 `tshark` 优雅降级 |
 | **`v0.3.0`（应急响应核心版）** | TLS `--keylog` / PCAPNG DSB 解密回灌（`tshark` 增强）、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、Webshell `--key-file` 字典与上传包候选密钥提取、GUI 接入可选 `yara-x`、防误关确认、隔离区退出清理提示、便携同级 `data/` 目录 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
 | **`v0.3.x`** | 应急专项小模块迭代 | WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则 |
 | **`v0.4.0`（生态联动与发布版）** | 外部工具松耦合接口 A/B/C（A：只读 CSV/JSON IOC 与时间线关联导入；B：受控产物与 `SHA256SUMS.txt` 交接导出；C：可选用户配置路径与二次确认的快捷唤起）、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包发布与 `SBOM` / `THIRD_PARTY_NOTICES.md` | 外部接口零强依赖、零硬编码路径、可独立运行；双二进制便携发布附带 SHA-256 与许可证清单 |

@@ -250,10 +250,14 @@ impl OverviewStats {
             if matches!(rec.link_type, 189 | 220 | 249) {
                 usb_c.0 += 1;
                 usb_c.1 += b;
-            } else if f & proto::WIRELESS_80211 != 0 || matches!(rec.link_type, 105 | 127) {
+            } else if f & proto::WIRELESS_80211 != 0
+                || futilewire_core::linktype::is_wireless_80211(rec.link_type)
+            {
                 wifi_c.0 += 1;
                 wifi_c.1 += b;
-            } else if f & proto::BLUETOOTH != 0 || matches!(rec.link_type, 195 | 200 | 201 | 254) {
+            } else if f & proto::BLUETOOTH != 0
+                || futilewire_core::linktype::is_bluetooth(rec.link_type)
+            {
                 bt_c.0 += 1;
                 bt_c.1 += b;
             } else {
@@ -642,6 +646,12 @@ pub struct OverviewUiState {
     pub conv_desc: bool,
     pub port_sort: PortSort,
     pub port_desc: bool,
+    ep_cache_key: Option<(u64, u64, usize, String, EndpointSort, bool)>,
+    ep_cache: Vec<usize>,
+    conv_cache_key: Option<(u64, u64, usize, String, ConvSort, bool)>,
+    conv_cache: Vec<usize>,
+    port_cache_key: Option<(u64, u64, usize, String, PortSort, bool)>,
+    port_cache: Vec<usize>,
 }
 
 impl Default for OverviewUiState {
@@ -656,7 +666,24 @@ impl Default for OverviewUiState {
             conv_desc: true,
             port_sort: PortSort::Bytes,
             port_desc: true,
+            ep_cache_key: None,
+            ep_cache: Vec::new(),
+            conv_cache_key: None,
+            conv_cache: Vec::new(),
+            port_cache_key: None,
+            port_cache: Vec::new(),
         }
+    }
+}
+
+impl OverviewUiState {
+    pub fn reset_caches(&mut self) {
+        self.ep_cache_key = None;
+        self.ep_cache.clear();
+        self.conv_cache_key = None;
+        self.conv_cache.clear();
+        self.port_cache_key = None;
+        self.port_cache.clear();
     }
 }
 
@@ -862,8 +889,9 @@ pub fn show_overview_dashboard(
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!(
-                                "检测到无线链路层特征：802.11 = {}，Bluetooth = {}（无线专项面板将在 M4 开放）",
-                                cap.stats.has_wireless, cap.stats.has_bluetooth
+                                "检测到无线链路层特征：802.11 = {}，Bluetooth = {}（请在左侧「无线专项」视图查看详情）",
+                                if cap.stats.has_wireless { "有" } else { "无" },
+                                if cap.stats.has_bluetooth { "有" } else { "无" }
                             ))
                             .color(t.text_primary)
                             .size(12.0),
@@ -1224,30 +1252,47 @@ pub fn show_overview_dashboard(
                         let table_h = 260.0;
                         ui.allocate_ui(vec2(ui.available_width(), table_h), |ui| match state.stats_tab {
                             StatsSubTab::Endpoints => {
-                                let mut rows: Vec<&EndpointRow> = stats
-                                    .endpoints
-                                    .iter()
-                                    .filter(|e| {
-                                        needle.is_empty()
-                                            || e.ip_str.to_ascii_lowercase().contains(&needle)
-                                            || e.scope.label().contains(&needle)
-                                    })
-                                    .collect();
-                                rows.sort_by(|a, b| {
-                                    let ord = match state.ep_sort {
-                                        EndpointSort::Bytes => a.total_bytes.cmp(&b.total_bytes),
-                                        EndpointSort::Packets => a.packets.cmp(&b.packets),
-                                        EndpointSort::TxBytes => a.tx_bytes.cmp(&b.tx_bytes),
-                                        EndpointSort::RxBytes => a.rx_bytes.cmp(&b.rx_bytes),
-                                        EndpointSort::Ratio => a
-                                            .tx_rx_ratio
-                                            .partial_cmp(&b.tx_rx_ratio)
-                                            .unwrap_or(std::cmp::Ordering::Equal),
-                                        EndpointSort::Flows => a.flow_count.cmp(&b.flow_count),
-                                        EndpointSort::Peers => a.peer_count.cmp(&b.peer_count),
-                                    };
-                                    if state.ep_desc { ord.reverse() } else { ord }
-                                });
+                                let key = (
+                                    stats.total_packets,
+                                    stats.total_wire_bytes,
+                                    stats.endpoints.len(),
+                                    needle.clone(),
+                                    state.ep_sort,
+                                    state.ep_desc,
+                                );
+                                if state.ep_cache_key.as_ref() != Some(&key) {
+                                    let mut indices: Vec<usize> = stats
+                                        .endpoints
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, e)| {
+                                            needle.is_empty()
+                                                || e.ip_str.to_ascii_lowercase().contains(&needle)
+                                                || e.scope.label().contains(&needle)
+                                        })
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    indices.sort_by(|&ia, &ib| {
+                                        let a = &stats.endpoints[ia];
+                                        let b = &stats.endpoints[ib];
+                                        let ord = match state.ep_sort {
+                                            EndpointSort::Bytes => a.total_bytes.cmp(&b.total_bytes),
+                                            EndpointSort::Packets => a.packets.cmp(&b.packets),
+                                            EndpointSort::TxBytes => a.tx_bytes.cmp(&b.tx_bytes),
+                                            EndpointSort::RxBytes => a.rx_bytes.cmp(&b.rx_bytes),
+                                            EndpointSort::Ratio => a
+                                                .tx_rx_ratio
+                                                .partial_cmp(&b.tx_rx_ratio)
+                                                .unwrap_or(std::cmp::Ordering::Equal),
+                                            EndpointSort::Flows => a.flow_count.cmp(&b.flow_count),
+                                            EndpointSort::Peers => a.peer_count.cmp(&b.peer_count),
+                                        };
+                                        if state.ep_desc { ord.reverse() } else { ord }
+                                    });
+                                    state.ep_cache = indices;
+                                    state.ep_cache_key = Some(key);
+                                }
+                                let rows = &state.ep_cache;
 
                                 TableBuilder::new(ui)
                                     .id_salt("ep_virt_table")
@@ -1277,7 +1322,7 @@ pub fn show_overview_dashboard(
                                     })
                                     .body(|body| {
                                         body.rows(22.0, rows.len(), |mut row| {
-                                            let e = rows[row.index()];
+                                            let e = &stats.endpoints[rows[row.index()]];
                                             row.col(|ui| {
                                                 if ui
                                                     .link(RichText::new(&e.ip_str).monospace().size(11.5).color(t.primary))
@@ -1330,27 +1375,46 @@ pub fn show_overview_dashboard(
                                     });
                             }
                             StatsSubTab::Conversations => {
-                                let mut rows: Vec<&ConvRow> = stats
-                                    .conversations
-                                    .iter()
-                                    .filter(|c| {
-                                        needle.is_empty()
-                                            || c.src.to_ascii_lowercase().contains(&needle)
-                                            || c.dst.to_ascii_lowercase().contains(&needle)
-                                            || c.proto_label.to_ascii_lowercase().contains(&needle)
-                                    })
-                                    .collect();
-                                rows.sort_by(|a, b| {
-                                    let ord = match state.conv_sort {
-                                        ConvSort::WireBytes => a.wire_bytes.cmp(&b.wire_bytes),
-                                        ConvSort::Packets => a.packets.cmp(&b.packets),
-                                        ConvSort::A2b => a.a2b_payload.cmp(&b.a2b_payload),
-                                        ConvSort::B2a => a.b2a_payload.cmp(&b.b2a_payload),
-                                        ConvSort::Duration => a.duration_ms.cmp(&b.duration_ms),
-                                        ConvSort::Id => a.id.cmp(&b.id),
-                                    };
-                                    if state.conv_desc { ord.reverse() } else { ord }
-                                });
+                                let key = (
+                                    stats.total_packets,
+                                    stats.total_wire_bytes,
+                                    stats.conversations.len(),
+                                    needle.clone(),
+                                    state.conv_sort,
+                                    state.conv_desc,
+                                );
+                                if state.conv_cache_key.as_ref() != Some(&key) {
+                                    let mut indices: Vec<usize> = stats
+                                        .conversations
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, c)| {
+                                            needle.is_empty()
+                                                || c.src.to_ascii_lowercase().contains(&needle)
+                                                || c.dst.to_ascii_lowercase().contains(&needle)
+                                                || c.proto_label
+                                                    .to_ascii_lowercase()
+                                                    .contains(&needle)
+                                        })
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    indices.sort_by(|&ia, &ib| {
+                                        let a = &stats.conversations[ia];
+                                        let b = &stats.conversations[ib];
+                                        let ord = match state.conv_sort {
+                                            ConvSort::WireBytes => a.wire_bytes.cmp(&b.wire_bytes),
+                                            ConvSort::Packets => a.packets.cmp(&b.packets),
+                                            ConvSort::A2b => a.a2b_payload.cmp(&b.a2b_payload),
+                                            ConvSort::B2a => a.b2a_payload.cmp(&b.b2a_payload),
+                                            ConvSort::Duration => a.duration_ms.cmp(&b.duration_ms),
+                                            ConvSort::Id => a.id.cmp(&b.id),
+                                        };
+                                        if state.conv_desc { ord.reverse() } else { ord }
+                                    });
+                                    state.conv_cache = indices;
+                                    state.conv_cache_key = Some(key);
+                                }
+                                let rows = &state.conv_cache;
 
                                 TableBuilder::new(ui)
                                     .id_salt("conv_virt_table")
@@ -1380,7 +1444,7 @@ pub fn show_overview_dashboard(
                                     })
                                     .body(|body| {
                                         body.rows(22.0, rows.len(), |mut row| {
-                                            let c = rows[row.index()];
+                                            let c = &stats.conversations[rows[row.index()]];
                                             row.col(|ui| {
                                                 if ui
                                                     .link(RichText::new(format!("#{}", c.display_ord)).monospace().color(t.primary))
@@ -1418,25 +1482,46 @@ pub fn show_overview_dashboard(
                                     });
                             }
                             StatsSubTab::Ports => {
-                                let mut rows: Vec<&PortRow> = stats
-                                    .ports
-                                    .iter()
-                                    .filter(|p| {
-                                        needle.is_empty()
-                                            || p.port.to_string().contains(&needle)
-                                            || p.guess_service.to_ascii_lowercase().contains(&needle)
-                                            || p.transport.to_ascii_lowercase().contains(&needle)
-                                    })
-                                    .collect();
-                                rows.sort_by(|a, b| {
-                                    let ord = match state.port_sort {
-                                        PortSort::Bytes => a.bytes.cmp(&b.bytes),
-                                        PortSort::Packets => a.packets.cmp(&b.packets),
-                                        PortSort::Streams => a.stream_count.cmp(&b.stream_count),
-                                        PortSort::Port => a.port.cmp(&b.port),
-                                    };
-                                    if state.port_desc { ord.reverse() } else { ord }
-                                });
+                                let key = (
+                                    stats.total_packets,
+                                    stats.total_wire_bytes,
+                                    stats.ports.len(),
+                                    needle.clone(),
+                                    state.port_sort,
+                                    state.port_desc,
+                                );
+                                if state.port_cache_key.as_ref() != Some(&key) {
+                                    let mut indices: Vec<usize> = stats
+                                        .ports
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, p)| {
+                                            needle.is_empty()
+                                                || p.port.to_string().contains(&needle)
+                                                || p.guess_service
+                                                    .to_ascii_lowercase()
+                                                    .contains(&needle)
+                                                || p.transport
+                                                    .to_ascii_lowercase()
+                                                    .contains(&needle)
+                                        })
+                                        .map(|(i, _)| i)
+                                        .collect();
+                                    indices.sort_by(|&ia, &ib| {
+                                        let a = &stats.ports[ia];
+                                        let b = &stats.ports[ib];
+                                        let ord = match state.port_sort {
+                                            PortSort::Bytes => a.bytes.cmp(&b.bytes),
+                                            PortSort::Packets => a.packets.cmp(&b.packets),
+                                            PortSort::Streams => a.stream_count.cmp(&b.stream_count),
+                                            PortSort::Port => a.port.cmp(&b.port),
+                                        };
+                                        if state.port_desc { ord.reverse() } else { ord }
+                                    });
+                                    state.port_cache = indices;
+                                    state.port_cache_key = Some(key);
+                                }
+                                let rows = &state.port_cache;
 
                                 TableBuilder::new(ui)
                                     .id_salt("port_virt_table")
@@ -1460,7 +1545,7 @@ pub fn show_overview_dashboard(
                                     })
                                     .body(|body| {
                                         body.rows(22.0, rows.len(), |mut row| {
-                                            let p = rows[row.index()];
+                                            let p = &stats.ports[rows[row.index()]];
                                             let expr = if p.transport == "UDP" {
                                                 format!("udp.port == {}", p.port)
                                             } else {

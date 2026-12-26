@@ -5,7 +5,8 @@
 - **双二进制形态**：
   - `futilewire`（GUI）：无黑框桌面工作台（LovelyMem 风格 + Wireshark 三栏 + 双维统计仪表盘；默认 `wgpu`，支持 `FUTILEWIRE_RENDERER=glow` 及失败自动回退 OpenGL）
   - `futilewire-cli`（CLI）：原生控制台入口，支持管道、重定向与 JSON 输出
-- **核心引擎**：纯 Rust 零外部读取依赖启动（`futilewire-core`），内置流式 PCAP / PCAPNG（含 DSB / SPB）与 `btsnoop` 读取、32 字节定长索引 + 按需 `seek` 读取、有界 IP/TCP/UDP 重组（单包 16 MB 硬上限 / 512 MB 全局内存预算）、零 I/O 过滤快路径；可选桥接本机 `tshark`（3.4 ～ 5.0.x 动态 `-G fields` 探测，带 `-n` 与超时保护）解锁长尾协议过滤与 `-V` 协议树展开。
+- **核心引擎**：纯 Rust 零外部读取依赖启动（`futilewire-core`），内置流式 PCAP / PCAPNG（含 DSB / SPB）与 `btsnoop` 读取、32 字节定长索引 + 按需 `seek` 读取、有界 IP/TCP/UDP 重组（单包 16 MB 硬上限 / 512 MB 全局内存预算）、零 I/O 过滤快路径；可选桥接本机 `tshark`（`>= 3.4` 动态 `-G fields` 探测，带 `-n` 与超时保护）解锁长尾协议过滤与 `-V` 协议树展开。
+- **Linktype 与过滤兼容**：显式支持 `101`（RAW IP）、`228`（IPv4）、`229`（IPv6），其他未知 `linktype` 计入 `malformed` / `unsupported_linktype_count`；`!=` 对多值字段采用 Wireshark 3.6+ 的 `all_ne` 语义（与 3.4/3.5 旧 `any_ne` 语义不同）。
 
 ## 目录结构
 
@@ -40,25 +41,25 @@ cargo test --workspace
 # 启动桌面 GUI（如遇 VM/远程桌面无 DX12/Vulkan，可设 FUTILEWIRE_RENDERER=glow）
 .\target\release\futilewire.exe
 
-# CLI 常用子命令
+# 编译构建与常用子命令
 .\target\release\futilewire-cli.exe env
 .\target\release\futilewire-cli.exe triage <path-to-capture.pcap>
 .\target\release\futilewire-cli.exe filter <path-to-capture.pcap> "http"
-.\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name]
-.\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name] [--yara] [--yara-rules <file>]
-.\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r "flag\\{[^}]+\\}"] [--decoded]
+.\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name] [--yara] [--yara-rules <file>] [--json]
+.\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r 'flag\{[^}]+\}'] [--decoded]
 .\target\release\futilewire-cli.exe storyline <path-to-capture.pcap> [--format md|json] [-o <out-file>]
 .\target\release\futilewire-cli.exe decode [input] [--chain url,b64,gzip] [--auto] [--max-depth 8] [--max-ratio 100] [--json]
-.\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 500] [--json]
+.\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 200] [--json]
 .\target\release\futilewire-cli.exe ctf <path-to-capture.pcap> --mode sqli|icmp|dns|usb [--full] [-o <out-bin> [--index N]] [--json]
 .\target\release\futilewire-cli.exe webshell <path-to-capture.pcap> [--key <pass-or-hex>]... [--no-defaults] [--tunnels-only] [--limit 200] [--json]
 .\target\release\futilewire-cli.exe intel <path-to-capture.pcap> [--beacons-only] [--limit 50] [--json]
+.\target\release\futilewire-cli.exe wireless <path-to-capture.pcap> [--mode wifi|bt|all] [--export-hc22000 <out>] [--extract-obex <dir>] [--preserve-name] [--wpa-pwd <pass[:ssid]>]... [--decrypted-out <pcap>] [--tshark-enrich] [--json]
 ```
 
 ## 安全默认值
 
 - 原始抓包文件全程只读打开，**严禁向抓包所在目录及其子目录自动写入文件**。
-- `extract` 默认使用 `<sha256>.<safe_ext>` 安全命名落盘，避免直接落地 `.exe`/`.php`/`.js` 等危险后缀；如需保留原始文件名须显式传入 `--preserve-name` 或在 GUI 中勾选「保留原名」。
+- `extract` 默认使用 `<sha256>.<safe_ext>` 安全命名落盘，避免直接落地 `.exe`/`.php`/`.js` 等危险后缀；如需保留原始文件名须显式传入 `--preserve-name` 或在工作台「提取文件」中勾选「保留原名」（无线专项 GUI 的 OBEX 快捷导出固定使用哈希安全命名，CLI 可传 `--preserve-name`）。
 - 只读隔离区默认位于系统临时目录下的 `futilewire_quarantine`，写入采用临时文件 + 重命名 + 设只读（幂等校验 SHA-256）。
 
 ## 当前进度
@@ -67,10 +68,12 @@ cargo test --workspace
 - **M2a（已完成并完成第七次审计修复）**：`zstd`/`encoding_rs` 支撑、多层解码工作台（17 种算子、6 组预设、自动递归与手动链、后台异步执行与限额控制、单步有界输出分配与跨抓包取消失效）、Web 全位置剥壳归一化与 10 类告警矩阵（含 `--`/`#` 注释剥离与 PostgreSQL `#>`/`#>>`/`#-`/按位异或保留、单层路径穿越、HTML 注释敏感线索与精准 multipart 去重）、CTF 专项（SQL 布尔/时间盲注、DNS 仅查询隐蔽信道与备选解码、ICMP 分向/多主机分离隐蔽信道与预算耗尽空候选过滤、USB HID 分端点键鼠还原与多端点交错抽稀轨迹画布）。
 - **M2b（已完成并完成第九次审计修复与本地样本实测）**：纯 Rust 密码学依赖（`aes` / `des` / `sm4` / `ecb` / `cbc` / `cipher`），覆盖一句话/Dropper、菜刀（含 `\x01` 混淆、有序 `->|...|<-` 原始字节二进制/文本分隔与请求侧联合判定）、蚁剑（URL 编码/随机前缀 Base64 JSP `0xCAFEBABE`/字节安全十六进制包裹响应）、冰蝎（v2 候选头、v3/v4 AES-ECB/CBC/SM4-ECB/DES-ECB/强特征 XOR-16 及 JSON 信封解包；AES/SM4/DES 保留合法纯十六进制哈希明文）、哥斯拉（16-hex 包络 + AES-CBC/ECB/XOR-16 + gzip 截断标记 + JSON 特征）、魔改高熵 Webshell（含 `eval(base64_decode(strrev(urldecode(...))))` 自动脱壳），以及多信号代理隧道识别（`suo5`、`reGeorg`/`Neo-reGeorg`、`SOCKS4/5`、`FRP`、`Chisel`、`Cobalt Strike` 启发式）；支持 keep-alive 多命令保留、8/16 字节原始密钥与 16/32-hex 密钥（上限 64 个）；GUI `Webshell 与隧道` 子页支持“仅自定义密钥”、代际/取消重解密、扫描异常捕获、侧栏徽标汇总、200 行渲染限流与请求/响应一键送入解码台。
 - **M3（已完成第十~十三次审计修复）**：端点风险仪表盘（上下行字节比、扫描基数、4xx/5xx 比例、告警叠加评分、Top-K 截断）、改进版 RITA 心跳周期检测（`MADM/Median` 相对抖动率 + 多时间尺度分桶 + 基础设施端口降权 + 广播/组播过滤 + `dir_b2a`/时间戳位图精确校验 + 256 KiB 计数预筛防噪声淘汰 + `MAX_BEACON_STREAM_KEYS = 131,072` 先到先得硬上限与拆分流键/样本截断标记 + GUI 脉冲散点图）、扫描（常见服务端口要求 ≥20 目标且小包/无响应占比 ≥0.7，垂直扫描排除双向大流量与被动 FTP 数据流 + 确定性全量计数与 Top-K）/长连接/有界稀有 SNI（`MAX_TRACKED_SNIS = 65,536`）/非标端口协议错配、因果时序离线攻击线（`storyline` 升级 + 携带全部检测降级标记并写入 Markdown/GUI/摘要 + core 常量单一来源驱动文案 + GUI 重解密/线索检索联动刷新 + 阶段筛选/双向跳包跳流/IPv4&IPv6 过滤 + 符号链接安全导出 MD/JSON）、可选 `yara-x` 1.25.0 feature（`--features yara`，零 `protoc`，单句柄有界读取防 TOCTOU + 一次编译批量扫描 + 纯字符串元数据 + 非法规则前置失败 + JSON 输出命中）。
-- **当前版本：`v0.1.0`（M1a–M3 已完成并推送）**：涵盖紧凑索引、有界重组、双层过滤、文件提取与图种初筛、多层解码、Web 审计、CTF 专项、Webshell 与代理隧道识别解密、端点风险/改进版心跳/攻击线及可选 CLI `yara-x`。
+- **当前版本：`v0.2.0`（无线专项版，代码已同步、待实机验收后打 Tag）**：在 `v0.1.0`（M1a–M3）基础上完成纯 Rust WiFi 802.11 与蓝牙分析内核：
+  - **WiFi 802.11**：Radiotap 元数据与 FCS 剥离、AP / 客户端清单、隐藏 SSID 反推、同名多 BSSID（伪 AP）预警、Deauth/Disassoc 统计、多轮 EAPOL M1–M2 / M2–M3 与 PMKID 纯 Rust `.hc22000` 导出（含全局预算与严格截断校验）、可选 `tshark` `wpa-pwd` 解密回灌主流水线（排他创建、失败自动清理、分离 `origin_capture_path`）；
+  - **蓝牙 / BLE / 经典蓝牙**：按 tcpdump.org 标准支持 `linktype` `187`（H4；注意原始 H4 不含方向头，ACL 默认按单向处理，建议优先使用 `201`/`254`/`btsnoop`）/ `201`（H4+4B direction）/ `254`（Linux Monitor），对 `251`（BLE LL）目前仅累计包数并提示未深度解析；校验 `btsnoop` v1 及 `1001`/`1002`/`2001`（拒绝 `1003`/`1004`/未知类型）；支持 LE 广播包解析、有界 L2CAP 分片重组（含 `PB=0b11`）、ATT/GATT Handle 分组汇总、RFCOMM/SPP（含 2B 扩展长度与 TS 27.010 CRC-8 FCS 校验）、OBEX PUT 文件提取（TX/RX 状态分离、64 MiB 单文件 / 128 MiB 全局预算、图种风险初筛与安全隔离导出）及 Classic/BLE HID 报告；
+  - **统一契约与前端/CLI**：无线 DTO 与 `wireless --json` 统一为 1-based 帧号；`extract --json` 新增 `exported_path` 与 `skipped_reason`；CLI 新增 `wireless` 子命令与交叉参数约束；GUI 新增 `无线专项` 一级视图（密码框掩码、分号分隔、渲染限流），并支持可取消索引；`cargo test --workspace` 全部通过、`clippy -D warnings` 零警告。
 - **后续版本规划（SemVer `0.X.Y`）**：
-  - **`v0.1.x`**：稳定性修补与用户实机深度体验反馈的 Bug 修复；
-  - **`v0.2.0`（无线专项版）**：WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、伪 AP/Deauth）、蓝牙 BLE/OBEX/RFCOMM/广播/`btsnoop`；
+  - **`v0.2.x`**：稳定性修补与实机反馈优化；
   - **`v0.3.0`（应急响应核心版）**：TLS `--keylog`/DSB 解密回灌、JA3/JA3S、认证/爆破与横向汇总、L2–L3 内网异常（ARP/DHCP/ICMP）、子 PCAP 导出、证据包固定（HTML/JSON/CSV/MD + `SHA256SUMS.txt`）与 `--redact`、ATT&CK 战术对齐、Artifact 内联预览、Webshell `--key-file`、GUI 接入可选 `yara-x`、防误关确认、便携 `data/`；
   - **`v0.3.x`**：WebSocket 帧重组、邮件正文/钓鱼视图、时间轴直方图与框选过滤、自定义降噪白名单；
   - **`v0.4.0`（生态联动与发布版）**：与外部取证/应急工具（如 Lovely 系列 / Volatility / EDR）的**松耦合 A/B/C 接口**（只读 IOC 导入、受控产物交接、可选快捷唤起）、`triage-dir` 批量分诊、`futilewire-cli mcp` 只读 MCP 服务、双平台便携包与 SBOM 发布；

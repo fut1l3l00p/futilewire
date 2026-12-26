@@ -12,7 +12,7 @@ mod bridge;
 mod discovery;
 mod fields;
 
-pub use bridge::TsharkBridge;
+pub use bridge::{TsharkBridge, TsharkBtAttRow, TsharkBtObexRow, escape_uat_value};
 pub use fields::{FIELD_FALLBACKS, FieldMap};
 
 /// Errors produced by tshark discovery and execution.
@@ -312,5 +312,87 @@ mod tests {
             "elapsed={:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn bounded_command_reader_kills_output_flooding_process() {
+        use std::time::{Duration, Instant};
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("powershell.exe"));
+            c.args([
+                "-NoProfile",
+                "-Command",
+                "while ($true) { [Console]::Out.WriteLine('x' * 4096) }",
+            ]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("sh"));
+            c.args([
+                "-c",
+                "yes 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'",
+            ]);
+            c
+        };
+        let start = Instant::now();
+        let res = discovery::run_command_with_limits(
+            &mut cmd,
+            Some(Duration::from_secs(10)),
+            "flood-test",
+            64 * 1024,
+            64 * 1024,
+        );
+        let err = match res {
+            Ok(_) => panic!("flooding process should exceed output limit"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("输出超过上限"), "err={err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "elapsed={:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn escapes_uat_backslashes_and_quotes() {
+        assert_eq!(
+            escape_uat_value(r#"abc"de\fg:MySSID"#),
+            r#"abc\"de\\fg:MySSID"#
+        );
+    }
+
+    #[test]
+    fn line_limited_command_stops_before_byte_limit() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("cmd"));
+            c.args(["/C", "for /L %i in (1,1,500) do @echo line-%i-payload-xyz"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = discovery::new_command(std::path::Path::new("sh"));
+            c.args([
+                "-c",
+                "i=1; while [ $i -le 500 ]; do echo line-$i-payload-xyz; i=$((i+1)); done",
+            ]);
+            c
+        };
+        let (out, trunc) = discovery::run_command_with_line_limit(
+            &mut cmd,
+            Some(std::time::Duration::from_secs(5)),
+            "line_limit_test",
+            Some(5),
+            discovery::MAX_STDOUT_BYTES,
+            discovery::MAX_STDERR_BYTES,
+        )
+        .expect("line limit should succeed");
+        assert!(trunc);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 5, "stdout={text:?}");
     }
 }

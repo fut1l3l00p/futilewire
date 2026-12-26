@@ -30,6 +30,40 @@ pub mod proto {
     pub const BLUETOOTH: u16 = 1 << 15;
 }
 
+/// Standard libpcap / tcpdump.org LINKTYPE constants used across core parsers.
+pub mod linktype {
+    /// Standard raw IP (no link-layer header).
+    pub const RAW_IP: u16 = 101;
+    /// Standard raw IPv4 (no link-layer header).
+    pub const IPV4: u16 = 228;
+    /// Standard raw IPv6 (no link-layer header).
+    pub const IPV6: u16 = 229;
+    pub const IEEE802_11: u16 = 105;
+    pub const IEEE802_11_RADIOTAP: u16 = 127;
+    /// Unencapsulated H4 Bluetooth HCI UART (no 4-byte direction pseudo-header).
+    pub const BLUETOOTH_HCI_H4: u16 = 187;
+    /// H4 Bluetooth HCI UART with 4-byte big-endian direction pseudo-header.
+    pub const BLUETOOTH_HCI_H4_WITH_PHDR: u16 = 201;
+    /// Bluetooth Low Energy Link Layer (without pseudo-header).
+    pub const BLUETOOTH_LE_LL: u16 = 251;
+    /// Bluetooth Linux Monitor (4-byte big-endian adapter_id + opcode header).
+    pub const BLUETOOTH_LINUX_MONITOR: u16 = 254;
+
+    pub fn is_bluetooth(lt: u16) -> bool {
+        matches!(
+            lt,
+            BLUETOOTH_HCI_H4
+                | BLUETOOTH_HCI_H4_WITH_PHDR
+                | BLUETOOTH_LE_LL
+                | BLUETOOTH_LINUX_MONITOR
+        )
+    }
+
+    pub fn is_wireless_80211(lt: u16) -> bool {
+        matches!(lt, IEEE802_11 | IEEE802_11_RADIOTAP)
+    }
+}
+
 /// Sentinel used in [`PacketRecord::stream_id`] when a packet belongs to no stream.
 pub const NO_STREAM: u32 = u32::MAX;
 
@@ -82,6 +116,12 @@ pub struct CaptureStats {
     pub frag_cache_dropped: u64,
     #[serde(default)]
     pub non_stream_endpoints_dropped: u64,
+    #[serde(default)]
+    pub streams_dropped: u64,
+    #[serde(default)]
+    pub meta_dropped: u64,
+    #[serde(default)]
+    pub unsupported_linktype_count: u64,
     pub dsb_count: u64,
     pub has_wireless: bool,
     pub has_bluetooth: bool,
@@ -223,6 +263,10 @@ pub struct CaptureIndex {
     pub non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
     /// Compact 1-byte-per-packet TCP flags cache for zero-I/O filtering (N-15b).
     pub tcp_flags_per_pkt: Vec<u8>,
+    /// Original btsnoop datalink type (1001/1002/2001) when `format == CaptureFormat::Btsnoop`.
+    pub btsnoop_datalink: u32,
+    /// Per-packet btsnoop record flags (empty for non-btsnoop captures).
+    pub btsnoop_flags: Vec<u32>,
     pub max_global_bytes: usize,
 }
 
@@ -258,7 +302,8 @@ impl CaptureIndex {
             .get(index)
             .ok_or(CoreError::OutOfBounds(index))?;
         let raw = self.read_packet_bytes(index)?;
-        let mut parsed = protocols::parse_packet(&raw, rec.link_type);
+        let raw_for_parse = self.normalize_btsnoop_bytes(index, &rec, &raw);
+        let mut parsed = protocols::parse_packet(raw_for_parse.as_ref(), rec.link_type);
         let mut reassembled_layers = Vec::new();
         if let Some((proto_num, full)) = self.reassembled_frags.get(&(index as u32)) {
             let original_layer_count = parsed.layers.len();
@@ -281,7 +326,25 @@ impl CaptureIndex {
             ),
         ];
         if rec.stream_id != NO_STREAM {
-            frame_fields.push(("tcp/udp.stream".to_string(), rec.stream_id.to_string()));
+            if let Some(s) = self
+                .streams
+                .get(rec.stream_id as usize)
+                .filter(|s| s.id == rec.stream_id)
+                .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))
+            {
+                let key = match s.proto {
+                    TransportProto::Tcp => "tcp.stream",
+                    TransportProto::Udp => "udp.stream",
+                    _ => "stream.id",
+                };
+                frame_fields.push((key.to_string(), s.proto_stream_ord.to_string()));
+            } else {
+                frame_fields.push(("stream.id".to_string(), rec.stream_id.to_string()));
+            }
+            frame_fields.push((
+                "futilewire.stream_id".to_string(),
+                rec.stream_id.to_string(),
+            ));
         }
         layers.push(PacketLayer {
             name: "Frame".to_string(),
@@ -334,7 +397,9 @@ impl CaptureIndex {
                         continue;
                     };
                     let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
+                    let mut parsed =
+                        protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
                     if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
                         protocols::reparse_reassembled(&mut parsed, *proto_num, full);
                     }
@@ -373,7 +438,9 @@ impl CaptureIndex {
                         continue;
                     };
                     let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let mut parsed = protocols::parse_packet(&bytes, rec.link_type);
+                    let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
+                    let mut parsed =
+                        protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
                     if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
                         protocols::reparse_reassembled(&mut parsed, *proto_num, full);
                     }
@@ -468,6 +535,14 @@ impl CaptureIndex {
             .filter(|s| s.id == stream_id)
             .or_else(|| self.streams.iter().find(|s| s.id == stream_id))
             .map(|s| s.proto_stream_ord)
+    }
+
+    /// Resolve a global `stream_id` from a transport protocol and per-protocol ordinal.
+    pub fn stream_id_for_proto_ord(&self, proto: TransportProto, ord: u32) -> Option<u32> {
+        self.streams
+            .iter()
+            .find(|s| s.proto == proto && s.proto_stream_ord == ord)
+            .map(|s| s.id)
     }
 
     /// Format an `(ip, port)` endpoint using bracketed `[ipv6]:port` notation for IPv6.
@@ -591,6 +666,47 @@ impl CaptureIndex {
         if is_b2a { (b, a) } else { (a, b) }
     }
 
+    pub(crate) fn normalize_btsnoop_bytes<'a>(
+        &self,
+        index: usize,
+        rec: &PacketRecord,
+        raw: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if self.format != CaptureFormat::Btsnoop {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        if matches!(self.btsnoop_datalink, 1001 | 1002 | 2001)
+            && let Some(&flags) = self.btsnoop_flags.get(index)
+        {
+            return protocols::normalize_btsnoop_record(self.btsnoop_datalink, flags, raw);
+        }
+        // Fallback for manually constructed btsnoop indices without cached metadata.
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if rec.file_offset < 24 {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return std::borrow::Cow::Borrowed(raw);
+        };
+        let mut header = [0u8; 16];
+        if f.read_exact(&mut header).is_err() || &header[..8] != b"btsnoop\0" {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let datalink = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
+        if !matches!(datalink, 1001 | 2001) {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        if f.seek(SeekFrom::Start(rec.file_offset - 24)).is_err() {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let mut rh = [0u8; 24];
+        if f.read_exact(&mut rh).is_err() {
+            return std::borrow::Cow::Borrowed(raw);
+        }
+        let flags = u32::from_be_bytes([rh[8], rh[9], rh[10], rh[11]]);
+        protocols::normalize_btsnoop_record(datalink, flags, raw)
+    }
+
     /// Extract `(source, destination)` endpoint addresses for a packet.
     pub fn packet_endpoints(&self, index: usize) -> (String, String) {
         let Some(rec) = self.packets.get(index) else {
@@ -599,12 +715,37 @@ impl CaptureIndex {
         let Ok(raw) = self.read_packet_bytes(index) else {
             return (String::new(), String::new());
         };
-        let parsed = protocols::parse_packet(&raw, rec.link_type);
+        let normalized = self.normalize_btsnoop_bytes(index, rec, &raw);
+        let parsed = protocols::parse_packet(normalized.as_ref(), rec.link_type);
         match (parsed.src_ip, parsed.dst_ip) {
             (Some(src), Some(dst)) => (src.to_string(), dst.to_string()),
             _ => (String::new(), String::new()),
         }
     }
+}
+
+/// Strip/escape C0 and C1 control characters for safe terminal or GUI text display.
+/// Preserves `\n` and `\t` when `allow_multiline` is true.
+pub fn sanitize_terminal_text(s: &str, allow_multiline: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let code = ch as u32;
+        if (allow_multiline && (ch == '\n' || ch == '\t'))
+            || (code >= 0x20 && code != 0x7f && !(0x80..=0x9f).contains(&code))
+        {
+            out.push(ch);
+        } else if ch == '\r' && allow_multiline {
+            continue;
+        } else {
+            out.push_str(&format!("\\x{code:02x}"));
+        }
+    }
+    out
+}
+
+/// Sanitize untrusted packet text for single-line CLI or GUI display.
+pub fn sanitize_terminal_inline(s: &str) -> String {
+    sanitize_terminal_text(s, false)
 }
 
 fn packet_is_b2a(summary: &StreamSummary, parsed: &protocols::ParsedPacket) -> bool {

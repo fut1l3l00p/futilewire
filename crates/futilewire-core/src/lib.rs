@@ -1,5 +1,6 @@
 //! Headless pure-Rust offline packet indexing, reassembly, and filtering core.
 
+pub mod bluetooth;
 pub mod ctf;
 pub mod decode;
 pub mod error;
@@ -14,8 +15,16 @@ pub mod reassembly;
 pub mod search;
 pub mod web_audit;
 pub mod webshell;
+pub mod wifi;
 pub mod yara_scan;
 
+pub use bluetooth::{
+    BtAdvReport, BtAttHandleSummary, BtDevice, BtHidReport, BtObexFile, BtReport, BtRfcommChannel,
+    MAX_BT_ADV_REPORTS, MAX_BT_ATT_HANDLES, MAX_BT_ATT_STREAM_BYTES, MAX_BT_DEVICES,
+    MAX_BT_HID_REPORTS, MAX_BT_L2CAP_REASM_BYTES, MAX_BT_OBEX_FILE_BYTES, MAX_BT_OBEX_FILES,
+    MAX_BT_OBEX_GLOBAL_BYTES, MAX_BT_RFCOMM_CHANNELS, MAX_BT_RFCOMM_STREAM_BYTES,
+    analyze_bluetooth, analyze_bluetooth_cancellable, analyze_bluetooth_with_budget,
+};
 pub use ctf::{
     DnsCovertChannel, IcmpCovertResult, MAX_DNS_CONCAT_BYTES, MAX_DNS_ENTRIES,
     MAX_ICMP_CONCAT_BYTES, MAX_ICMP_SAMPLE_BYTES, MAX_ICMP_SAMPLES, MAX_USB_ENDPOINTS,
@@ -33,14 +42,18 @@ pub use decode::{
 };
 pub use error::{CoreError, FilterError};
 pub use extract::{
-    ArtifactRisk, ArtifactSource, ExtractedArtifact, carve_polyglot_children,
-    carve_polyglot_children_with_base_id, default_quarantine_dir, export_artifact,
-    extract_artifacts, is_dangerous_extension, shannon_entropy, write_quarantined_artifact,
+    ArtifactRisk, ArtifactSource, ExtractDiagnostics, ExtractedArtifact, MAX_CARVED_GLOBAL_BYTES,
+    MAX_EXTRACTED_ARTIFACTS, build_obex_artifact, carve_polyglot_children,
+    carve_polyglot_children_with_base_id, carve_polyglot_children_with_budget,
+    default_quarantine_dir, export_artifact, export_artifact_checked, extract_artifacts,
+    extract_artifacts_cancellable, is_dangerous_extension, shannon_entropy,
+    try_is_inside_capture_tree, try_is_same_or_inside_dir, write_quarantined_artifact,
 };
 pub use filter::filter_packets;
 pub use http::{
     HttpPathNode, HttpTransaction, MultipartFile, build_http_path_tree, decode_chunked,
     decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
+    extract_http_transactions_budgeted_cancellable,
 };
 pub use intel::{
     AlertBreakdown, BEACON_FILTER_LEN, BEACON_PACKET_MIN_SAMPLES, BEACON_STREAM_MIN_SAMPLES,
@@ -55,10 +68,11 @@ pub use intel::{
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
     PacketDetail, PacketLayer, PacketMeta, PacketRecord, ReassemblyConfig, StreamPayload,
-    StreamSegment, StreamSummary, TransportProto, proto,
+    StreamSegment, StreamSummary, TransportProto, linktype, proto, sanitize_terminal_inline,
+    sanitize_terminal_text,
 };
 pub use protocols::{ParsedPacket, parse_packet};
-pub use reader::index_capture;
+pub use reader::{index_capture, index_capture_cancellable};
 pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStreamAssembler};
 pub use search::{
     ClueHit, ClueKind, find_default_clues, find_default_clues_cancellable, search_clues,
@@ -74,6 +88,12 @@ pub use webshell::{
     TunnelKind, WebshellConfidence, WebshellFamily, WebshellFinding, WebshellKeyConfig,
     analyze_proxy_tunnels, analyze_proxy_tunnels_cancellable, analyze_webshells,
     analyze_webshells_cancellable,
+};
+pub use wifi::{
+    DeauthEvent, Hc22000Entry, Hc22000Kind, MAX_HC22000_LINES, MAX_WIFI_APS, MAX_WIFI_CLIENTS,
+    MAX_WIFI_DEAUTH_ENTRIES, MAX_WIFI_HANDSHAKES, MAX_WIFI_PMKIDS, RadiotapMeta, RogueApAlert,
+    WifiAp, WifiClient, WifiEncryption, WifiReport, analyze_wifi, analyze_wifi_cancellable,
+    parse_radiotap_meta, render_hc22000,
 };
 pub use yara_scan::{
     CompiledYaraRules, DEFAULT_YARA_RULES, MAX_YARA_RULE_BYTES, YaraMatch, compile_yara_rules,

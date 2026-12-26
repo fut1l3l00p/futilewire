@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::CoreError;
 use crate::model::{
@@ -62,19 +63,15 @@ impl TrackingFile {
     }
 
     fn discard(&mut self, n: u64) -> io::Result<u64> {
-        let mut left = n.min(self.remaining());
-        let mut scratch = [0u8; 8192];
-        let mut done = 0u64;
-        while left > 0 {
-            let chunk = left.min(scratch.len() as u64) as usize;
-            let got = self.read_full(&mut scratch[..chunk])?;
-            if got == 0 {
-                break;
-            }
-            done += got as u64;
-            left -= got as u64;
+        let skip = n.min(self.remaining());
+        if skip == 0 {
+            return Ok(0);
         }
-        Ok(done)
+        let target = self.pos.saturating_add(skip);
+        let new_pos = self.file.seek(SeekFrom::Start(target))?;
+        let actual = new_pos.saturating_sub(self.pos);
+        self.pos = new_pos;
+        Ok(actual)
     }
 }
 
@@ -143,6 +140,9 @@ impl FlowKey {
     }
 }
 
+const MAX_INDEX_STREAMS: usize = 500_000;
+const MAX_INDEX_META_ENTRIES: usize = 500_000;
+
 struct FlowState {
     stream_id: u32,
     seen_fin_or_rst: bool,
@@ -150,10 +150,11 @@ struct FlowState {
     seen_non_syn: bool,
 }
 
-struct IndexBuilder<F> {
+struct IndexBuilder<'a, F> {
     config: ReassemblyConfig,
     file_size: u64,
     on_progress: F,
+    cancel: Option<&'a AtomicBool>,
     packets: Vec<PacketRecord>,
     dir_b2a: Vec<u8>,
     ts_missing: Vec<u8>,
@@ -173,14 +174,24 @@ struct IndexBuilder<F> {
     frag_cache_bytes: usize,
     non_stream_endpoints: HashMap<u32, (IpAddr, IpAddr)>,
     tcp_flags_per_pkt: Vec<u8>,
+    meta_bytes: usize,
+    btsnoop_datalink: u32,
+    btsnoop_flags: Vec<u32>,
+    cancel_tick: u32,
 }
 
-impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
-    fn new(config: &ReassemblyConfig, file_size: u64, on_progress: F) -> Self {
+impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
+    fn new(
+        config: &ReassemblyConfig,
+        file_size: u64,
+        on_progress: F,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
         Self {
             config: config.clone(),
             file_size,
             on_progress,
+            cancel,
             packets: Vec::new(),
             dir_b2a: Vec::new(),
             ts_missing: Vec::new(),
@@ -203,7 +214,17 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             frag_cache_bytes: 0,
             non_stream_endpoints: HashMap::new(),
             tcp_flags_per_pkt: Vec::new(),
+            meta_bytes: 0,
+            btsnoop_datalink: 0,
+            btsnoop_flags: Vec::new(),
+            cancel_tick: 0,
         }
+    }
+
+    fn is_cancelled(&mut self) -> bool {
+        let tick = self.cancel_tick;
+        self.cancel_tick = tick.wrapping_add(1);
+        (tick & 63) == 0 && self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
     fn emit_progress(&mut self, bytes_read: u64) {
@@ -235,7 +256,6 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             }
             self.min_ts_us = Some(self.min_ts_us.map_or(ts, |v| v.min(ts)));
             self.max_ts_us = Some(self.max_ts_us.map_or(ts, |v| v.max(ts)));
-            self.fragments.expire(ts);
         }
 
         let mut parsed = protocols::parse_packet(bytes, link_type);
@@ -312,43 +332,48 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                         || (state.initial_syn_seq.is_none() && state.seen_non_syn))
             });
             let id = if should_split || !self.flows.contains_key(&key) {
-                let id = self.streams.len() as u32;
-                let proto_stream_ord = if is_tcp {
-                    let ord = self.next_tcp_ord;
-                    self.next_tcp_ord = self.next_tcp_ord.saturating_add(1);
-                    ord
+                if self.streams.len() >= MAX_INDEX_STREAMS {
+                    self.stats.streams_dropped = self.stats.streams_dropped.saturating_add(1);
+                    u32::MAX
                 } else {
-                    let ord = self.next_udp_ord;
-                    self.next_udp_ord = self.next_udp_ord.saturating_add(1);
-                    ord
-                };
-                self.streams.push(StreamSummary {
-                    id,
-                    proto_stream_ord,
-                    proto: transport_kind.unwrap_or(TransportProto::Other(proto_num)),
-                    src_ip,
-                    dst_ip,
-                    src_port: sp,
-                    dst_port: dp,
-                    packet_count: 0,
-                    bytes_a2b: 0,
-                    bytes_b2a: 0,
-                    first_pkt: packet_index as u32,
-                    last_pkt: packet_index as u32,
-                    truncated: false,
-                    app_proto: None,
-                });
-                self.stream_packets.push(Vec::new());
-                self.flows.insert(
-                    key,
-                    FlowState {
-                        stream_id: id,
-                        seen_fin_or_rst: false,
-                        initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
-                        seen_non_syn: is_tcp && !is_pure_syn,
-                    },
-                );
-                id
+                    let id = self.streams.len() as u32;
+                    let proto_stream_ord = if is_tcp {
+                        let ord = self.next_tcp_ord;
+                        self.next_tcp_ord = self.next_tcp_ord.saturating_add(1);
+                        ord
+                    } else {
+                        let ord = self.next_udp_ord;
+                        self.next_udp_ord = self.next_udp_ord.saturating_add(1);
+                        ord
+                    };
+                    self.streams.push(StreamSummary {
+                        id,
+                        proto_stream_ord,
+                        proto: transport_kind.unwrap_or(TransportProto::Other(proto_num)),
+                        src_ip,
+                        dst_ip,
+                        src_port: sp,
+                        dst_port: dp,
+                        packet_count: 0,
+                        bytes_a2b: 0,
+                        bytes_b2a: 0,
+                        first_pkt: packet_index as u32,
+                        last_pkt: packet_index as u32,
+                        truncated: false,
+                        app_proto: None,
+                    });
+                    self.stream_packets.push(Vec::new());
+                    self.flows.insert(
+                        key,
+                        FlowState {
+                            stream_id: id,
+                            seen_fin_or_rst: false,
+                            initial_syn_seq: if is_pure_syn { Some(tcp_seq) } else { None },
+                            seen_non_syn: is_tcp && !is_pure_syn,
+                        },
+                    );
+                    id
+                }
             } else {
                 let state = self
                     .flows
@@ -363,34 +388,36 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
                 }
                 state.stream_id
             };
-            if is_tcp
-                && (tcp_flags & 0x01 != 0 || tcp_flags & 0x04 != 0)
-                && let Some(state) = self.flows.get_mut(&key)
-            {
-                state.seen_fin_or_rst = true;
-            }
-            stream_id = id;
-            if let Some(list) = self.stream_packets.get_mut(id as usize) {
-                list.push(packet_index as u32);
-            }
-            let summary = &mut self.streams[id as usize];
-            is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
-            let payload_len = parsed.l4_payload_len as u64;
-            summary.packet_count = summary.packet_count.saturating_add(1);
-            summary.last_pkt = packet_index as u32;
-            if is_b2a {
-                summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
-            } else {
-                summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
-            }
-            if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
-                summary.truncated = true;
-            }
-            if caplen < origlen {
-                summary.truncated = true;
-            }
-            if summary.app_proto.is_none() {
-                summary.app_proto = app_proto_name(flags);
+            if id != NO_STREAM {
+                if is_tcp
+                    && (tcp_flags & 0x01 != 0 || tcp_flags & 0x04 != 0)
+                    && let Some(state) = self.flows.get_mut(&key)
+                {
+                    state.seen_fin_or_rst = true;
+                }
+                stream_id = id;
+                if let Some(list) = self.stream_packets.get_mut(id as usize) {
+                    list.push(packet_index as u32);
+                }
+                let summary = &mut self.streams[id as usize];
+                is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
+                let payload_len = parsed.l4_payload_len as u64;
+                summary.packet_count = summary.packet_count.saturating_add(1);
+                summary.last_pkt = packet_index as u32;
+                if is_b2a {
+                    summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
+                } else {
+                    summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
+                }
+                if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
+                    summary.truncated = true;
+                }
+                if caplen < origlen {
+                    summary.truncated = true;
+                }
+                if summary.app_proto.is_none() {
+                    summary.app_proto = app_proto_name(flags);
+                }
             }
         }
 
@@ -412,6 +439,10 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
 
         if flags & proto::MALFORMED != 0 {
             self.stats.malformed_count = self.stats.malformed_count.saturating_add(1);
+            if parsed.summary.starts_with("Unsupported link type ") {
+                self.stats.unsupported_linktype_count =
+                    self.stats.unsupported_linktype_count.saturating_add(1);
+            }
         }
         if flags & proto::TRUNCATED != 0 {
             self.stats.truncated_count = self.stats.truncated_count.saturating_add(1);
@@ -428,24 +459,40 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
 
         let app_flags = proto::HTTP | proto::DNS | proto::TLS | proto::FTP | proto::SMTP;
         if flags & app_flags != 0 {
+            let max_meta_bytes = (self.config.max_global_bytes / 4).min(128 * 1024 * 1024);
             let summary = if parsed.summary.is_empty() {
                 "Application packet".to_string()
             } else {
                 parsed.summary.clone()
             };
-            let meta = PacketMeta {
-                summary,
-                http_method: parsed.http_method.clone(),
-                http_uri: parsed.http_uri.clone(),
-                http_host: parsed.http_host.clone(),
-                http_status: parsed.http_status,
-                dns_qname: parsed.dns_qname.clone(),
-                tls_sni: parsed.tls_sni.clone(),
-                tls_alpn: parsed.tls_alpn.clone(),
-                tcp_flags: parsed.tcp_flags,
-                is_b2a,
-            };
-            self.meta.insert(packet_index as u32, meta);
+            let est_bytes = std::mem::size_of::<PacketMeta>()
+                .saturating_add(summary.len())
+                .saturating_add(parsed.http_method.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.http_uri.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.http_host.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.dns_qname.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.tls_sni.as_ref().map_or(0, String::len))
+                .saturating_add(parsed.tls_alpn.as_ref().map_or(0, String::len));
+            if self.meta.len() >= MAX_INDEX_META_ENTRIES
+                || self.meta_bytes.saturating_add(est_bytes) > max_meta_bytes
+            {
+                self.stats.meta_dropped = self.stats.meta_dropped.saturating_add(1);
+            } else {
+                self.meta_bytes = self.meta_bytes.saturating_add(est_bytes);
+                let meta = PacketMeta {
+                    summary,
+                    http_method: parsed.http_method.clone(),
+                    http_uri: parsed.http_uri.clone(),
+                    http_host: parsed.http_host.clone(),
+                    http_status: parsed.http_status,
+                    dns_qname: parsed.dns_qname.clone(),
+                    tls_sni: parsed.tls_sni.clone(),
+                    tls_alpn: parsed.tls_alpn.clone(),
+                    tcp_flags: parsed.tcp_flags,
+                    is_b2a,
+                };
+                self.meta.insert(packet_index as u32, meta);
+            }
         }
 
         let ts_rel_us = match ts_us {
@@ -510,6 +557,8 @@ impl<F: FnMut(IndexProgress)> IndexBuilder<F> {
             reassembled_frags: self.reassembled_frags,
             non_stream_endpoints: self.non_stream_endpoints,
             tcp_flags_per_pkt: self.tcp_flags_per_pkt,
+            btsnoop_datalink: self.btsnoop_datalink,
+            btsnoop_flags: self.btsnoop_flags,
             max_global_bytes,
         }
     }
@@ -535,11 +584,27 @@ fn app_proto_name(flags: u16) -> Option<String> {
 pub fn index_capture<F>(
     path: &Path,
     config: &ReassemblyConfig,
+    on_progress: F,
+) -> Result<CaptureIndex, CoreError>
+where
+    F: FnMut(IndexProgress),
+{
+    index_capture_cancellable(path, config, None, on_progress)
+}
+
+/// Cancellable variant of [`index_capture`].
+pub fn index_capture_cancellable<F>(
+    path: &Path,
+    config: &ReassemblyConfig,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<CaptureIndex, CoreError>
 where
     F: FnMut(IndexProgress),
 {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(CoreError::Malformed("已取消索引".to_string()));
+    }
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
     let mut head = [0u8; 16];
@@ -552,7 +617,7 @@ where
     };
     file.seek(SeekFrom::Start(0))?;
     let mut tf = TrackingFile::new(file, file_size);
-    let mut builder = IndexBuilder::new(config, file_size, &mut on_progress);
+    let mut builder = IndexBuilder::new(config, file_size, &mut on_progress, cancel);
 
     let format;
     if head_len >= 4 && head[..4] == PCAP_MAGIC_LE_US {
@@ -585,7 +650,7 @@ where
 
 fn parse_pcap<F: FnMut(IndexProgress)>(
     tf: &mut TrackingFile,
-    builder: &mut IndexBuilder<F>,
+    builder: &mut IndexBuilder<'_, F>,
     le: bool,
     nanos: bool,
 ) -> Result<(), CoreError> {
@@ -598,6 +663,9 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
     let link_type = (link_type_raw & 0x0fff_ffff).min(u16::MAX as u32) as u16;
 
     loop {
+        if builder.is_cancelled() {
+            return Err(CoreError::Malformed("已取消索引".to_string()));
+        }
         if tf.remaining() == 0 {
             break;
         }
@@ -730,13 +798,16 @@ fn parse_pcapng_iface(body: &[u8], le: bool) -> Option<PcapNgInterface> {
 
 fn parse_pcapng<F: FnMut(IndexProgress)>(
     tf: &mut TrackingFile,
-    builder: &mut IndexBuilder<F>,
+    builder: &mut IndexBuilder<'_, F>,
 ) -> Result<(), CoreError> {
     let mut le = true;
     let mut saw_shb = false;
     let mut interfaces: Vec<PcapNgInterface> = Vec::new();
 
     loop {
+        if builder.is_cancelled() {
+            return Err(CoreError::Malformed("已取消索引".to_string()));
+        }
         if tf.remaining() == 0 {
             break;
         }
@@ -941,6 +1012,8 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                 }
             }
             10 => {
+                const MAX_DSB_COUNT: usize = 256;
+                const MAX_DSB_TOTAL_BYTES: usize = 16 * 1024 * 1024;
                 if let Some(body) = body {
                     if body.len() < 8 {
                         builder.stats.malformed_count =
@@ -956,6 +1029,14 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
                     }
+                    let used_bytes: usize = builder.secrets.iter().map(|s| s.data.len()).sum();
+                    if builder.secrets.len() >= MAX_DSB_COUNT
+                        || used_bytes.saturating_add(secret_len) > MAX_DSB_TOTAL_BYTES
+                    {
+                        builder.stats.truncated_count =
+                            builder.stats.truncated_count.saturating_add(1);
+                        continue;
+                    }
                     let data = body[8..8 + secret_len].to_vec();
                     builder.secrets.push(DecryptionSecret { secret_type, data });
                 }
@@ -968,7 +1049,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
 
 fn parse_btsnoop<F: FnMut(IndexProgress)>(
     tf: &mut TrackingFile,
-    builder: &mut IndexBuilder<F>,
+    builder: &mut IndexBuilder<'_, F>,
 ) -> Result<(), CoreError> {
     let mut header = [0u8; 16];
     let got = tf.read_full(&mut header)?;
@@ -982,17 +1063,37 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             "btsnoop magic 不匹配".to_string(),
         ));
     }
-    let _version = read_u32(&header, 8, false);
+    let version = read_u32(&header, 8, false);
+    if version != 1 {
+        return Err(CoreError::UnsupportedFormat(format!(
+            "不支持的 btsnoop 版本：{version}（仅支持 v1）"
+        )));
+    }
     let datalink = read_u32(&header, 12, false);
-    // Map btsnoop datalink types to capture link types.
+    // Map btsnoop datalink types strictly to standard libpcap LINKTYPE constants.
+    // btsnoop stores direction in record flags, not inside the packet bytes.
     let link_type = match datalink {
-        1001 | 1002 => 201u16, // H1/H4 HCI UART (unencapsulated / H4)
-        1003 => 195u16,
-        1004 => 200u16,
-        _ => 201u16,
+        1001 => crate::model::linktype::BLUETOOTH_HCI_H4, // H1 un-encapsulated HCI (type reconstructed from flags)
+        1002 => crate::model::linktype::BLUETOOTH_HCI_H4, // H4 HCI UART
+        2001 => crate::model::linktype::BLUETOOTH_LINUX_MONITOR, // Linux Monitor
+        1003 | 1004 => {
+            return Err(CoreError::UnsupportedFormat(format!(
+                "暂不支持 btsnoop datalink {datalink}（BCSP / H5）"
+            )));
+        }
+        other => {
+            return Err(CoreError::UnsupportedFormat(format!(
+                "不支持的 btsnoop datalink 类型：{other}"
+            )));
+        }
     };
 
+    builder.btsnoop_datalink = datalink;
+
     loop {
+        if builder.is_cancelled() {
+            return Err(CoreError::Malformed("已取消索引".to_string()));
+        }
         if tf.remaining() == 0 {
             break;
         }
@@ -1028,8 +1129,10 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
         }
         let ts_us = ts_raw.saturating_sub(BTSNOOP_EPOCH_DELTA);
         let bytes_read = tf.pos;
+        builder.btsnoop_flags.push(flags);
+        let normalized = protocols::normalize_btsnoop_record(datalink, flags, &data);
         builder.process_packet(
-            &data,
+            normalized.as_ref(),
             link_type,
             caplen,
             origlen,
@@ -1821,7 +1924,7 @@ mod tests {
         assert_eq!(index.packets[1].ts_rel_us, 1_000_000);
         assert_eq!(index.stats.duration_ms, 1_000);
         assert!(index.stats.has_bluetooth);
-        assert_eq!(index.packets[0].link_type, 201);
+        assert_eq!(index.packets[0].link_type, 187);
         assert!(index.packets[0].proto_flags & proto::BLUETOOTH != 0);
         assert_eq!(index.read_packet_bytes(0).unwrap(), payload1);
         assert_eq!(index.read_packet_bytes(1).unwrap(), payload2);
