@@ -34,6 +34,7 @@ cargo build --release --workspace
 
 # 可选：启用 YARA-X 静态规则扫描（yara-x 1.25.0，零 protoc）
 cargo build --release -p futilewire-cli --features yara
+cargo build --release -p futilewire-gui --features yara
 
 # 运行单元测试与回归测试
 cargo test --workspace
@@ -51,7 +52,7 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe decode [input] [--chain url,b64,gzip] [--auto] [--max-depth 8] [--max-ratio 100] [--json]
 .\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 200] [--json]
 .\target\release\futilewire-cli.exe ctf <path-to-capture.pcap> --mode sqli|icmp|dns|usb [--full] [-o <out-bin> [--index N]] [--json]
-.\target\release\futilewire-cli.exe webshell <path-to-capture.pcap> [--key <pass-or-hex>]... [--no-defaults] [--tunnels-only] [--limit 200] [--json]
+.\target\release\futilewire-cli.exe webshell <path-to-capture.pcap> [--key <pass-or-hex>]... [--key-file <dict>] [--auto-keys] [--no-defaults] [--tunnels-only] [--limit 200] [--json]
 .\target\release\futilewire-cli.exe intel <path-to-capture.pcap> [--beacons-only] [--limit 50] [--json]
 .\target\release\futilewire-cli.exe wireless <path-to-capture.pcap> [--mode wifi|bt|all] [--export-hc22000 <out>] [--extract-obex <dir>] [--preserve-name] [--wpa-pwd <pass[:ssid]>]... [--decrypted-out <pcap>] [--tshark-enrich] [--json]
 .\target\release\futilewire-cli.exe tls <path-to-capture.pcapng> [--keylog <path>] [--tshark-decrypt] [--follow-stream <id>] [--limit 100] [--json]
@@ -75,6 +76,11 @@ cargo test --workspace
   - **WiFi 802.11**：Radiotap 元数据与 FCS 剥离、AP / 客户端清单、隐藏 SSID 反推、同名多 BSSID（伪 AP）预警、Deauth/Disassoc 统计、多轮 EAPOL M1–M2 / M2–M3 与 PMKID 纯 Rust `.hc22000` 导出（含全局预算与严格截断校验）、可选 `tshark` `wpa-pwd` 解密回灌主流水线（排他创建、失败自动清理、分离 `origin_capture_path`）；
   - **蓝牙 / BLE / 经典蓝牙**：按 tcpdump.org 标准支持 `linktype` `187`（H4；注意原始 H4 不含方向头，ACL 默认按单向处理，建议优先使用 `201`/`254`/`btsnoop`）/ `201`（H4+4B direction）/ `254`（Linux Monitor），对 `251`（BLE LL）目前仅累计包数并提示未深度解析；校验 `btsnoop` v1 及 `1001`/`1002`/`2001`（拒绝 `1003`/`1004`/未知类型）；支持 LE 广播包解析、有界 L2CAP 分片重组（含 `PB=0b11`）、ATT/GATT Handle 分组汇总、RFCOMM/SPP（含 2B 扩展长度与 TS 27.010 CRC-8 FCS 校验）、OBEX PUT 文件提取（TX/RX 状态分离、64 MiB 单文件 / 128 MiB 全局预算、图种风险初筛与安全隔离导出）及 Classic/BLE HID 报告；
   - **统一契约与前端/CLI**：无线 DTO 与 `wireless --json` 统一为 1-based 帧号；`extract --json` 新增 `exported_path` 与 `skipped_reason`；CLI 新增 `wireless` 子命令与交叉参数约束；GUI 新增 `无线专项` 一级视图（密码框掩码、分号分隔、渲染限流），并支持可取消索引；`cargo test --workspace` 全部通过、`clippy -D warnings` 零警告。
+- **Artifact 内联预览 / Webshell 提密 / GUI YARA / 桌面加固（M3）**：
+  - 工作台「提取文件」新增只读有界内联预览（文本 UTF-8 安全截断与控制字符转义、16 KiB 分页 Hex、受限尺寸/像素 PNG/JPEG/GIF/BMP 图片预览、纯 Rust PE32/PE32+ 节表与香农熵解析）；
+  - `webshell` CLI/GUI 新增有界 `--key-file`（≤2 MiB、≤4096 条、拒绝符号链接）与 `--auto-keys`（从上传包文本提取 ≤256 条候选密钥）；
+  - GUI 新增可选 `--features yara` 接入 `yara-x`（默认关闭，无 `protoc`），后台取消与代际隔离；
+  - 新增防误关确认（后台任务/已打开抓包/临时隔离文件）、退出清理本次临时隔离文件提示、便携模式同级 `data/` 目录识别（拒绝符号链接与抓包目录树）以及 `write_quarantined_artifact` `hard_link` 优先防覆盖加固。
 - **后续版本规划（SemVer `0.X.Y`）**：
   - **`v0.2.x`**：稳定性修补与实机反馈优化；
   - **`v0.3.0`（应急响应核心版）**：TLS `--keylog`/DSB 解密回灌、JA3/JA3S、认证/爆破与横向汇总、L2–L3 内网异常（ARP/DHCP/ICMP）、子 PCAP 导出、证据包固定（HTML/JSON/CSV/MD + `SHA256SUMS.txt`）与 `--redact`、ATT&CK 战术对齐、Artifact 内联预览、Webshell `--key-file`、GUI 接入可选 `yara-x`、防误关确认、便携 `data/`；

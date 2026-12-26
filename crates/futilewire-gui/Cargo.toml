@@ -10,12 +10,17 @@ description = "Desktop egui workbench for futilewire"
 name = "futilewire"
 path = "src/main.rs"
 
+[features]
+default = []
+yara = ["futilewire-core/yara"]
+
 [dependencies]
 futilewire-core.workspace = true
 futilewire-tshark.workspace = true
 eframe.workspace = true
 egui.workspace = true
 egui_extras.workspace = true
+image.workspace = true
 crossbeam-channel.workspace = true
 rfd.workspace = true
 serde.workspace = true

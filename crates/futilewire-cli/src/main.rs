@@ -8,10 +8,11 @@ use futilewire_core::{
     MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary,
     WebshellKeyConfig, WifiReport, YaraMatch, analyze_bluetooth, analyze_dns_covert,
     analyze_icmp_covert, analyze_intel, analyze_proxy_tunnels, analyze_sql_blind,
-    analyze_tls_summary, analyze_usb_hid, analyze_webshells, analyze_wifi, audit_http_transactions,
-    auto_decode, build_storyline, compile_yara_rules, export_artifact, export_evidence_bundle,
-    export_subpcap_by_indices, export_subpcap_by_ranges, extract_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    analyze_tls_summary, analyze_usb_hid, analyze_webshells, analyze_webshells_with_extra_keys,
+    analyze_wifi, audit_http_transactions, auto_decode, build_storyline, compile_yara_rules,
+    export_artifact, export_evidence_bundle, export_subpcap_by_indices, export_subpcap_by_ranges,
+    extract_artifacts, extract_candidate_keys_from_artifacts, extract_http_transactions,
+    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_webshell_key_file,
     load_yara_rules_file, parse_frame_ranges, render_hc22000, render_storyline_markdown,
     run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
@@ -174,6 +175,12 @@ enum Commands {
         /// 自定义密码或 8/16 字节原始 ASCII、16/32-hex 密钥（可重复传入，最多 64 个）
         #[arg(long = "key")]
         keys: Vec<String>,
+        /// 从普通非符号链接字典文件加载额外密钥（<=2 MiB，最多 4096 条，去重）
+        #[arg(long = "key-file")]
+        key_file: Option<PathBuf>,
+        /// 自动从抓包内小型文本/脚本上传包提取候选密钥（最多 256 条）
+        #[arg(long = "auto-keys")]
+        auto_keys: bool,
         /// 禁用内置默认密钥尝试（仅使用 `--key` 指定密钥）
         #[arg(long)]
         no_defaults: bool,
@@ -1214,6 +1221,8 @@ fn run() -> Result<(), String> {
         Commands::Webshell {
             file,
             keys,
+            key_file,
+            auto_keys,
             no_defaults,
             tunnels_only,
             limit,
@@ -1225,9 +1234,28 @@ fn run() -> Result<(), String> {
                     keys.len()
                 );
             }
+            let mut extra_keys = Vec::new();
+            let mut key_file_count = 0usize;
+            if let Some(ref kf) = key_file {
+                let loaded = load_webshell_key_file(kf).map_err(|e| e.to_string())?;
+                key_file_count = loaded.len();
+                extra_keys.extend(loaded);
+            }
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let mut auto_keys_count = 0usize;
+            if auto_keys && !tunnels_only {
+                let artifacts = extract_artifacts(&index, &txns, 32 * 1024 * 1024);
+                let auto_extracted = extract_candidate_keys_from_artifacts(&artifacts);
+                auto_keys_count = auto_extracted.len();
+                extra_keys.extend(auto_extracted);
+            }
+            if key_file_count > 0 || auto_keys_count > 0 {
+                eprintln!(
+                    "已加载额外候选密钥：字典 {key_file_count} 条，上传包提取 {auto_keys_count} 条"
+                );
+            }
             let mut webshells = if tunnels_only {
                 Vec::new()
             } else {
@@ -1236,7 +1264,7 @@ fn run() -> Result<(), String> {
                     try_defaults: !no_defaults,
                     try_xor_fallback: true,
                 };
-                analyze_webshells(&txns, &cfg)
+                analyze_webshells_with_extra_keys(&txns, &cfg, &extra_keys, None)
             };
             let mut tunnels = analyze_proxy_tunnels(&index, &txns);
             let webshells_total = webshells.len();
@@ -1278,6 +1306,8 @@ fn run() -> Result<(), String> {
                     "core_webshells_capped": core_webshells_capped,
                     "core_tunnels_capped": core_tunnels_capped,
                     "core_streams_capped": core_streams_capped,
+                    "key_file_count": key_file_count,
+                    "auto_keys_count": auto_keys_count,
                 });
                 println!(
                     "{}",

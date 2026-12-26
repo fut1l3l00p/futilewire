@@ -26,7 +26,10 @@ pub enum AnalysisAction {
     RescanWebshell {
         keys: Vec<String>,
         try_defaults: bool,
+        extract_artifact_keys: bool,
     },
+    PickWebshellKeyFile,
+    ClearWebshellKeyFile,
     SendToDecode(String),
 }
 
@@ -41,6 +44,7 @@ pub struct AnalysisUiState {
     pub selected_finding_idx: Option<usize>,
     pub webshell_keys_input: String,
     pub webshell_no_defaults: bool,
+    pub webshell_key_file: Option<std::path::PathBuf>,
     pub selected_webshell_idx: Option<usize>,
     pub mouse_zoom: f32,
     pub mouse_only_left_click: bool,
@@ -64,6 +68,7 @@ impl Default for AnalysisUiState {
             selected_finding_idx: None,
             webshell_keys_input: String::new(),
             webshell_no_defaults: false,
+            webshell_key_file: None,
             selected_webshell_idx: None,
             mouse_zoom: 1.0,
             mouse_only_left_click: false,
@@ -81,6 +86,13 @@ impl Default for AnalysisUiState {
 }
 
 impl AnalysisUiState {
+    pub fn reset_for_new_capture(&mut self) {
+        self.reset_caches();
+        self.selected_finding_idx = None;
+        self.selected_webshell_idx = None;
+        self.webshell_key_file = None;
+    }
+
     pub fn reset_caches(&mut self) {
         self.keyboard_preview.clear();
         self.keyboard_preview_src_len = usize::MAX;
@@ -239,20 +251,58 @@ fn show_webshell_tab(
                     .hint_text("逗号分隔：密码 / 8或16B ASCII / 16或32-hex"),
             );
             ui.checkbox(&mut state.webshell_no_defaults, "仅自定义密钥");
+            if ui
+                .add_enabled(!rescanning, egui::Button::new("密钥字典...").small())
+                .clicked()
+            {
+                action = Some(AnalysisAction::PickWebshellKeyFile);
+            }
+            if let Some(ref kf) = state.webshell_key_file {
+                let name = kf
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("keyfile");
+                ui.label(
+                    RichText::new(format!("字典: {name}"))
+                        .size(10.8)
+                        .color(t.primary),
+                );
+                if ui
+                    .add_enabled(!rescanning, egui::Button::new("清除").small())
+                    .clicked()
+                {
+                    action = Some(AnalysisAction::ClearWebshellKeyFile);
+                }
+            }
             if rescanning {
                 ui.spinner();
                 ui.label(RichText::new("解密中...").small().color(t.warn));
-            } else if ui.small_button("重新解密").clicked() {
-                let keys = state
-                    .webshell_keys_input
-                    .split([',', ';', ' '])
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                action = Some(AnalysisAction::RescanWebshell {
-                    keys,
-                    try_defaults: !state.webshell_no_defaults,
-                });
+            } else {
+                let parse_keys = |input: &str| -> Vec<String> {
+                    input
+                        .split([',', ';', ' '])
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
+                if ui.small_button("重新解密").clicked() {
+                    action = Some(AnalysisAction::RescanWebshell {
+                        keys: parse_keys(&state.webshell_keys_input),
+                        try_defaults: !state.webshell_no_defaults,
+                        extract_artifact_keys: false,
+                    });
+                }
+                if ui
+                    .small_button("提取上传包候选密钥并重扫")
+                    .on_hover_text("从已提取的小型文本/脚本上传包中自动提取有限候选密钥（≤256）并重新解密")
+                    .clicked()
+                {
+                    action = Some(AnalysisAction::RescanWebshell {
+                        keys: parse_keys(&state.webshell_keys_input),
+                        try_defaults: !state.webshell_no_defaults,
+                        extract_artifact_keys: true,
+                    });
+                }
             }
             if let Some((msg, is_err)) = status_msg {
                 ui.label(

@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use sm4::Sm4;
 
 use crate::decode::{auto_decode, base64_decode_lenient, url_decode_bytes};
-use crate::extract::shannon_entropy;
+use crate::error::CoreError;
+use crate::extract::{ExtractedArtifact, shannon_entropy};
 use crate::http::HttpTransaction;
 use crate::model::{CaptureIndex, TransportProto};
 
@@ -26,6 +27,16 @@ pub const MAX_WEBSHELL_FINDINGS: usize = 512;
 pub const MAX_WEBSHELL_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES: usize = 4096;
 pub const MAX_WEBSHELL_KEYS: usize = 64;
+/// Hard byte cap for `--key-file` inputs (2 MiB).
+pub const MAX_KEY_FILE_BYTES: usize = 2 * 1024 * 1024;
+/// Hard count cap for keys loaded from `--key-file`.
+pub const MAX_KEY_FILE_KEYS: usize = 4_096;
+/// Hard byte length cap per individual key line.
+pub const MAX_KEY_LEN_BYTES: usize = 128;
+/// Hard cap for candidate keys automatically extracted from upload artifacts.
+pub const MAX_AUTO_CANDIDATE_KEYS: usize = 256;
+const MAX_ARTIFACT_KEY_SCAN_BYTES: usize = 128 * 1024;
+const MAX_ARTIFACT_KEY_SCAN_TOTAL_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TUNNEL_FINDINGS: usize = 256;
 pub const MAX_TUNNEL_STREAMS: usize = 4096;
 const MAX_DECRYPT_CIPHERTEXT_BYTES: usize = 128 * 1024;
@@ -171,7 +182,15 @@ struct DerivedKey {
     bytes8: Option<[u8; 8]>,
 }
 
+#[cfg(test)]
 fn build_candidate_keys(cfg: &WebshellKeyConfig) -> Vec<DerivedKey> {
+    build_candidate_keys_with_extra(cfg, &[])
+}
+
+fn build_candidate_keys_with_extra(
+    cfg: &WebshellKeyConfig,
+    extra_keys: &[String],
+) -> Vec<DerivedKey> {
     let mut out = Vec::new();
     let mut seen16: HashSet<[u8; 16]> = HashSet::new();
     let mut seen8: HashSet<[u8; 8]> = HashSet::new();
@@ -263,12 +282,233 @@ fn build_candidate_keys(cfg: &WebshellKeyConfig) -> Vec<DerivedKey> {
     for k in cfg.keys.iter().take(MAX_WEBSHELL_KEYS) {
         add_user_or_default(k);
     }
+    for k in extra_keys
+        .iter()
+        .take(MAX_KEY_FILE_KEYS + MAX_AUTO_CANDIDATE_KEYS)
+    {
+        if k.len() <= MAX_KEY_LEN_BYTES {
+            add_user_or_default(k);
+        }
+    }
     if cfg.try_defaults {
         // Common defaults: Behinder ("rebeyond" -> e45e329feb5d925b), Godzilla ("key"/"pass").
         for def in ["rebeyond", "pass", "key", "password", "123456", "admin"] {
             add_user_or_default(def);
         }
     }
+    out
+}
+
+/// Load a bounded, deduplicated Webshell key dictionary file.
+///
+/// Validates the target is an existing regular non-symlink file, enforces
+/// [`MAX_KEY_FILE_BYTES`] via a single-handle bounded read (with Unix
+/// `(dev, ino)` verification), trims `\r\n`, skips blank and `#` comment lines,
+/// drops entries exceeding [`MAX_KEY_LEN_BYTES`], and caps total keys at
+/// [`MAX_KEY_FILE_KEYS`]. Never echoes raw file contents in error messages.
+pub fn load_webshell_key_file(path: &std::path::Path) -> Result<Vec<String>, CoreError> {
+    let link_meta = std::fs::symlink_metadata(path)
+        .map_err(|_| CoreError::InvalidArgument(format!("无法访问密钥文件：{}", path.display())))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(CoreError::InvalidArgument(format!(
+            "密钥文件必须是普通非符号链接文件：{}",
+            path.display()
+        )));
+    }
+    if link_meta.len() > MAX_KEY_FILE_BYTES as u64 {
+        return Err(CoreError::InvalidArgument(format!(
+            "密钥文件超过体积上限 {MAX_KEY_FILE_BYTES} B：{}",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| CoreError::InvalidArgument(format!("无法打开密钥文件：{}", path.display())))?;
+    let file_meta = file.metadata().map_err(|_| {
+        CoreError::InvalidArgument(format!("无法读取密钥文件元数据：{}", path.display()))
+    })?;
+    if !file_meta.file_type().is_file() {
+        return Err(CoreError::InvalidArgument(format!(
+            "密钥文件打开后不是普通文件：{}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+            return Err(CoreError::InvalidArgument(format!(
+                "密钥文件在读取期间发生替换：{}",
+                path.display()
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_KEY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| CoreError::InvalidArgument(format!("读取密钥文件失败：{}", path.display())))?;
+    if buf.len() > MAX_KEY_FILE_BYTES {
+        return Err(CoreError::InvalidArgument(format!(
+            "密钥文件读取超出上限 {MAX_KEY_FILE_BYTES} B：{}",
+            path.display()
+        )));
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']).trim();
+        if line.is_empty() || line.starts_with('#') || line.len() > MAX_KEY_LEN_BYTES {
+            continue;
+        }
+        if seen.insert(line.to_string()) {
+            out.push(line.to_string());
+            if out.len() >= MAX_KEY_FILE_KEYS {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn is_candidate_key_artifact(art: &ExtractedArtifact) -> bool {
+    if !art.content_retained || art.data.is_empty() {
+        return false;
+    }
+    let ext = art
+        .filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .or_else(|| (!art.detected_ext.is_empty()).then(|| art.detected_ext.to_ascii_lowercase()))
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "php"
+            | "phtml"
+            | "php5"
+            | "jsp"
+            | "jspx"
+            | "asp"
+            | "aspx"
+            | "ashx"
+            | "txt"
+            | "bin"
+            | "inc"
+            | "cfg"
+            | "conf"
+    ) {
+        return true;
+    }
+    let mime = art.detected_mime.to_ascii_lowercase();
+    mime.starts_with("text/")
+        || mime.contains("php")
+        || mime.contains("json")
+        || mime.contains("xml")
+        || mime.contains("script")
+}
+
+/// Extract bounded, deduplicated candidate Webshell keys from small text/script
+/// extracted artifacts using conservative patterns (PHP superglobal keys,
+/// variable assignments, `md5("...")` literals, and quoted 8–32 char keys).
+///
+/// Strictly capped at [`MAX_AUTO_CANDIDATE_KEYS`] to avoid brute-force blow-up.
+pub fn extract_candidate_keys_from_artifacts(artifacts: &[ExtractedArtifact]) -> Vec<String> {
+    static RE_SUPERGLOBAL: OnceLock<Regex> = OnceLock::new();
+    static RE_ASSIGN: OnceLock<Regex> = OnceLock::new();
+    static RE_MD5_CALL: OnceLock<Regex> = OnceLock::new();
+    static RE_QUOTED_HEX_OR_KEY: OnceLock<Regex> = OnceLock::new();
+
+    let re_sg = RE_SUPERGLOBAL.get_or_init(|| {
+        Regex::new(r#"\$_(?:POST|GET|REQUEST|COOKIE)\s*\[\s*['"]([A-Za-z0-9_]{1,32})['"]\s*\]"#)
+            .expect("valid superglobal regex")
+    });
+    let re_assign = RE_ASSIGN.get_or_init(|| {
+        Regex::new(r#"(?i)(?:\$|\b(?:var|let|const|String)\s+)(?:key|pass|password|pwd|secret|xc|k)\s*=\s*['"]([A-Za-z0-9_!@#$%^&*\-]{4,32})['"]"#)
+            .expect("valid assign regex")
+    });
+    let re_md5 = RE_MD5_CALL.get_or_init(|| {
+        Regex::new(r#"(?i)md5\s*\(\s*['"]([A-Za-z0-9_!@#$%^&*\-]{1,64})['"]\s*\)"#)
+            .expect("valid md5 regex")
+    });
+    let re_quoted = RE_QUOTED_HEX_OR_KEY.get_or_init(|| {
+        Regex::new(r#"['"]([0-9a-fA-F]{16}|[0-9a-fA-F]{32})['"]"#).expect("valid hex key regex")
+    });
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    let mut total_scanned = 0usize;
+
+    let push_key = |raw: &str, seen: &mut HashSet<String>, out: &mut Vec<String>| -> bool {
+        let s = raw.trim();
+        if s.is_empty() || s.len() > MAX_KEY_LEN_BYTES {
+            return out.len() >= MAX_AUTO_CANDIDATE_KEYS;
+        }
+        if seen.insert(s.to_string()) {
+            out.push(s.to_string());
+        }
+        out.len() >= MAX_AUTO_CANDIDATE_KEYS
+    };
+
+    for art in artifacts {
+        if out.len() >= MAX_AUTO_CANDIDATE_KEYS
+            || total_scanned >= MAX_ARTIFACT_KEY_SCAN_TOTAL_BYTES
+        {
+            break;
+        }
+        if !is_candidate_key_artifact(art) {
+            continue;
+        }
+        let budget = MAX_ARTIFACT_KEY_SCAN_TOTAL_BYTES - total_scanned;
+        let take = art.data.len().min(MAX_ARTIFACT_KEY_SCAN_BYTES).min(budget);
+        let slice = &art.data[..take];
+        total_scanned += take;
+
+        // Skip clearly binary content (e.g., PNG/PE stored under .bin)
+        let text = match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(e) if e.valid_up_to() >= 16 => {
+                std::str::from_utf8(&slice[..e.valid_up_to()]).unwrap_or("")
+            }
+            Err(_) => continue,
+        };
+        let mut sample_end = text.len().min(4096);
+        while !text.is_char_boundary(sample_end) {
+            sample_end -= 1;
+        }
+        if !is_mostly_printable_str(&text[..sample_end]) {
+            continue;
+        }
+
+        for cap in re_assign.captures_iter(text) {
+            if let Some(m) = cap.get(1)
+                && push_key(m.as_str(), &mut seen, &mut out)
+            {
+                return out;
+            }
+        }
+        for cap in re_md5.captures_iter(text) {
+            if let Some(m) = cap.get(1)
+                && push_key(m.as_str(), &mut seen, &mut out)
+            {
+                return out;
+            }
+        }
+        for cap in re_quoted.captures_iter(text) {
+            if let Some(m) = cap.get(1)
+                && push_key(m.as_str(), &mut seen, &mut out)
+            {
+                return out;
+            }
+        }
+        for cap in re_sg.captures_iter(text) {
+            if let Some(m) = cap.get(1)
+                && push_key(m.as_str(), &mut seen, &mut out)
+            {
+                return out;
+            }
+        }
+    }
+
     out
 }
 
@@ -861,7 +1101,18 @@ pub fn analyze_webshells_cancellable(
     key_cfg: &WebshellKeyConfig,
     cancel: Option<&AtomicBool>,
 ) -> Vec<WebshellFinding> {
-    let keys = build_candidate_keys(key_cfg);
+    analyze_webshells_with_extra_keys(txns, key_cfg, &[], cancel)
+}
+
+/// Variant of [`analyze_webshells_cancellable`] that also tries bounded extra
+/// candidate keys (e.g., from `--key-file` and uploaded script artifacts).
+pub fn analyze_webshells_with_extra_keys(
+    txns: &[HttpTransaction],
+    key_cfg: &WebshellKeyConfig,
+    extra_keys: &[String],
+    cancel: Option<&AtomicBool>,
+) -> Vec<WebshellFinding> {
+    let keys = build_candidate_keys_with_extra(key_cfg, extra_keys);
     let mut path_post_counts: HashMap<(&str, &str), usize> = HashMap::new();
     for t in txns {
         if t.method.eq_ignore_ascii_case("POST") {
@@ -2705,5 +2956,159 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let tf = analyze_proxy_tunnels(&index, &[chunked_up, search_ref]);
         assert!(tf.is_empty(), "unexpected suo5 FP: {tf:?}");
+    }
+
+    #[test]
+    fn key_file_validation_dedup_caps_and_artifact_candidate_extraction() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fw_ws_m3_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Valid key file: comments, CRLF, blanks, duplicates, overlong line skipped
+        let kf = dir.join("keys.txt");
+        let overlong = "a".repeat(MAX_KEY_LEN_BYTES + 10);
+        let content =
+            format!("# comment line\r\n\r\nalpha\r\nbeta\r\nalpha\r\n{overlong}\r\n  gamma  \r\n");
+        std::fs::write(&kf, content).unwrap();
+        let loaded = load_webshell_key_file(&kf).expect("valid key file");
+        assert_eq!(loaded, vec!["alpha", "beta", "gamma"]);
+
+        // H-02 / N-03: Leading UTF-8 BOM must be stripped before comment/key handling.
+        let bom_comment = dir.join("bom_comment.txt");
+        std::fs::write(&bom_comment, "\u{feff}# leading comment\r\nfirst_key\r\n").unwrap();
+        assert_eq!(
+            load_webshell_key_file(&bom_comment).unwrap(),
+            vec!["first_key"]
+        );
+
+        let bom_key = dir.join("bom_key.txt");
+        std::fs::write(&bom_key, "\u{feff}bom_first\r\nsecond_key\r\n").unwrap();
+        assert_eq!(
+            load_webshell_key_file(&bom_key).unwrap(),
+            vec!["bom_first", "second_key"]
+        );
+
+        // H-01 / N-01: Multi-byte UTF-8 straddling byte 4096 must not panic.
+        let mut utf8_boundary_data = " ".repeat(4095);
+        utf8_boundary_data.push('中'); // bytes 4095..4098 straddle 4096
+        utf8_boundary_data.push_str("\n<?php $key = \"utf8_boundary_ok\"; ?>");
+        let utf8_art = ExtractedArtifact {
+            id: 99,
+            parent_id: None,
+            stream_id: 0,
+            source: crate::extract::ArtifactSource::HttpUpload,
+            filename: "utf8_boundary.php".to_string(),
+            declared_mime: "text/plain".to_string(),
+            detected_mime: "text/plain".to_string(),
+            detected_ext: "php".to_string(),
+            size: utf8_boundary_data.len(),
+            sha256: String::new(),
+            md5: String::new(),
+            entropy: 1.0,
+            risks: Vec::new(),
+            notes: Vec::new(),
+            tail_offset: None,
+            truncated: false,
+            content_retained: true,
+            data: utf8_boundary_data.into_bytes(),
+        };
+        assert!(
+            extract_candidate_keys_from_artifacts(&[utf8_art])
+                .contains(&"utf8_boundary_ok".to_string())
+        );
+
+        // Key count capped at MAX_KEY_FILE_KEYS
+        let many_path = dir.join("many.txt");
+        let many_content: String = (0..(MAX_KEY_FILE_KEYS + 50))
+            .map(|i| format!("k_{i}\n"))
+            .collect();
+        std::fs::write(&many_path, many_content).unwrap();
+        assert_eq!(
+            load_webshell_key_file(&many_path).unwrap().len(),
+            MAX_KEY_FILE_KEYS
+        );
+
+        // Oversized key file rejected without echoing content
+        let big_path = dir.join("big.txt");
+        std::fs::write(&big_path, vec![b'x'; MAX_KEY_FILE_BYTES + 1]).unwrap();
+        let err = load_webshell_key_file(&big_path).unwrap_err().to_string();
+        assert!(err.contains("上限"), "err={err}");
+        assert!(!err.contains("xxxx"));
+
+        // Non-existent / directory rejected
+        assert!(load_webshell_key_file(&dir).is_err());
+        assert!(load_webshell_key_file(&dir.join("missing.txt")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&kf, &link).unwrap();
+            assert!(load_webshell_key_file(&link).is_err());
+        }
+
+        // Benign synthetic script-like artifact for candidate key extraction
+        let benign_script = r#"
+            <?php
+            $key = "custom_m3_key";
+            $derived = substr(md5("synth_seed_42"), 0, 16);
+            $hex = "0123456789abcdef";
+            $v = $_POST['cmd_param'];
+            ?>
+        "#;
+        let art = ExtractedArtifact {
+            id: 1,
+            parent_id: None,
+            stream_id: 0,
+            source: crate::extract::ArtifactSource::HttpUpload,
+            filename: "helper.php".to_string(),
+            declared_mime: "text/plain".to_string(),
+            detected_mime: "text/plain".to_string(),
+            detected_ext: "php".to_string(),
+            size: benign_script.len(),
+            sha256: String::new(),
+            md5: String::new(),
+            entropy: 4.0,
+            risks: Vec::new(),
+            notes: Vec::new(),
+            tail_offset: None,
+            truncated: false,
+            content_retained: true,
+            data: benign_script.as_bytes().to_vec(),
+        };
+        let extracted = extract_candidate_keys_from_artifacts(&[art]);
+        assert!(extracted.contains(&"custom_m3_key".to_string()));
+        assert!(extracted.contains(&"synth_seed_42".to_string()));
+        assert!(extracted.contains(&"0123456789abcdef".to_string()));
+        assert!(extracted.contains(&"cmd_param".to_string()));
+
+        // Verify extra_keys enable decrypting a synthetic AES-ECB payload without try_defaults
+        let key_digest = hex::encode(Md5::digest(b"custom_m3_key"));
+        let mut k16 = [0u8; 16];
+        k16.copy_from_slice(&key_digest.as_bytes()[..16]);
+        let pt = b"assert|echo('synthetic_ok');";
+        let ct = pad_encrypt_ecb_aes(&k16, pt);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(ct);
+        let cfg = WebshellKeyConfig {
+            keys: Vec::new(),
+            try_defaults: false,
+            try_xor_fallback: false,
+        };
+        let txns = [mk_post(1, "/u.php", b64.as_bytes(), b"")];
+        assert!(analyze_webshells(&txns, &cfg).is_empty());
+        let found = analyze_webshells_with_extra_keys(&txns, &cfg, &extracted, None);
+        assert_eq!(found.len(), 1);
+        assert!(
+            found[0]
+                .decrypted_request
+                .as_deref()
+                .unwrap_or("")
+                .contains("synthetic_ok")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2683,34 +2683,67 @@ pub fn write_quarantined_artifact(
         return Err(err);
     }
     drop(file);
-    match std::fs::rename(&tmp, &dest) {
+    // Prefer atomic no-overwrite hard_link so concurrent races cannot clobber an
+    // existing quarantine file (eliminating the narrow Windows rename TOCTOU window).
+    match std::fs::hard_link(&tmp, &dest) {
         Ok(()) => {
+            remove_temp_file_best_effort(&tmp);
             #[cfg(windows)]
             finalize_placed_readonly(&dest)?;
         }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            remove_temp_file_best_effort(&tmp);
+            let meta = std::fs::symlink_metadata(&dest)?;
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(CoreError::Malformed(format!(
+                    "隔离目标不是普通文件，拒绝覆盖：{}",
+                    dest.display()
+                )));
+            }
+            if dest_matches(&dest)? {
+                return Ok(dest);
+            }
+            return Err(CoreError::Malformed(format!(
+                "隔离文件哈希不匹配：{}",
+                dest.display()
+            )));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            // Fall back to rename only when the filesystem does not support hard links.
+            match std::fs::rename(&tmp, &dest) {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    finalize_placed_readonly(&dest)?;
+                }
+                Err(ren_err) => {
+                    remove_temp_file_best_effort(&tmp);
+                    match std::fs::symlink_metadata(&dest) {
+                        Ok(meta) => {
+                            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                                return Err(CoreError::Malformed(format!(
+                                    "隔离目标不是普通文件，拒绝覆盖：{}",
+                                    dest.display()
+                                )));
+                            }
+                            if dest_matches(&dest)? {
+                                return Ok(dest);
+                            }
+                            return Err(CoreError::Malformed(format!(
+                                "隔离文件哈希不匹配：{}",
+                                dest.display()
+                            )));
+                        }
+                        Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(ren_err.into());
+                        }
+                        Err(meta_err) => return Err(meta_err.into()),
+                    }
+                }
+            }
+        }
         Err(err) => {
             remove_temp_file_best_effort(&tmp);
-            match std::fs::symlink_metadata(&dest) {
-                Ok(meta) => {
-                    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                        return Err(CoreError::Malformed(format!(
-                            "隔离目标不是普通文件，拒绝覆盖：{}",
-                            dest.display()
-                        )));
-                    }
-                    if dest_matches(&dest)? {
-                        return Ok(dest);
-                    }
-                    return Err(CoreError::Malformed(format!(
-                        "隔离文件哈希不匹配：{}",
-                        dest.display()
-                    )));
-                }
-                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(err.into());
-                }
-                Err(meta_err) => return Err(meta_err.into()),
-            }
+            return Err(err.into());
         }
     }
     Ok(dest)
@@ -3453,5 +3486,53 @@ mod tests {
                 .all(|a| !a.content_retained && a.sha256.is_empty())
         );
         let _ = std::fs::remove_file(&idx.path);
+    }
+
+    #[test]
+    fn quarantine_hard_link_refuses_overwrite_and_leaves_no_temp_file() {
+        let base = temp_base("q_hardlink_no_overwrite");
+        let cap_dir = base.join("caps");
+        let qdir = base.join("q");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        std::fs::create_dir_all(&qdir).unwrap();
+        let artifact = build_obex_artifact(
+            1,
+            0,
+            "sample.bin".to_string(),
+            String::new(),
+            b"expected-quarantine-content".to_vec(),
+            false,
+        );
+        let cap_file = cap_dir.join("cap.pcap");
+        let dest = qdir.join(format!("{}.bin", artifact.sha256));
+        std::fs::write(&dest, b"existing-different-content").unwrap();
+
+        let err = write_quarantined_artifact(&artifact, &cap_file, &qdir)
+            .expect_err("must refuse overwriting mismatched quarantine destination");
+        assert!(
+            err.to_string().contains("哈希不匹配") || err.to_string().contains("只读"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-different-content");
+        let entries: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![format!("{}.bin", artifact.sha256)]);
+
+        // Now place fresh file and verify idempotent reuse leaves no temp file.
+        std::fs::remove_file(&dest).unwrap();
+        let placed = write_quarantined_artifact(&artifact, &cap_file, &qdir).expect("place");
+        assert_eq!(placed, dest);
+        let reused = write_quarantined_artifact(&artifact, &cap_file, &qdir).expect("reuse");
+        assert_eq!(reused, dest);
+        assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
+        let entries_after: Vec<_> = std::fs::read_dir(&qdir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries_after, vec![format!("{}.bin", artifact.sha256)]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

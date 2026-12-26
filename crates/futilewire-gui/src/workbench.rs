@@ -1,14 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui, vec2};
+use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui, vec2};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, carve_polyglot_children_with_budget,
-    default_quarantine_dir, is_dangerous_extension, write_quarantined_artifact,
+    MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
+    MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_PIXELS,
+    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, PePreview, YaraMatch,
+    carve_polyglot_children_with_budget, default_quarantine_dir, inspect_image_metadata,
+    is_dangerous_extension, parse_pe_sections, preview_hex_page, preview_text,
+    sanitize_terminal_inline, write_quarantined_artifact,
 };
 
-use crate::hex::show_hex_view;
 use crate::theme::ThemeTokens;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +34,14 @@ pub enum ArtifactFilter {
     Carved,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewMode {
+    Text,
+    Hex,
+    Image,
+    PeSections,
+}
+
 #[derive(Clone)]
 pub struct Bookmark {
     pub frame_idx: Option<u32>,
@@ -46,6 +58,37 @@ pub enum WorkbenchAction {
     LoadDefaultClues,
     RescanArtifacts,
     CancelScan,
+    QuarantinedFile(PathBuf),
+    QuarantineCleaned,
+    DecodeImagePreview {
+        artifact_idx: usize,
+        artifact_id: usize,
+        sha256: String,
+    },
+    #[cfg(feature = "yara")]
+    PickYaraRules,
+    #[cfg(feature = "yara")]
+    ClearYaraRules,
+    #[cfg(feature = "yara")]
+    RunYaraScan {
+        custom_rules_path: Option<PathBuf>,
+    },
+    #[cfg(feature = "yara")]
+    CancelYaraScan,
+}
+
+pub(crate) struct DecodedImagePayload {
+    pub color_image: Option<egui::ColorImage>,
+    pub meta_line: String,
+    pub error: Option<String>,
+}
+
+struct CachedImagePreview {
+    key: (usize, String),
+    texture: Option<egui::TextureHandle>,
+    meta_line: String,
+    error: Option<String>,
+    loading: bool,
 }
 
 pub struct WorkbenchState {
@@ -54,9 +97,19 @@ pub struct WorkbenchState {
     pub risk_only: bool,
     pub artifact_search: String,
     pub selected_artifact_idx: Option<usize>,
+    pub preview_mode: PreviewMode,
+    pub preview_hex_offset: usize,
+    cached_image: Option<CachedImagePreview>,
+    cached_pe: Option<((usize, String), Option<PePreview>)>,
     pub export_preserve_name: bool,
     pub confirm_clean_quarantine: Option<(usize, u64)>, // (managed_file_count, total_bytes)
     pub status_msg: Option<(String, bool)>,             // (message, is_error)
+
+    #[cfg(feature = "yara")]
+    pub yara_rule_path: Option<PathBuf>,
+    pub yara_matches: HashMap<usize, Vec<YaraMatch>>,
+    pub yara_scanning: bool,
+    pub yara_status: Option<(String, bool)>,
 
     pub hide_404: bool,
     pub fold_static: bool,
@@ -76,9 +129,18 @@ impl Default for WorkbenchState {
             risk_only: false,
             artifact_search: String::new(),
             selected_artifact_idx: None,
+            preview_mode: PreviewMode::Hex,
+            preview_hex_offset: 0,
+            cached_image: None,
+            cached_pe: None,
             export_preserve_name: false,
             confirm_clean_quarantine: None,
             status_msg: None,
+            #[cfg(feature = "yara")]
+            yara_rule_path: None,
+            yara_matches: HashMap::new(),
+            yara_scanning: false,
+            yara_status: None,
             hide_404: false,
             fold_static: false,
             http_search: String::new(),
@@ -89,7 +151,59 @@ impl Default for WorkbenchState {
     }
 }
 
-fn is_quarantine_managed_file(name: &str) -> bool {
+impl WorkbenchState {
+    /// Clear all per-capture selection, preview textures, bookmarks, and YARA state.
+    pub fn reset_for_new_capture(&mut self) {
+        self.selected_artifact_idx = None;
+        self.preview_hex_offset = 0;
+        self.cached_image = None;
+        self.cached_pe = None;
+        self.confirm_clean_quarantine = None;
+        self.status_msg = None;
+        self.yara_matches.clear();
+        self.yara_scanning = false;
+        self.yara_status = None;
+        self.bookmarks.clear();
+    }
+
+    #[cfg(test)]
+    pub fn has_cached_image(&self) -> bool {
+        self.cached_image.is_some()
+    }
+
+    pub(crate) fn apply_decoded_image(
+        &mut self,
+        ctx: &egui::Context,
+        key: (usize, String),
+        payload: DecodedImagePayload,
+    ) {
+        if self.cached_image.as_ref().is_none_or(|c| c.key != key) {
+            return;
+        }
+        let texture = payload.color_image.map(|color_img| {
+            ctx.load_texture(
+                format!("fw_artifact_img_{}", key.0),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        self.cached_image = Some(CachedImagePreview {
+            key,
+            texture,
+            meta_line: payload.meta_line,
+            error: payload.error,
+            loading: false,
+        });
+    }
+
+    fn clear_preview_cache(&mut self) {
+        self.cached_image = None;
+        self.cached_pe = None;
+        self.preview_hex_offset = 0;
+    }
+}
+
+pub(crate) fn is_quarantine_managed_file(name: &str) -> bool {
     if let Some(stem) = name.strip_suffix(".bin") {
         return stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
     }
@@ -97,6 +211,84 @@ fn is_quarantine_managed_file(name: &str) -> bool {
         return prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
     }
     false
+}
+
+pub(crate) fn decode_bounded_image(data: &[u8]) -> DecodedImagePayload {
+    let Some(meta) = inspect_image_metadata(data) else {
+        return DecodedImagePayload {
+            color_image: None,
+            meta_line: String::new(),
+            error: Some("未识别为 PNG / JPEG / GIF / BMP 图片或头信息已损坏".to_string()),
+        };
+    };
+    let meta_line = format!(
+        "{} · {}×{} px · {}",
+        meta.format,
+        meta.width,
+        meta.height,
+        fmt_bytes(meta.byte_len)
+    );
+    if !meta.within_limits {
+        return DecodedImagePayload {
+            color_image: None,
+            meta_line,
+            error: meta.reject_reason,
+        };
+    }
+    if data.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return DecodedImagePayload {
+            color_image: None,
+            meta_line,
+            error: Some(format!("超过图片预览体积上限 {MAX_PREVIEW_IMAGE_BYTES} B")),
+        };
+    }
+    let fmt = match meta.format.as_str() {
+        "PNG" => image::ImageFormat::Png,
+        "JPEG" => image::ImageFormat::Jpeg,
+        "GIF" => image::ImageFormat::Gif,
+        "BMP" => image::ImageFormat::Bmp,
+        _ => {
+            return DecodedImagePayload {
+                color_image: None,
+                meta_line,
+                error: Some("不支持的图片格式".to_string()),
+            };
+        }
+    };
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(data), fmt);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_PREVIEW_IMAGE_DIM);
+    let max_alloc = MAX_PREVIEW_IMAGE_PIXELS
+        .saturating_mul(4)
+        .saturating_add(1024 * 1024);
+    limits.max_alloc = Some(max_alloc);
+    reader.limits(limits);
+    match reader.decode() {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let w = rgba.width() as usize;
+            let h = rgba.height() as usize;
+            if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_PREVIEW_IMAGE_PIXELS {
+                return DecodedImagePayload {
+                    color_image: None,
+                    meta_line,
+                    error: Some("解码后图片尺寸超出安全上限".to_string()),
+                };
+            }
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([w, h], rgba.as_raw());
+            DecodedImagePayload {
+                color_image: Some(color_img),
+                meta_line,
+                error: None,
+            }
+        }
+        Err(e) => DecodedImagePayload {
+            color_image: None,
+            meta_line,
+            error: Some(format!("图片安全解码失败：{e}")),
+        },
+    }
 }
 
 fn fmt_bytes(bytes: usize) -> String {
@@ -372,8 +564,55 @@ fn show_artifacts_tab(
 
                 ui.checkbox(&mut state.export_preserve_name, "保留原名")
                     .on_hover_text("默认导出为 <sha256>.<安全后缀> 防止可执行/脚本落地；勾选后保留原始文件名（危险后缀会提醒）");
+
+                ui.separator();
+                #[cfg(feature = "yara")]
+                {
+                    if state.yara_scanning {
+                        if ui.small_button("取消 YARA").clicked() {
+                            action = Some(WorkbenchAction::CancelYaraScan);
+                        }
+                        ui.label(RichText::new("YARA 扫描中...").size(11.0).color(t.warn));
+                        ui.spinner();
+                    } else {
+                        if ui
+                            .add_enabled(!artifacts.is_empty(), egui::Button::new("YARA 扫描").small())
+                            .clicked()
+                        {
+                            action = Some(WorkbenchAction::RunYaraScan {
+                                custom_rules_path: state.yara_rule_path.clone(),
+                            });
+                        }
+                        if ui.small_button("规则...").clicked() {
+                            action = Some(WorkbenchAction::PickYaraRules);
+                        }
+                        if let Some(ref rp) = state.yara_rule_path {
+                            let raw_name = rp
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("rules.yar");
+                            let name = sanitize_terminal_inline(raw_name);
+                            ui.label(RichText::new(name).size(10.5).color(t.primary));
+                            if ui.small_button("清规则").clicked() {
+                                action = Some(WorkbenchAction::ClearYaraRules);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(feature = "yara"))]
+                {
+                    ui.label(RichText::new("未启用 yara 特性").size(10.8).color(t.text_muted));
+                }
             });
         });
+        if let Some((ref msg, is_err)) = state.yara_status {
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new(msg)
+                    .size(11.0)
+                    .color(if is_err { t.err } else { t.ok }),
+            );
+        }
     });
 
     ui.add_space(8.0);
@@ -612,8 +851,9 @@ fn show_artifacts_tab(
                             });
                         }
                     });
-                    if clicked {
+                    if clicked && state.selected_artifact_idx != Some(real_idx) {
                         state.selected_artifact_idx = Some(real_idx);
+                        state.clear_preview_cache();
                     }
                 });
             });
@@ -736,6 +976,9 @@ fn show_artifacts_tab(
                                     }
                                 }
                                 state.confirm_clean_quarantine = None;
+                                if removed > 0 {
+                                    action = Some(WorkbenchAction::QuarantineCleaned);
+                                }
                                 let skip_note = if skipped > 0 {
                                     format!("，跳过 {skipped} 个非隔离区管理文件")
                                 } else {
@@ -778,10 +1021,382 @@ fn show_artifacts_tab(
                                 .color(t.warn),
                         );
                     }
+                    if let Some(matches) = state.yara_matches.get(&art.id)
+                        && !matches.is_empty()
+                    {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("YARA 命中 ({}):", matches.len()))
+                                    .size(11.2)
+                                    .strong()
+                                    .color(t.err),
+                            );
+                            for m in matches {
+                                let rule = sanitize_terminal_inline(&m.rule);
+                                let sev = m
+                                    .severity
+                                    .as_deref()
+                                    .map(sanitize_terminal_inline)
+                                    .unwrap_or_else(|| "info".to_string());
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        t.err.r(),
+                                        t.err.g(),
+                                        t.err.b(),
+                                        28,
+                                    ))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{rule} [{sev}]"))
+                                                .size(10.5)
+                                                .strong()
+                                                .color(t.err),
+                                        );
+                                    });
+                            }
+                        });
+                    }
                     ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut state.preview_mode, PreviewMode::Text, "文本");
+                        ui.selectable_value(&mut state.preview_mode, PreviewMode::Hex, "Hex");
+                        ui.selectable_value(&mut state.preview_mode, PreviewMode::Image, "图片");
+                        ui.selectable_value(
+                            &mut state.preview_mode,
+                            PreviewMode::PeSections,
+                            "PE 节熵",
+                        );
+                        if state.preview_mode == PreviewMode::Hex {
+                            ui.separator();
+                            let total = art.data.len();
+                            let page = MAX_PREVIEW_HEX_PAGE_BYTES;
+                            if ui
+                                .add_enabled(
+                                    state.preview_hex_offset > 0,
+                                    egui::Button::new("上一页").small(),
+                                )
+                                .clicked()
+                            {
+                                state.preview_hex_offset =
+                                    state.preview_hex_offset.saturating_sub(page);
+                            }
+                            if ui
+                                .add_enabled(
+                                    state.preview_hex_offset.saturating_add(page) < total,
+                                    egui::Button::new("下一页").small(),
+                                )
+                                .clicked()
+                            {
+                                state.preview_hex_offset =
+                                    state.preview_hex_offset.saturating_add(page);
+                            }
+                            let end = state.preview_hex_offset.saturating_add(page).min(total);
+                            ui.label(
+                                RichText::new(format!(
+                                    "偏移 0x{:x}–0x{:x} / {} B",
+                                    state.preview_hex_offset, end, total
+                                ))
+                                .monospace()
+                                .size(10.8)
+                                .color(t.text_muted),
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
                     let rem_h = ui.available_height().max(110.0);
                     ui.allocate_ui(vec2(ui.available_width(), rem_h), |ui| {
-                        show_hex_view(ui, &art.data, 32 * 1024, t, "artifact_hex_preview");
+                        match state.preview_mode {
+                            PreviewMode::Text => {
+                                if !art.content_retained || art.data.is_empty() {
+                                    ui.label(
+                                        RichText::new("无可用内容字节可供文本预览")
+                                            .color(t.text_muted),
+                                    );
+                                } else {
+                                    let pv = preview_text(
+                                        &art.data,
+                                        MAX_PREVIEW_TEXT_BYTES,
+                                        MAX_PREVIEW_TEXT_LINES,
+                                    );
+                                    if pv.truncated || pv.lossy_utf8 {
+                                        let mut tags = Vec::new();
+                                        if pv.truncated {
+                                            tags.push(format!(
+                                                "已截断（展示 {}/{} B，上限 {} 行）",
+                                                pv.byte_len, pv.total_bytes, MAX_PREVIEW_TEXT_LINES
+                                            ));
+                                        }
+                                        if pv.lossy_utf8 {
+                                            tags.push("含非 UTF-8 字节（已替换展示）".to_string());
+                                        }
+                                        ui.label(
+                                            RichText::new(tags.join(" · "))
+                                                .size(10.8)
+                                                .color(t.warn),
+                                        );
+                                    }
+                                    ScrollArea::both()
+                                        .id_salt("artifact_text_preview")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&pv.text)
+                                                        .monospace()
+                                                        .size(11.3)
+                                                        .color(t.text_primary),
+                                                )
+                                                .selectable(true)
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        });
+                                }
+                            }
+                            PreviewMode::Hex => {
+                                let page = preview_hex_page(
+                                    &art.data,
+                                    state.preview_hex_offset,
+                                    MAX_PREVIEW_HEX_PAGE_BYTES,
+                                );
+                                if page.lines.is_empty() {
+                                    ui.label(
+                                        RichText::new("该位置无原始字节载荷")
+                                            .color(t.text_muted)
+                                            .small(),
+                                    );
+                                } else {
+                                    let dumped = page.lines.join("\n");
+                                    ScrollArea::both()
+                                        .id_salt("artifact_hex_preview")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&dumped)
+                                                        .monospace()
+                                                        .size(11.3)
+                                                        .color(t.text_primary),
+                                                )
+                                                .selectable(true)
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            );
+                                        });
+                                }
+                            }
+                            PreviewMode::Image => {
+                                let key = (art.id, art.sha256.clone());
+                                let needs_request =
+                                    state.cached_image.as_ref().is_none_or(|c| c.key != key);
+                                if needs_request {
+                                    if !art.content_retained || art.data.is_empty() {
+                                        state.cached_image = Some(CachedImagePreview {
+                                            key,
+                                            texture: None,
+                                            meta_line: String::new(),
+                                            error: Some("无可用内容字节可供图片预览".to_string()),
+                                            loading: false,
+                                        });
+                                    } else {
+                                        state.cached_image = Some(CachedImagePreview {
+                                            key: key.clone(),
+                                            texture: None,
+                                            meta_line: String::new(),
+                                            error: None,
+                                            loading: true,
+                                        });
+                                        action = Some(WorkbenchAction::DecodeImagePreview {
+                                            artifact_idx: sel,
+                                            artifact_id: art.id,
+                                            sha256: art.sha256.clone(),
+                                        });
+                                    }
+                                }
+                                if let Some(ref cached) = state.cached_image {
+                                    if !cached.meta_line.is_empty() {
+                                        ui.label(
+                                            RichText::new(&cached.meta_line)
+                                                .size(11.0)
+                                                .color(t.text_secondary),
+                                        );
+                                    }
+                                    if cached.loading {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("后台安全解码图片中...")
+                                                    .size(11.2)
+                                                    .color(t.text_muted),
+                                            );
+                                        });
+                                    } else if let Some(ref err) = cached.error {
+                                        ui.label(RichText::new(err).size(11.2).color(t.warn));
+                                    } else if let Some(ref tex) = cached.texture {
+                                        ScrollArea::both()
+                                            .id_salt("artifact_image_preview")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                let sz = tex.resolution_vec2();
+                                                let max_w = ui.available_width().max(120.0);
+                                                let scale = (max_w / sz.x.max(1.0)).min(1.0);
+                                                ui.image((tex.id(), sz * scale));
+                                            });
+                                    }
+                                }
+                            }
+                            PreviewMode::PeSections => {
+                                let key = (art.id, art.sha256.clone());
+                                if state.cached_pe.as_ref().is_none_or(|(k, _)| *k != key) {
+                                    let parsed = parse_pe_sections(&art.data);
+                                    state.cached_pe = Some((key, parsed));
+                                }
+                                if let Some(pe) =
+                                    state.cached_pe.as_ref().and_then(|(_, p)| p.as_ref())
+                                {
+                                    let kind = if pe.is_pe32_plus { "PE32+" } else { "PE32" };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{kind} · Machine=0x{:04x} · 节数={}{}",
+                                            pe.machine,
+                                            pe.sections.len(),
+                                            if pe.sections_truncated {
+                                                format!(" (声明 {})", pe.num_sections_declared)
+                                            } else {
+                                                String::new()
+                                            }
+                                        ))
+                                        .monospace()
+                                        .size(11.2)
+                                        .color(t.text_secondary),
+                                    );
+                                    for w in &pe.warnings {
+                                        ui.label(
+                                            RichText::new(format!("警告：{w}"))
+                                                .size(10.8)
+                                                .color(t.warn),
+                                        );
+                                    }
+                                    ScrollArea::vertical()
+                                        .id_salt("artifact_pe_sections")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            TableBuilder::new(ui)
+                                                .id_salt("pe_sec_table")
+                                                .striped(true)
+                                                .column(Column::initial(90.0).at_least(64.0))
+                                                .column(Column::initial(92.0).at_least(70.0))
+                                                .column(Column::initial(92.0).at_least(70.0))
+                                                .column(Column::initial(92.0).at_least(70.0))
+                                                .column(Column::initial(96.0).at_least(76.0))
+                                                .column(Column::remainder().at_least(90.0))
+                                                .header(20.0, |mut h| {
+                                                    for name in [
+                                                        "节名",
+                                                        "VirtualSize",
+                                                        "RawOffset",
+                                                        "RawSize",
+                                                        "Characteristics",
+                                                        "香农熵",
+                                                    ] {
+                                                        h.col(|ui| {
+                                                            ui.label(
+                                                                RichText::new(name)
+                                                                    .size(10.8)
+                                                                    .strong()
+                                                                    .color(t.text_muted),
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                                .body(|body| {
+                                                    body.rows(
+                                                        20.0,
+                                                        pe.sections.len(),
+                                                        |mut row| {
+                                                            let s = &pe.sections[row.index()];
+                                                            row.col(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(&s.name)
+                                                                        .monospace()
+                                                                        .size(10.8),
+                                                                );
+                                                            });
+                                                            row.col(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "0x{:x}",
+                                                                        s.virtual_size
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.8),
+                                                                );
+                                                            });
+                                                            row.col(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "0x{:x}",
+                                                                        s.raw_offset
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.8),
+                                                                );
+                                                            });
+                                                            row.col(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "0x{:x}",
+                                                                        s.raw_size
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.8),
+                                                                );
+                                                            });
+                                                            row.col(|ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "0x{:08x}",
+                                                                        s.characteristics
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.8),
+                                                                );
+                                                            });
+                                                            row.col(|ui| {
+                                                                let color = if s.high_entropy {
+                                                                    t.err
+                                                                } else {
+                                                                    t.ok
+                                                                };
+                                                                let suffix = if s.truncated {
+                                                                    " (截断)"
+                                                                } else if s.high_entropy {
+                                                                    " (高熵)"
+                                                                } else {
+                                                                    ""
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "{:.3}{suffix}",
+                                                                        s.entropy
+                                                                    ))
+                                                                    .monospace()
+                                                                    .size(10.8)
+                                                                    .color(color),
+                                                                );
+                                                            });
+                                                        },
+                                                    );
+                                                });
+                                        });
+                                } else {
+                                    ui.label(
+                                        RichText::new("非有效 PE32/PE32+ 可执行文件")
+                                            .color(t.text_muted),
+                                    );
+                                }
+                            }
+                        }
                     });
                 });
             });
@@ -793,6 +1408,7 @@ fn show_artifacts_tab(
                 Ok(p) => {
                     state.status_msg =
                         Some((format!("已隔离落盘（只读 .bin）：{}", p.display()), false));
+                    action = Some(WorkbenchAction::QuarantinedFile(p));
                 }
                 Err(e) => {
                     state.status_msg = Some((format!("隔离失败：{e}"), true));

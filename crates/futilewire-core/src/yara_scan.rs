@@ -14,6 +14,9 @@ pub const DEFAULT_YARA_RULES: &str = include_str!("../../../rules/default.yar");
 /// Maximum allowed size for a custom YARA rules file (4 MiB).
 pub const MAX_YARA_RULE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Default per-artifact YARA scan timeout to guard against adversarial rules/payloads.
+pub const DEFAULT_YARA_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YaraMatch {
     pub rule: String,
@@ -101,6 +104,7 @@ pub fn scan_bytes_with_compiled(
     compiled: &CompiledYaraRules,
 ) -> Result<Vec<YaraMatch>, CoreError> {
     let mut scanner = yara_x::Scanner::new(&compiled.rules);
+    scanner.set_timeout(DEFAULT_YARA_SCAN_TIMEOUT);
     let results = scanner
         .scan(data)
         .map_err(|e| CoreError::InvalidArgument(format!("YARA 扫描失败：{e}")))?;

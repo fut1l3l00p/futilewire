@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,25 @@ impl UserPrefs {
         self.recent_files.truncate(8);
     }
 
-    fn config_path() -> Option<PathBuf> {
+    /// Detect a pre-existing, real (non-symlink) sibling `data/` directory next
+    /// to `exe_path` for portable configuration storage. Never creates it.
+    pub fn portable_data_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
+        let dir = exe_path.parent()?.join("data");
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        Some(dir)
+    }
+
+    /// Resolve `prefs.json` preferring portable sibling `data/` when present,
+    /// otherwise falling back to the OS standard configuration directory.
+    pub fn resolve_config_path_with_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
+        if let Some(exe) = exe_path
+            && let Some(portable_dir) = Self::portable_data_dir_from_exe(exe)
+        {
+            return Some(portable_dir.join("prefs.json"));
+        }
         #[cfg(windows)]
         {
             std::env::var_os("APPDATA")
@@ -75,6 +93,11 @@ impl UserPrefs {
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
                 .map(|dir| dir.join("futilewire").join("prefs.json"))
         }
+    }
+
+    fn config_path() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok();
+        Self::resolve_config_path_with_exe(exe.as_deref())
     }
 
     pub fn load() -> Self {
@@ -93,14 +116,40 @@ impl UserPrefs {
         prefs
     }
 
-    pub fn save(&self) {
+    pub fn save_avoiding_captures(&self, capture_paths: &[&Path]) {
         let Some(path) = Self::config_path() else {
             return;
         };
-        let _ = Self::save_to(&path, self);
+        let _ = Self::save_to_checked(&path, self, capture_paths);
     }
 
-    pub fn save_to(path: &std::path::Path, prefs: &Self) -> std::io::Result<()> {
+    /// Save preferences while refusing symlinks and any path located inside an
+    /// active capture directory tree (failing closed on containment errors).
+    pub fn save_to_checked(
+        path: &Path,
+        prefs: &Self,
+        capture_paths: &[&Path],
+    ) -> std::io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for cap in capture_paths {
+            let inside = futilewire_core::extract::try_is_inside_capture_tree(cap, parent)
+                .map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
+                })?;
+            if inside {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "拒绝将配置写入原抓包文件所在目录树内",
+                ));
+            }
+        }
+        Self::save_to(path, prefs)
+    }
+
+    pub fn save_to(path: &Path, prefs: &Self) -> std::io::Result<()> {
         if let Ok(meta) = std::fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {
@@ -112,7 +161,15 @@ impl UserPrefs {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."));
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(meta) = std::fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "拒绝写入符号链接或非目录的配置目录",
+            ));
+        }
         std::fs::create_dir_all(parent)?;
         let json = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
         let nanos = std::time::SystemTime::now()
@@ -149,5 +206,115 @@ impl UserPrefs {
             return Err(err);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fw_prefs_m3_{}_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn portable_data_dir_activates_only_for_existing_real_directory() {
+        let root = temp_dir("portable");
+        let exe = root.join("futilewire.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+
+        // Missing data/ -> None (never auto-created)
+        assert!(UserPrefs::portable_data_dir_from_exe(&exe).is_none());
+        assert!(!root.join("data").exists());
+
+        // File named data -> None
+        std::fs::write(root.join("data"), b"not-a-dir").unwrap();
+        assert!(UserPrefs::portable_data_dir_from_exe(&exe).is_none());
+        std::fs::remove_file(root.join("data")).unwrap();
+
+        // Real data/ directory -> activated
+        let data_dir = root.join("data");
+        std::fs::create_dir(&data_dir).unwrap();
+        assert_eq!(
+            UserPrefs::portable_data_dir_from_exe(&exe),
+            Some(data_dir.clone())
+        );
+        assert_eq!(
+            UserPrefs::resolve_config_path_with_exe(Some(&exe)),
+            Some(data_dir.join("prefs.json"))
+        );
+
+        #[cfg(unix)]
+        {
+            let link_root = temp_dir("portable_sym");
+            let sym_exe = link_root.join("futilewire");
+            std::fs::write(&sym_exe, b"exe").unwrap();
+            std::os::unix::fs::symlink(&data_dir, link_root.join("data")).unwrap();
+            assert!(UserPrefs::portable_data_dir_from_exe(&sym_exe).is_none());
+            let _ = std::fs::remove_dir_all(&link_root);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_to_checked_refuses_capture_directory_tree() {
+        let root = temp_dir("cap_tree");
+        let cap_file = root.join("evidence.pcap");
+        std::fs::write(&cap_file, b"pcap").unwrap();
+        let sub_data = root.join("data");
+        std::fs::create_dir(&sub_data).unwrap();
+        let prefs = UserPrefs::default();
+
+        let err = UserPrefs::save_to_checked(&sub_data.join("prefs.json"), &prefs, &[&cap_file])
+            .expect_err("must refuse saving prefs inside capture tree");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!sub_data.join("prefs.json").exists());
+
+        let safe_dir = temp_dir("safe_out");
+        let safe_path = safe_dir.join("prefs.json");
+        UserPrefs::save_to_checked(&safe_path, &prefs, &[&cap_file]).expect("safe save");
+        assert!(safe_path.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&safe_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_checked_refuses_symlink_config_and_symlink_parent() {
+        let root = temp_dir("sym_reject");
+        let real_dir = root.join("real_dir");
+        std::fs::create_dir(&real_dir).unwrap();
+        let target_file = real_dir.join("target.json");
+        std::fs::write(&target_file, b"{}").unwrap();
+        let cap_file = root.join("evidence.pcap");
+        std::fs::write(&cap_file, b"pcap").unwrap();
+        let prefs = UserPrefs::default();
+
+        // Symlink config file must be refused
+        let link_cfg = real_dir.join("prefs.json");
+        std::os::unix::fs::symlink(&target_file, &link_cfg).unwrap();
+        assert!(UserPrefs::save_to_checked(&link_cfg, &prefs, &[&cap_file]).is_err());
+
+        // Symlink parent directory must be refused
+        let link_parent = root.join("link_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_parent).unwrap();
+        assert!(
+            UserPrefs::save_to_checked(&link_parent.join("new_prefs.json"), &prefs, &[&cap_file])
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

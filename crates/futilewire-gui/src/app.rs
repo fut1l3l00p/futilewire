@@ -1,4 +1,7 @@
-use std::path::PathBuf;
+#[cfg(feature = "yara")]
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -17,12 +20,18 @@ use futilewire_core::{
     WifiReport, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
     analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
     analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
-    analyze_webshells_cancellable, analyze_wifi_cancellable, audit_http_transactions_cancellable,
-    auto_decode_cancellable, build_http_path_tree, build_storyline,
-    decode_stream_segments_cancellable, default_quarantine_dir, export_evidence_bundle,
-    export_subpcap_by_indices, filter_packets, find_default_clues_cancellable,
-    index_capture_cancellable, proto, render_storyline_markdown, run_decode_chain_cancellable,
+    analyze_webshells_cancellable, analyze_webshells_with_extra_keys, analyze_wifi_cancellable,
+    audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
+    build_storyline, decode_stream_segments_cancellable, default_quarantine_dir,
+    export_evidence_bundle, export_subpcap_by_indices, extract_candidate_keys_from_artifacts,
+    filter_packets, find_default_clues_cancellable, index_capture_cancellable,
+    load_webshell_key_file, proto, render_storyline_markdown, run_decode_chain_cancellable,
     search_clues_cancellable, write_quarantined_artifact,
+};
+#[cfg(feature = "yara")]
+use futilewire_core::{
+    DEFAULT_YARA_RULES, YaraMatch, compile_yara_rules, load_yara_rules_file,
+    scan_bytes_with_compiled,
 };
 use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus};
 
@@ -37,7 +46,10 @@ use crate::prefs::UserPrefs;
 use crate::theme::{AppTheme, ThemeTokens, apply_theme};
 use crate::tls_ui::{TlsAction, TlsUiState, show_tls_view};
 use crate::wireless_ui::{WirelessAction, WirelessUiState, show_wireless_view};
-use crate::workbench::{Bookmark, WorkbenchAction, WorkbenchState, show_workbench};
+use crate::workbench::{
+    Bookmark, DecodedImagePayload, WorkbenchAction, WorkbenchState, decode_bounded_image,
+    show_workbench,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -81,7 +93,120 @@ fn split_endpoint_ip(ep: &str) -> (&str, bool) {
     (ep, false)
 }
 
-type WebshellRescanPayload = (Vec<WebshellFinding>, Box<IntelReport>, Box<StorylineReport>);
+#[cfg(feature = "yara")]
+type YaraScanPayload = (HashMap<usize, Vec<YaraMatch>>, usize, usize);
+
+type WebshellRescanPayload = (
+    Vec<WebshellFinding>,
+    Box<IntelReport>,
+    Box<StorylineReport>,
+    usize,
+    usize,
+);
+
+pub(crate) fn should_confirm_close(
+    has_capture: bool,
+    is_busy: bool,
+    has_quarantine_files: bool,
+) -> bool {
+    has_capture || is_busy || has_quarantine_files
+}
+
+/// Remove entries from `paths` that no longer exist on disk.
+pub(crate) fn prune_missing_quarantine_files(paths: &mut HashSet<PathBuf>) {
+    paths.retain(|p| std::fs::symlink_metadata(p).is_ok());
+}
+
+/// Remove only regular, non-symlink, quarantine-managed files directly inside
+/// `quarantine_root` (the system temp quarantine dir). Returns `(removed, skipped_or_failed)`.
+pub(crate) fn cleanup_session_quarantine_files(
+    paths: &HashSet<PathBuf>,
+    quarantine_root: &Path,
+) -> (usize, usize) {
+    let Ok(root_meta) = std::fs::symlink_metadata(quarantine_root) else {
+        return (0, paths.len());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return (0, paths.len());
+    }
+    let Ok(root_canon) = std::fs::canonicalize(quarantine_root) else {
+        return (0, paths.len());
+    };
+    let mut removed = 0usize;
+    let mut skipped = 0usize;
+    for path in paths {
+        // Must sit directly under quarantine_root without `..` traversal components.
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            skipped += 1;
+            continue;
+        }
+        let parent_ok = path
+            .parent()
+            .is_some_and(|p| std::fs::canonicalize(p).is_ok_and(|cp| cp == root_canon));
+        if !parent_ok {
+            skipped += 1;
+            continue;
+        }
+        let managed = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(crate::workbench::is_quarantine_managed_file);
+        if !managed {
+            skipped += 1;
+            continue;
+        }
+        let Ok(link_meta) = std::fs::symlink_metadata(path) else {
+            skipped += 1;
+            continue;
+        };
+        if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+            skipped += 1;
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if link_meta.nlink() != 1 {
+                skipped += 1;
+                continue;
+            }
+        }
+        let mut perms = link_meta.permissions();
+        if perms.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                if let Ok(f) = std::fs::File::open(path)
+                    && let Ok(open_meta) = f.metadata()
+                    && open_meta.dev() == link_meta.dev()
+                    && open_meta.ino() == link_meta.ino()
+                    && open_meta.nlink() == 1
+                {
+                    perms.set_mode(0o600);
+                    let _ = f.set_permissions(perms);
+                } else {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(path, perms);
+            }
+        }
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    (removed, skipped)
+}
 
 #[derive(Clone, Debug, Default)]
 struct BtEnrichOutcome {
@@ -248,6 +373,18 @@ enum WorkerEvent {
         export_gen: u64,
         result: Result<EvidenceBundleReport, String>,
     },
+    #[cfg(feature = "yara")]
+    YaraScanDone {
+        capture_gen: u64,
+        yara_gen: u64,
+        result: Result<YaraScanPayload, String>,
+    },
+    ImagePreviewDecoded {
+        capture_gen: u64,
+        preview_gen: u64,
+        key: (usize, String),
+        result: DecodedImagePayload,
+    },
     TsharkDetected(TsharkBridge),
 }
 
@@ -271,6 +408,7 @@ pub struct FutilewireApp {
     filter_gen: u64,
     clues_gen: u64,
     decode_gen: u64,
+    preview_gen: u64,
     decode_cancel: Option<Arc<AtomicBool>>,
     webshell_rescan_gen: u64,
     webshell_rescan_cancel: Option<Arc<AtomicBool>>,
@@ -352,6 +490,13 @@ pub struct FutilewireApp {
     scan_cancel: Option<Arc<AtomicBool>>,
     clues_searching: bool,
     clues_cancel: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "yara")]
+    yara_gen: u64,
+    #[cfg(feature = "yara")]
+    yara_cancel: Option<Arc<AtomicBool>>,
+    session_quarantine_files: HashSet<PathBuf>,
+    allow_close: bool,
+    show_close_confirm: bool,
     workbench_ui: WorkbenchState,
 
     // Stream follower state
@@ -377,10 +522,8 @@ impl FutilewireApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
-        let workbench_ui = WorkbenchState {
-            export_preserve_name: prefs.export_preserve_name,
-            ..WorkbenchState::default()
-        };
+        let mut workbench_ui = WorkbenchState::default();
+        workbench_ui.export_preserve_name = prefs.export_preserve_name;
         let mut app = Self {
             tx,
             rx,
@@ -400,6 +543,7 @@ impl FutilewireApp {
             filter_gen: 0,
             clues_gen: 0,
             decode_gen: 0,
+            preview_gen: 0,
             decode_cancel: None,
             webshell_rescan_gen: 0,
             webshell_rescan_cancel: None,
@@ -465,6 +609,13 @@ impl FutilewireApp {
             scan_cancel: None,
             clues_searching: false,
             clues_cancel: None,
+            #[cfg(feature = "yara")]
+            yara_gen: 0,
+            #[cfg(feature = "yara")]
+            yara_cancel: None,
+            session_quarantine_files: HashSet::new(),
+            allow_close: false,
+            show_close_confirm: false,
             workbench_ui,
             stream_id_input: String::new(),
             stream_gen: 0,
@@ -482,12 +633,140 @@ impl FutilewireApp {
         app
     }
 
+    fn save_prefs(&self) {
+        let mut caps: Vec<&Path> = Vec::with_capacity(2);
+        if let Some(ref c) = self.capture {
+            caps.push(c.path.as_path());
+        }
+        if let Some(ref origin) = self.origin_capture_path
+            && self
+                .capture
+                .as_ref()
+                .is_none_or(|c| c.path.as_path() != origin.as_path())
+        {
+            caps.push(origin.as_path());
+        }
+        self.prefs.save_avoiding_captures(&caps);
+    }
+
+    fn record_quarantined_file(&mut self, path: PathBuf) {
+        let qdir = default_quarantine_dir();
+        if path.parent() == Some(qdir.as_path())
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(crate::workbench::is_quarantine_managed_file)
+        {
+            self.session_quarantine_files.insert(path);
+        }
+    }
+
+    fn has_active_background_tasks(&self) -> bool {
+        self.loading_path.is_some()
+            || self.workbench_scanning_gen.is_some()
+            || self.filter_running
+            || self.stream_loading
+            || self.tshark_tree_loading
+            || self.clues_searching
+            || self.decode_ui.running
+            || self.webshell_rescanning
+            || self.tls_ui.decrypting
+            || self.wireless_ui.decrypting
+            || self.wireless_ui.enriching_bt
+            || self.subpcap_exporting
+            || self.intel_ui.evidence_exporting
+            || self.workbench_ui.yara_scanning
+    }
+
+    fn show_close_confirm_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_close_confirm {
+            return;
+        }
+        prune_missing_quarantine_files(&mut self.session_quarantine_files);
+        let q_count = self.session_quarantine_files.len();
+        let is_busy = self.has_active_background_tasks();
+        let has_cap = self.capture.is_some();
+        let t = self.tokens;
+        let mut action: Option<u8> = None;
+        egui::Window::new("确认退出")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                if is_busy {
+                    ui.label(
+                        RichText::new("当前仍有后台扫描、解密或导出任务正在运行。")
+                            .color(t.warn),
+                    );
+                }
+                if has_cap {
+                    ui.label(RichText::new("已打开抓包会话与分析结果。").color(t.text_primary));
+                }
+                if q_count > 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "本次会话在系统临时隔离区写入了 {q_count} 个只读文件（不会触碰用户导出目录）："
+                        ))
+                        .color(t.text_secondary),
+                    );
+                    ui.label(
+                        RichText::new(default_quarantine_dir().display().to_string())
+                            .monospace()
+                            .size(10.8)
+                            .color(t.text_muted),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if q_count > 0 {
+                        if ui.button("清理本次隔离文件并退出").clicked() {
+                            action = Some(1);
+                        }
+                        if ui.button("保留隔离文件并退出").clicked() {
+                            action = Some(2);
+                        }
+                        if ui.button("取消").clicked() {
+                            action = Some(3);
+                        }
+                    } else {
+                        if ui.button("确认退出").clicked() {
+                            action = Some(2);
+                        }
+                        if ui.button("取消").clicked() {
+                            action = Some(3);
+                        }
+                    }
+                });
+            });
+        match action {
+            Some(1) => {
+                let qdir = default_quarantine_dir();
+                let _ = cleanup_session_quarantine_files(&self.session_quarantine_files, &qdir);
+                self.session_quarantine_files.clear();
+                self.show_close_confirm = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(2) => {
+                self.show_close_confirm = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(3) => {
+                self.show_close_confirm = false;
+            }
+            _ => {}
+        }
+    }
+
     fn set_theme(&mut self, ctx: &egui::Context, next: AppTheme) {
         if self.theme != next {
             self.theme = next;
             self.tokens = apply_theme(ctx, next);
             self.prefs.set_theme_kind(next);
-            self.prefs.save();
+            self.save_prefs();
         }
     }
 
@@ -513,6 +792,14 @@ impl FutilewireApp {
         if let Some(flag) = self.webshell_rescan_cancel.take() {
             flag.store(true, Ordering::Relaxed);
         }
+        #[cfg(feature = "yara")]
+        {
+            if let Some(flag) = self.yara_cancel.take() {
+                flag.store(true, Ordering::Relaxed);
+            }
+            self.yara_gen = self.yara_gen.wrapping_add(1);
+        }
+        self.workbench_ui.yara_scanning = false;
         self.scan_gen = self.scan_gen.wrapping_add(1);
         self.workbench_scanning_gen = None;
         self.clues_searching = false;
@@ -530,6 +817,7 @@ impl FutilewireApp {
         self.subpcap_export_gen = self.subpcap_export_gen.wrapping_add(1);
         self.subpcap_exporting = false;
         self.evidence_export_gen = self.evidence_export_gen.wrapping_add(1);
+        self.preview_gen = self.preview_gen.wrapping_add(1);
         self.intel_ui.evidence_exporting = false;
         self.tls_ui.decrypting = false;
         self.wireless_ui.decrypting = false;
@@ -764,7 +1052,82 @@ impl FutilewireApp {
         });
     }
 
-    fn spawn_webshell_rescan(&mut self, keys: Vec<String>, try_defaults: bool) {
+    #[cfg(feature = "yara")]
+    fn spawn_yara_scan(&mut self, custom_rules_path: Option<PathBuf>) {
+        if self.workbench_ui.yara_scanning {
+            return;
+        }
+        if self.artifacts.is_empty() {
+            self.workbench_ui.yara_status = Some(("当前无已提取文件可供扫描".to_string(), true));
+            return;
+        }
+        if let Some(prev) = self.yara_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.yara_cancel = Some(cancel.clone());
+        self.yara_gen = self.yara_gen.wrapping_add(1);
+        let yara_gen = self.yara_gen;
+        let capture_gen = self.capture_gen;
+        let artifacts = self.artifacts.clone();
+        let tx = self.tx.clone();
+        self.workbench_ui.yara_scanning = true;
+        self.workbench_ui.yara_status =
+            Some(("正在后台编译并执行 YARA 扫描...".to_string(), false));
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let rules_src = match custom_rules_path {
+                    Some(ref path) => load_yara_rules_file(path).map_err(|e| e.to_string())?,
+                    None => DEFAULT_YARA_RULES.to_string(),
+                };
+                let compiled = compile_yara_rules(&rules_src).map_err(|e| e.to_string())?;
+                let mut matches_map: HashMap<usize, Vec<YaraMatch>> = HashMap::new();
+                let mut scanned = 0usize;
+                let mut hit_files = 0usize;
+                for art in artifacts.iter() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    if !art.content_retained || art.data.is_empty() {
+                        continue;
+                    }
+                    scanned += 1;
+                    let hits = scan_bytes_with_compiled(&art.data, &compiled)
+                        .map_err(|e| e.to_string())?;
+                    if !hits.is_empty() {
+                        hit_files += 1;
+                        matches_map.insert(art.id, hits);
+                    }
+                }
+                Ok(Some((matches_map, scanned, hit_files)))
+            }))
+            .unwrap_or_else(|_| Err("YARA 扫描后台线程发生内部异常".to_string()));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Ok(Some(payload)) = result {
+                let _ = tx.send(WorkerEvent::YaraScanDone {
+                    capture_gen,
+                    yara_gen,
+                    result: Ok(payload),
+                });
+            } else if let Err(e) = result {
+                let _ = tx.send(WorkerEvent::YaraScanDone {
+                    capture_gen,
+                    yara_gen,
+                    result: Err(e),
+                });
+            }
+        });
+    }
+
+    fn spawn_webshell_rescan(
+        &mut self,
+        keys: Vec<String>,
+        try_defaults: bool,
+        key_file: Option<PathBuf>,
+        extract_artifact_keys: bool,
+    ) {
         let Some(cap) = self.capture.clone() else {
             self.webshell_status_msg = Some(("当前抓包无 HTTP 事务，无法重解密".to_string(), true));
             return;
@@ -799,9 +1162,25 @@ impl FutilewireApp {
         };
         thread::spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let ws = analyze_webshells_cancellable(&txns, &cfg, Some(&cancel));
+                let mut extra_keys = Vec::new();
+                let mut kf_count = 0usize;
+                if let Some(ref kf) = key_file {
+                    let loaded = load_webshell_key_file(kf).map_err(|e| e.to_string())?;
+                    kf_count = loaded.len();
+                    extra_keys.extend(loaded);
+                }
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return Ok(None);
+                }
+                let mut auto_count = 0usize;
+                if extract_artifact_keys {
+                    let extracted = extract_candidate_keys_from_artifacts(&artifacts);
+                    auto_count = extracted.len();
+                    extra_keys.extend(extracted);
+                }
+                let ws = analyze_webshells_with_extra_keys(&txns, &cfg, &extra_keys, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(None);
                 }
                 let intel = analyze_intel_cancellable(
                     &cap,
@@ -815,7 +1194,7 @@ impl FutilewireApp {
                     Some(&cancel),
                 );
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return Ok(None);
                 }
                 let storyline = build_storyline(
                     cap.path.display().to_string(),
@@ -830,14 +1209,21 @@ impl FutilewireApp {
                     &artifacts,
                     &clues,
                 );
-                Some((ws, Box::new(intel), Box::new(storyline)))
+                Ok(Some((
+                    ws,
+                    Box::new(intel),
+                    Box::new(storyline),
+                    kf_count,
+                    auto_count,
+                )))
             }));
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
             let result = match outcome {
-                Ok(Some(v)) => Ok(v),
-                Ok(None) => return,
+                Ok(Ok(Some(v))) => Ok(v),
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => Err(e),
                 Err(_) => Err("Webshell 重解密发生内部异常".to_string()),
             };
             let _ = tx.send(WorkerEvent::WebshellRescanDone {
@@ -1441,7 +1827,7 @@ impl FutilewireApp {
                             } else {
                                 self.cleanup_temp_decrypt_files(None);
                                 self.prefs.push_recent(cap_path);
-                                self.prefs.save();
+                                self.save_prefs();
                             }
                             let prev_wireless_msg = if was_decrypted_reopen {
                                 self.wireless_ui.status_msg.clone()
@@ -1478,11 +1864,8 @@ impl FutilewireApp {
                             }
                             self.intel_ui.reset_for_new_capture();
                             self.subpcap_status = None;
-                            self.analysis_ui.reset_caches();
-                            self.analysis_ui.selected_finding_idx = None;
-                            self.analysis_ui.selected_webshell_idx = None;
-                            self.workbench_ui.selected_artifact_idx = None;
-                            self.workbench_ui.bookmarks.clear();
+                            self.analysis_ui.reset_for_new_capture();
+                            self.workbench_ui.reset_for_new_capture();
                             self.workbench_scanning_gen = None;
                             self.clues_searching = false;
                             self.capture = Some(Arc::new(index));
@@ -1687,15 +2070,20 @@ impl FutilewireApp {
                     self.webshell_rescanning = false;
                     self.webshell_rescan_cancel = None;
                     match result {
-                        Ok((findings, intel, storyline)) => {
+                        Ok((findings, intel, storyline, kf_count, auto_count)) => {
                             let n = findings.len();
                             self.webshell_findings = findings;
                             self.intel_report = *intel;
                             self.storyline_report = Some(*storyline);
                             self.analysis_ui.selected_webshell_idx = None;
+                            let extra_note = if kf_count > 0 || auto_count > 0 {
+                                format!("（字典 {kf_count} 条，上传包候选 {auto_count} 条）")
+                            } else {
+                                String::new()
+                            };
                             self.webshell_status_msg = Some((
                                 format!(
-                                    "重解密完成：{n} 条 Webshell（端点风险与攻击线已同步刷新）"
+                                    "重解密完成：{n} 条 Webshell{extra_note}（端点风险与攻击线已同步刷新）"
                                 ),
                                 false,
                             ));
@@ -1975,6 +2363,50 @@ impl FutilewireApp {
                     }
                     ctx.request_repaint();
                 }
+                #[cfg(feature = "yara")]
+                WorkerEvent::YaraScanDone {
+                    capture_gen,
+                    yara_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || yara_gen != self.yara_gen {
+                        if yara_gen == self.yara_gen {
+                            self.workbench_ui.yara_scanning = false;
+                            self.yara_cancel = None;
+                        }
+                        continue;
+                    }
+                    self.workbench_ui.yara_scanning = false;
+                    self.yara_cancel = None;
+                    match result {
+                        Ok((matches_map, scanned, hit_files)) => {
+                            self.workbench_ui.yara_matches = matches_map;
+                            self.workbench_ui.yara_status = Some((
+                                format!(
+                                    "YARA 扫描完成：检查 {scanned} 个文件，命中 {hit_files} 个文件"
+                                ),
+                                hit_files > 0,
+                            ));
+                        }
+                        Err(e) => {
+                            self.workbench_ui.yara_status =
+                                Some((format_yara_scan_error(&e), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::ImagePreviewDecoded {
+                    capture_gen,
+                    preview_gen,
+                    key,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || preview_gen != self.preview_gen {
+                        continue;
+                    }
+                    self.workbench_ui.apply_decoded_image(ctx, key, result);
+                    ctx.request_repaint();
+                }
                 WorkerEvent::TsharkDetected(bridge) => {
                     self.tshark_detecting = false;
                     self.tshark = bridge;
@@ -2148,7 +2580,7 @@ impl FutilewireApp {
                 {
                     self.sidebar_pinned = !self.sidebar_pinned;
                     self.prefs.sidebar_pinned = self.sidebar_pinned;
-                    self.prefs.save();
+                    self.save_prefs();
                 }
             });
         });
@@ -2827,7 +3259,7 @@ impl FutilewireApp {
                         } else {
                             Some(PathBuf::from(trimmed))
                         };
-                        self.prefs.save();
+                        self.save_prefs();
                         self.redetect_tshark();
                     }
                     if ui
@@ -2837,7 +3269,7 @@ impl FutilewireApp {
                         self.tshark_path_input.clear();
                         self.prefs.tshark_path = None;
                         self.prefs.tshark_timeout_secs = 30;
-                        self.prefs.save();
+                        self.save_prefs();
                         self.redetect_tshark();
                     }
                 });
@@ -2860,7 +3292,7 @@ impl FutilewireApp {
                             .tshark
                             .clone()
                             .with_timeout_secs(Some(self.prefs.tshark_timeout_secs));
-                        self.prefs.save();
+                        self.save_prefs();
                     }
                 });
                 ui.separator();
@@ -3529,7 +3961,7 @@ impl FutilewireApp {
         }
         if h_resp.drag_stopped() {
             self.prefs.packet_split_ratio = self.packet_split_ratio;
-            self.prefs.save();
+            self.save_prefs();
         }
         let grip_color = if h_resp.hovered() || h_resp.dragged() {
             t.primary
@@ -3682,7 +4114,7 @@ impl FutilewireApp {
             }
             if v_resp.drag_stopped() {
                 self.prefs.detail_split_ratio = self.detail_split_ratio;
-                self.prefs.save();
+                self.save_prefs();
             }
             let v_grip = if v_resp.hovered() || v_resp.dragged() {
                 t.primary
@@ -3937,7 +4369,7 @@ impl FutilewireApp {
         );
         if self.workbench_ui.export_preserve_name != prev_preserve {
             self.prefs.export_preserve_name = self.workbench_ui.export_preserve_name;
-            self.prefs.save();
+            self.save_prefs();
         }
         if let Some(a) = act {
             match a {
@@ -3958,6 +4390,107 @@ impl FutilewireApp {
                     self.cancel_workbench_tasks();
                     self.workbench_ui.status_msg =
                         Some(("已取消当前扫描/检索任务".to_string(), false));
+                }
+                WorkbenchAction::QuarantinedFile(p) => {
+                    self.record_quarantined_file(p);
+                }
+                WorkbenchAction::QuarantineCleaned => {
+                    prune_missing_quarantine_files(&mut self.session_quarantine_files);
+                }
+                WorkbenchAction::DecodeImagePreview {
+                    artifact_idx,
+                    artifact_id,
+                    sha256,
+                } => {
+                    let key = (artifact_id, sha256);
+                    if let Some(art) = self.artifacts.get(artifact_idx)
+                        && art.id == artifact_id
+                        && art.sha256 == key.1
+                    {
+                        self.preview_gen = self.preview_gen.wrapping_add(1);
+                        let preview_gen = self.preview_gen;
+                        let capture_gen = self.capture_gen;
+                        if art.data.len() > futilewire_core::MAX_PREVIEW_IMAGE_BYTES {
+                            self.workbench_ui.apply_decoded_image(
+                                ui.ctx(),
+                                key,
+                                DecodedImagePayload {
+                                    color_image: None,
+                                    meta_line: String::new(),
+                                    error: Some(format!(
+                                        "超过图片预览体积上限 {} B",
+                                        futilewire_core::MAX_PREVIEW_IMAGE_BYTES
+                                    )),
+                                },
+                            );
+                        } else if let Some(meta) =
+                            futilewire_core::inspect_image_metadata(&art.data)
+                            && !meta.within_limits
+                        {
+                            self.workbench_ui.apply_decoded_image(
+                                ui.ctx(),
+                                key,
+                                DecodedImagePayload {
+                                    color_image: None,
+                                    meta_line: format!(
+                                        "{} · {}×{} px",
+                                        meta.format, meta.width, meta.height
+                                    ),
+                                    error: meta.reject_reason,
+                                },
+                            );
+                        } else {
+                            let data = art.data.clone();
+                            let tx = self.tx.clone();
+                            let ctx = ui.ctx().clone();
+                            thread::spawn(move || {
+                                let result =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        decode_bounded_image(&data)
+                                    }))
+                                    .unwrap_or_else(|_| {
+                                        DecodedImagePayload {
+                                            color_image: None,
+                                            meta_line: String::new(),
+                                            error: Some("图片后台解码发生内部异常".to_string()),
+                                        }
+                                    });
+                                let _ = tx.send(WorkerEvent::ImagePreviewDecoded {
+                                    capture_gen,
+                                    preview_gen,
+                                    key,
+                                    result,
+                                });
+                                ctx.request_repaint();
+                            });
+                        }
+                    }
+                }
+                #[cfg(feature = "yara")]
+                WorkbenchAction::PickYaraRules => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("YARA 规则", &["yar", "yara"])
+                        .pick_file()
+                    {
+                        self.workbench_ui.yara_rule_path = Some(path);
+                    }
+                }
+                #[cfg(feature = "yara")]
+                WorkbenchAction::ClearYaraRules => {
+                    self.workbench_ui.yara_rule_path = None;
+                }
+                #[cfg(feature = "yara")]
+                WorkbenchAction::RunYaraScan { custom_rules_path } => {
+                    self.spawn_yara_scan(custom_rules_path);
+                }
+                #[cfg(feature = "yara")]
+                WorkbenchAction::CancelYaraScan => {
+                    if let Some(flag) = self.yara_cancel.take() {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                    self.yara_gen = self.yara_gen.wrapping_add(1);
+                    self.workbench_ui.yara_scanning = false;
+                    self.workbench_ui.yara_status = Some(("已取消 YARA 扫描".to_string(), false));
                 }
             }
         }
@@ -4006,12 +4539,25 @@ impl eframe::App for FutilewireApp {
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
 
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            prune_missing_quarantine_files(&mut self.session_quarantine_files);
+            if should_confirm_close(
+                self.capture.is_some(),
+                self.has_active_background_tasks(),
+                !self.session_quarantine_files.is_empty(),
+            ) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.show_close_confirm = true;
+            }
+        }
+
         if self.sidebar_pinned {
             self.show_pinned_sidebar(ui);
         }
         self.show_header_bar(ui);
         self.show_status_bar(ui);
         self.show_tshark_dialog(&ctx);
+        self.show_close_confirm_dialog(&ctx);
 
         let bg_app = self.tokens.bg_app;
         egui::CentralPanel::default()
@@ -4159,8 +4705,30 @@ impl eframe::App for FutilewireApp {
                                 self.select_packet(pkt_idx);
                             }
                             AnalysisAction::Rescan => self.spawn_workbench_scan(),
-                            AnalysisAction::RescanWebshell { keys, try_defaults } => {
-                                self.spawn_webshell_rescan(keys, try_defaults);
+                            AnalysisAction::RescanWebshell {
+                                keys,
+                                try_defaults,
+                                extract_artifact_keys,
+                            } => {
+                                let kf = self.analysis_ui.webshell_key_file.clone();
+                                self.spawn_webshell_rescan(
+                                    keys,
+                                    try_defaults,
+                                    kf,
+                                    extract_artifact_keys,
+                                );
+                            }
+                            AnalysisAction::PickWebshellKeyFile => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("密钥字典", &["txt", "dict", "keys", "lst"])
+                                    .add_filter("所有文件", &["*"])
+                                    .pick_file()
+                                {
+                                    self.analysis_ui.webshell_key_file = Some(path);
+                                }
+                            }
+                            AnalysisAction::ClearWebshellKeyFile => {
+                                self.analysis_ui.webshell_key_file = None;
                             }
                             AnalysisAction::SendToDecode(raw) => {
                                 self.decode_ui.input_text = raw;
@@ -4527,6 +5095,7 @@ impl eframe::App for FutilewireApp {
                                                 format!("已只读隔离落盘：{}", p.display()),
                                                 false,
                                             ));
+                                            self.record_quarantined_file(p);
                                         }
                                         Err(e) => {
                                             self.wireless_ui.status_msg =
@@ -4602,6 +5171,19 @@ impl Drop for FutilewireApp {
         }
         self.cleanup_temp_decrypt_files(None);
     }
+}
+
+#[cfg(feature = "yara")]
+fn format_yara_scan_error(raw: &str) -> String {
+    let sanitized = futilewire_core::sanitize_terminal_inline(raw);
+    let inner = sanitized.strip_prefix("参数错误：").unwrap_or(&sanitized);
+    let detail = inner.strip_prefix("YARA 扫描失败：").unwrap_or(inner);
+    let mut msg = detail.to_string();
+    if msg.chars().count() > 240 {
+        msg = msg.chars().take(240).collect();
+        msg.push_str("...");
+    }
+    format!("YARA 扫描失败：{msg}")
 }
 
 #[cfg(test)]
@@ -4682,5 +5264,131 @@ mod tests {
         assert!(intel_ui.storyline_search.is_empty());
         assert!(intel_ui.export_status.is_none());
         assert!(!intel_ui.evidence_exporting);
+    }
+
+    #[test]
+    fn close_confirm_guard_and_quarantine_cleanup_safety() {
+        assert!(!should_confirm_close(false, false, false));
+        assert!(should_confirm_close(true, false, false));
+        assert!(should_confirm_close(false, true, false));
+        assert!(should_confirm_close(false, false, true));
+
+        let mut wb = WorkbenchState::default();
+        wb.selected_artifact_idx = Some(3);
+        wb.preview_hex_offset = 16384;
+        wb.yara_scanning = true;
+        wb.yara_status = Some(("done".to_string(), false));
+        wb.yara_matches.insert(1, Vec::new());
+        wb.bookmarks.push(Bookmark {
+            frame_idx: Some(0),
+            stream_id: Some(0),
+            label: "bm".to_string(),
+            note: "note".to_string(),
+        });
+        wb.reset_for_new_capture();
+        assert!(wb.selected_artifact_idx.is_none());
+        assert_eq!(wb.preview_hex_offset, 0);
+        assert!(!wb.has_cached_image());
+        assert!(!wb.yara_scanning);
+        assert!(wb.yara_matches.is_empty());
+        assert!(wb.bookmarks.is_empty());
+
+        // Quarantine cleanup refuses outside paths, unmanaged filenames, and symlinks
+        let base = std::env::temp_dir().join(format!("fw_qclean_m3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let qdir = base.join("q");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let managed_name = format!("{}.bin", "a".repeat(64));
+        let managed = qdir.join(&managed_name);
+        std::fs::write(&managed, b"quarantined").unwrap();
+        let mut perms = std::fs::metadata(&managed).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&managed, perms).unwrap();
+
+        let unmanaged = qdir.join("notes.txt");
+        std::fs::write(&unmanaged, b"keep-me").unwrap();
+        let outside = outside_dir.join(&managed_name);
+        std::fs::write(&outside, b"user-export").unwrap();
+
+        let mut set = HashSet::new();
+        set.insert(managed.clone());
+        set.insert(unmanaged.clone());
+        set.insert(outside.clone());
+
+        let (removed, skipped) = cleanup_session_quarantine_files(&set, &qdir);
+        assert_eq!(removed, 1);
+        assert_eq!(skipped, 2);
+        assert!(!managed.exists());
+        assert!(unmanaged.exists());
+        assert!(outside.exists());
+
+        // H-03 / N-04: Non-existent / non-canonicalizable root fails closed.
+        let missing_root = base.join("does_not_exist");
+        let mut missing_set = HashSet::new();
+        missing_set.insert(missing_root.join(&managed_name));
+        let (r_miss, s_miss) = cleanup_session_quarantine_files(&missing_set, &missing_root);
+        assert_eq!(r_miss, 0);
+        assert_eq!(s_miss, 1);
+
+        // H-07: Symlink inside quarantine_root pointing outside must be skipped without deleting target.
+        #[cfg(unix)]
+        {
+            let sym_name = format!("{}.bin", "b".repeat(64));
+            let sym_path = qdir.join(&sym_name);
+            let sym_target = outside_dir.join(&sym_name);
+            std::fs::write(&sym_target, b"real-outside").unwrap();
+            std::os::unix::fs::symlink(&sym_target, &sym_path).unwrap();
+            let mut sym_set = HashSet::new();
+            sym_set.insert(sym_path.clone());
+            let (r_sym, s_sym) = cleanup_session_quarantine_files(&sym_set, &qdir);
+            assert_eq!(r_sym, 0);
+            assert_eq!(s_sym, 1);
+            assert!(sym_target.exists());
+        }
+
+        // N-06: prune_missing_quarantine_files removes stale entries and retains existing ones.
+        let mut prune_set = HashSet::new();
+        prune_set.insert(managed); // already deleted
+        prune_set.insert(unmanaged.clone()); // still exists
+        prune_missing_quarantine_files(&mut prune_set);
+        assert_eq!(prune_set.len(), 1);
+        assert!(prune_set.contains(&unmanaged));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "yara")]
+    #[test]
+    fn format_yara_scan_error_deduplicates_and_truncates() {
+        assert_eq!(
+            format_yara_scan_error("YARA 扫描失败：超时"),
+            "YARA 扫描失败：超时"
+        );
+        assert_eq!(
+            format_yara_scan_error("参数错误：YARA 扫描失败：超时"),
+            "YARA 扫描失败：超时"
+        );
+        assert_eq!(
+            format_yara_scan_error("参数错误：YARA 规则编译失败：bad rule"),
+            "YARA 扫描失败：YARA 规则编译失败：bad rule"
+        );
+        assert_eq!(
+            format_yara_scan_error("YARA 扫描后台线程发生内部异常"),
+            "YARA 扫描失败：YARA 扫描后台线程发生内部异常"
+        );
+
+        let long_detail = "x".repeat(250);
+        let formatted = format_yara_scan_error(&format!("参数错误：YARA 扫描失败：{long_detail}"));
+        let expected = format!("YARA 扫描失败：{}...", "x".repeat(240));
+        assert_eq!(formatted, expected);
+
+        let with_ctrl = "参数错误：YARA 扫描失败：bad\x1b[31mrule\nline";
+        let sanitized = format_yara_scan_error(with_ctrl);
+        assert!(sanitized.starts_with("YARA 扫描失败："));
+        assert!(!sanitized.contains('\x1b'));
+        assert!(!sanitized.contains('\n'));
     }
 }

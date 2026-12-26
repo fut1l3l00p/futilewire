@@ -91,7 +91,7 @@ cargo build --release --workspace
 | --- | --- | --- | --- | --- | --- |
 | M1 | 批次 A：TLS 解密回灌与 JA3/JA3S | `tshark` `--keylog`/DSB 回灌（CLI+GUI）+ 纯 Rust JA3/JA3S 过滤与总览 | v0.2.0 | 合成 TLS 流量可解密回灌并生成一致 JA3/JA3S；无 `tshark` 优雅降级；零密钥泄漏 | 已完成 |
 | M2 | 批次 C：子 PCAP、证据包与 ATT&CK | 子 PCAP/PCAPNG 导出、离线证据包（HTML/JSON/CSV/MD/`SHA256SUMS.txt`）+ `--redact`、`Storyline` ATT&CK 映射 | M1（可独立开发，联合验收） | 子 PCAP 可复读；HTML 零外链零 XSS；CSV 防公式注入；`--redact` 脱敏一致；拒绝覆盖与抓包目录写入 | 已完成 |
-| M3 | 批次 D：预览、提密、GUI YARA 与桌面加固 | Artifact 内联预览、Webshell `--key-file`/上传包提密、GUI 可选 `yara-x`、防误关/隔离区清理提示/便携 `data/`、`write_quarantined_artifact` `hard_link` 加固 | M1–M2 | 畸形 PE/大图不 panic 且有界；字典上限生效；GUI `--features yara` 编译测试通过；退出与隔离提示正常 | 待开工 |
+| M3 | 批次 D：预览、提密、GUI YARA 与桌面加固 | Artifact 内联预览、Webshell `--key-file`/上传包提密、GUI 可选 `yara-x`、防误关/隔离区清理提示/便携 `data/`、`write_quarantined_artifact` `hard_link` 加固 | M1–M2 | 畸形 PE/大图不 panic 且有界；字典上限生效；GUI `--features yara` 编译测试通过；退出与隔离提示正常 | 已完成 |
 | M4 | 批次 B（顺延）：认证爆破与内网异常 | 明文/Token/可选 `tshark` 认证与横向移动聚合 + ARP/DHCP/ICMP Redirect 异常 | M1–M3 | 依据届时优先级确认留入 `v0.3.0` 还是拆至 `v0.3.x` | 顺延 |
 | M5 | `v0.3.0` 审计收口与发布 | 第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审，其余轮次 `Helium (Medium)` 单审（禁 GLM）、全修 `P0–P3`、`Cargo.toml` 升 `0.3.0`、`release-check`、便携同步、`tag/push` | M1–M3（及是否含 M4 的最终确认） | 全部 CI 命令 exit 0、审计闭环、无脱敏阻断、远端 `v0.3.0` tag 发布 | 待开工 |
 
@@ -102,10 +102,10 @@ cargo build --release --workspace
 - [x] M2：过滤结果支持流式导出子 PCAP/PCAPNG，保留原时间戳与 linktype，可被本工具与 `tshark` 正常读取，且拒绝覆盖既有文件或写入抓包目录
 - [x] M2：离线证据包包含转义 HTML（零外链/零脚本）、JSON、CSV（防公式注入）、Markdown 与准确的 `SHA256SUMS.txt`；`--redact` 对敏感字段做一致性脱敏
 - [x] M2：`Storyline` 报告与 GUI 视图输出 ATT&CK 战术/技术编号与命中依据
-- [ ] M3：Artifact 内联预览支持文本、Hex、受限尺寸图片与只读 PE 节熵（畸形输入容错不崩溃、无磁盘执行风险）
-- [ ] M3：Webshell 检测支持有界 `--key-file` 字典与从上传包提取候选密钥，命中率提升且不产生无界尝试
-- [ ] M3：GUI `--features yara` 接入 `yara-x`（无 `protoc`），规则扫描可取消且有界；防误关确认、隔离区退出清理提示与便携同级 `data/` 生效
-- [ ] M3：`write_quarantined_artifact` 在 Windows 下改为 `hard_link` 优先（仅 `ErrorKind::Unsupported` 回退 `rename`），消除窄 TOCTOU 窗口
+- [x] M3：Artifact 内联预览支持文本、Hex、受限尺寸图片与只读 PE 节熵（畸形输入容错不崩溃、无磁盘执行风险）
+- [x] M3：Webshell 检测支持有界 `--key-file` 字典与从上传包提取候选密钥，命中率提升且不产生无界尝试
+- [x] M3：GUI `--features yara` 接入 `yara-x`（无 `protoc`），规则扫描可取消且有界；防误关确认、隔离区退出清理提示与便携同级 `data/` 生效
+- [x] M3：`write_quarantined_artifact` 在 Windows 下改为 `hard_link` 优先（仅 `ErrorKind::Unsupported` 回退 `rename`），消除窄 TOCTOU 窗口
 - [ ] M4（顺延确认）：完成批次 B 设计评审，明确并入 `v0.3.0` 或移入 `v0.3.x`
 - [ ] M5：完成第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审与必要复审（禁 GLM），全部确认 `P0–P3` 修复并通过全部 CI 命令、`release-check` 与便携同步后打 `v0.3.0` tag 并推送
 

@@ -10,6 +10,7 @@ pub mod filter;
 pub mod http;
 pub mod intel;
 pub mod model;
+pub mod preview;
 pub mod protocols;
 pub mod reader;
 pub mod reassembly;
@@ -79,6 +80,13 @@ pub use model::{
     StreamSegment, StreamSummary, TransportProto, linktype, proto, sanitize_terminal_inline,
     sanitize_terminal_text,
 };
+pub use preview::{
+    HexPreviewPage, ImagePreviewMeta, MAX_PE_ENTROPY_TOTAL_BYTES, MAX_PE_SECTIONS,
+    MAX_PREVIEW_HEX_PAGE_BYTES, MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_IMAGE_DIM,
+    MAX_PREVIEW_IMAGE_PIXELS, MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES,
+    PE_HIGH_ENTROPY_THRESHOLD, PePreview, PeSectionInfo, TextPreview, inspect_image_metadata,
+    parse_pe_sections, preview_hex_page, preview_text,
+};
 pub use protocols::{ParsedPacket, parse_packet};
 pub use reader::{index_capture, index_capture_cancellable};
 pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStreamAssembler};
@@ -102,11 +110,13 @@ pub use web_audit::{
     audit_http_transactions_cancellable, normalize_for_audit,
 };
 pub use webshell::{
+    MAX_AUTO_CANDIDATE_KEYS, MAX_KEY_FILE_BYTES, MAX_KEY_FILE_KEYS, MAX_KEY_LEN_BYTES,
     MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_BODY_BYTES,
     MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, TunnelFinding,
     TunnelKind, WebshellConfidence, WebshellFamily, WebshellFinding, WebshellKeyConfig,
     analyze_proxy_tunnels, analyze_proxy_tunnels_cancellable, analyze_webshells,
-    analyze_webshells_cancellable,
+    analyze_webshells_cancellable, analyze_webshells_with_extra_keys,
+    extract_candidate_keys_from_artifacts, load_webshell_key_file,
 };
 pub use wifi::{
     DeauthEvent, Hc22000Entry, Hc22000Kind, MAX_HC22000_LINES, MAX_WIFI_APS, MAX_WIFI_CLIENTS,
