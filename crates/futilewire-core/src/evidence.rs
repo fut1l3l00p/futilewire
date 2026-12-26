@@ -795,14 +795,14 @@ impl Redactor {
                 self.capture_literals.push(candidate);
             }
         }
-        if let Some(name) = path.file_name().map(|n| n.to_string_lossy().to_string())
+        if let Some(name) = raw.rsplit(['/', '\\']).find(|s| !s.is_empty())
             && name.len() >= 3
             && !self
                 .capture_literals
                 .iter()
-                .any(|existing| existing.eq_ignore_ascii_case(&name))
+                .any(|existing| existing.eq_ignore_ascii_case(name))
         {
-            self.capture_literals.push(name);
+            self.capture_literals.push(name.to_string());
         }
         self.capture_literals
             .sort_by_key(|s| std::cmp::Reverse(s.len()));

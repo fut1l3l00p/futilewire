@@ -3285,13 +3285,22 @@ mod tests {
         assert!(elapsed.as_secs() < 10, "elapsed={elapsed:?}");
     }
 
+    fn create_private_test_dir(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
     #[test]
     fn quarantine_refuses_directory_target_without_touching_it() {
         let base = temp_base("qdir");
         let cap_dir = base.join("caps");
         let qdir = base.join("q");
         std::fs::create_dir_all(&cap_dir).unwrap();
-        std::fs::create_dir_all(&qdir).unwrap();
+        create_private_test_dir(&qdir);
         let artifact = build_obex_artifact(
             1,
             0,
@@ -3316,7 +3325,7 @@ mod tests {
         let cap_dir = base.join("caps");
         let qdir = base.join("q");
         std::fs::create_dir_all(&cap_dir).unwrap();
-        std::fs::create_dir_all(&qdir).unwrap();
+        create_private_test_dir(&qdir);
         let artifact = build_obex_artifact(
             1,
             0,
@@ -3494,7 +3503,7 @@ mod tests {
         let cap_dir = base.join("caps");
         let qdir = base.join("q");
         std::fs::create_dir_all(&cap_dir).unwrap();
-        std::fs::create_dir_all(&qdir).unwrap();
+        create_private_test_dir(&qdir);
         let artifact = build_obex_artifact(
             1,
             0,

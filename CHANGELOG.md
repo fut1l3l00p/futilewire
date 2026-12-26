@@ -2,6 +2,15 @@
 
 本项目遵循语义化版本（SemVer `0.X.Y`）。本文件记录各版本实际已合入并验证的能力与修复。
 
+## [0.3.2] - 2026-12-26
+
+修复 `v0.3.1`（`ed090f5`）在 Linux CI（`ubuntu-latest`）捕获的两类跨平台单测失败：
+
+- **脱敏抓包文件名跨平台解析（`evidence.rs`）**：`Redactor::redact_capture_path` 改为同时按 `/` 与 `\` 切分提取文件名（避免 POSIX 下将 `\` 视为普通字符导致 Windows 抓包路径 basename 漏脱敏），保留 `len >= 3` 过滤与最长优先去重。
+- **隔离区测试目录权限（`extract.rs`）**：在 `quarantine_refuses_directory_target_without_touching_it`、`quarantine_refuses_symlink_target_without_touching_victim` 与 `quarantine_hard_link_refuses_overwrite_and_leaves_no_temp_file` 中，创建 `qdir` 后于 Unix 下设为 `0o700` 私有目录权限，满足 `write_quarantined_artifact` 的私有目录校验。
+
+---
+
 ## [0.3.1] - 2026-12-26
 
 CI 绿灯、许可合规补齐与路线图重排：
