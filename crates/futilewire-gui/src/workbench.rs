@@ -5,12 +5,13 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, U
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     ArtifactRisk, ArtifactSource, CaptureIndex, ClueHit, ClueKind, ExtractedArtifact, HttpPathNode,
-    MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
+    HttpTransaction, MAX_CARVED_GLOBAL_BYTES, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_PIXELS,
-    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, PePreview, YaraMatch,
+    MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, NoiseDecision, NoiseSafetySignals,
+    NoiseWhitelistConfig, PePreview, WebFinding, WebshellFinding, YaraMatch,
     carve_polyglot_children_with_budget, default_quarantine_dir, inspect_image_metadata,
     is_dangerous_extension, parse_pe_sections, preview_hex_page, preview_text,
-    sanitize_terminal_inline, write_quarantined_artifact,
+    sanitize_terminal_inline, web_audit::Severity, write_quarantined_artifact,
 };
 
 use crate::theme::ThemeTokens;
@@ -75,6 +76,8 @@ pub enum WorkbenchAction {
     },
     #[cfg(feature = "yara")]
     CancelYaraScan,
+    NoiseWhitelistChanged,
+    ImportNoiseRules,
 }
 
 pub(crate) struct DecodedImagePayload {
@@ -114,6 +117,12 @@ pub struct WorkbenchState {
     pub hide_404: bool,
     pub fold_static: bool,
     pub http_search: String,
+    pub noise_editor_open: bool,
+    pub noise_domains_input: String,
+    pub noise_cidrs_input: String,
+    pub noise_prefixes_input: String,
+    pub noise_ja3_input: String,
+    pub noise_inputs_synced: bool,
 
     pub clue_regex_input: String,
     pub clues_is_regex: bool,
@@ -144,6 +153,12 @@ impl Default for WorkbenchState {
             hide_404: false,
             fold_static: false,
             http_search: String::new(),
+            noise_editor_open: false,
+            noise_domains_input: String::new(),
+            noise_cidrs_input: String::new(),
+            noise_prefixes_input: String::new(),
+            noise_ja3_input: String::new(),
+            noise_inputs_synced: false,
             clue_regex_input: String::new(),
             clues_is_regex: false,
             bookmarks: Vec::new(),
@@ -342,6 +357,10 @@ pub fn show_workbench(
     evidence_capture_path: &std::path::Path,
     artifacts: &mut Vec<ExtractedArtifact>,
     http_paths: &[HttpPathNode],
+    http_txns: &[HttpTransaction],
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    noise_whitelist: &mut NoiseWhitelistConfig,
     clues: &[ClueHit],
     scanning: bool,
     state: &mut WorkbenchState,
@@ -408,7 +427,19 @@ pub fn show_workbench(
                 show_artifacts_tab(ui, t, cap, evidence_capture_path, artifacts, state).or(action);
         }
         WorkbenchSubTab::HttpTree => {
-            action = show_http_tree_tab(ui, t, cap, http_paths, state).or(action);
+            action = show_http_tree_tab(
+                ui,
+                t,
+                cap,
+                http_paths,
+                http_txns,
+                artifacts,
+                web_findings,
+                webshell_findings,
+                noise_whitelist,
+                state,
+            )
+            .or(action);
         }
         WorkbenchSubTab::Clues => {
             action = show_clues_tab(ui, t, cap, clues, state).or(action);
@@ -1489,14 +1520,38 @@ fn show_artifacts_tab(
     action
 }
 
+fn sync_noise_inputs_from_config(state: &mut WorkbenchState, cfg: &NoiseWhitelistConfig) {
+    state.noise_domains_input = cfg.domains.join(", ");
+    state.noise_cidrs_input = cfg.cidrs.join(", ");
+    state.noise_prefixes_input = cfg.url_prefixes.join(", ");
+    state.noise_ja3_input = cfg.ja3.join(", ");
+    state.noise_inputs_synced = true;
+}
+
+fn parse_rule_list(s: &str) -> Vec<String> {
+    s.split([',', ';', '\n'])
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_http_tree_tab(
     ui: &mut Ui,
     t: &ThemeTokens,
     cap: &CaptureIndex,
     http_paths: &[HttpPathNode],
+    http_txns: &[HttpTransaction],
+    artifacts: &[ExtractedArtifact],
+    web_findings: &[WebFinding],
+    webshell_findings: &[WebshellFinding],
+    noise_whitelist: &mut NoiseWhitelistConfig,
     state: &mut WorkbenchState,
 ) -> Option<WorkbenchAction> {
     let mut action = None;
+    if !state.noise_inputs_synced {
+        sync_noise_inputs_from_config(state, noise_whitelist);
+    }
 
     card_frame(t).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -1510,28 +1565,245 @@ fn show_http_tree_tab(
                     .hint_text("筛选 Host / Path...")
                     .desired_width(200.0),
             );
+            let wl_label = if noise_whitelist.is_empty() {
+                "降噪白名单...".to_string()
+            } else {
+                format!("降噪白名单 ({})...", noise_whitelist.rule_count())
+            };
+            if ui.small_button(wl_label).clicked() {
+                state.noise_editor_open = !state.noise_editor_open;
+            }
+            if ui.small_button("导入规则 JSON").clicked() {
+                action = Some(WorkbenchAction::ImportNoiseRules);
+            }
         });
+
+        if state.noise_editor_open {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.label(
+                RichText::new("自定义降噪白名单（命中魔数伪装 / 非 GET/HEAD/OPTIONS / 夹带 / 高危告警时强制豁免绝不隐藏）")
+                    .size(10.8)
+                    .color(t.text_muted),
+            );
+            egui::Grid::new("noise_wl_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("域名/后缀:").size(11.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.noise_domains_input)
+                            .hint_text("cdn.example.com, .static.test")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("IP/CIDR:").size(11.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.noise_cidrs_input)
+                            .hint_text("10.0.0.0/8, 2001:db8::/32")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("URL 前缀:").size(11.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.noise_prefixes_input)
+                            .hint_text("/static/, /assets/")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                    ui.label(RichText::new("JA3 指纹:").size(11.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut state.noise_ja3_input)
+                            .hint_text("32位小写十六进制 JA3")
+                            .desired_width(420.0),
+                    );
+                    ui.end_row();
+                });
+            ui.horizontal(|ui| {
+                if ui.small_button("应用并保存").clicked() {
+                    *noise_whitelist = NoiseWhitelistConfig {
+                        domains: parse_rule_list(&state.noise_domains_input),
+                        cidrs: parse_rule_list(&state.noise_cidrs_input),
+                        url_prefixes: parse_rule_list(&state.noise_prefixes_input),
+                        ja3: parse_rule_list(&state.noise_ja3_input),
+                    }
+                    .normalized();
+                    sync_noise_inputs_from_config(state, noise_whitelist);
+                    action = Some(WorkbenchAction::NoiseWhitelistChanged);
+                }
+                if ui.small_button("清空规则").clicked() {
+                    *noise_whitelist = NoiseWhitelistConfig::default();
+                    sync_noise_inputs_from_config(state, noise_whitelist);
+                    action = Some(WorkbenchAction::NoiseWhitelistChanged);
+                }
+            });
+        }
     });
 
-    ui.add_space(8.0);
+    ui.add_space(6.0);
+
+    // Index safety signals (suspicious methods, anomalous responses, alerts, polyglots) & IPs.
+    #[derive(Default)]
+    struct PathAggSignals {
+        suspicious_method: Option<String>,
+        anomalous_response: Option<String>,
+        high_alert: Option<String>,
+        polyglot_or_trailing: bool,
+        spoof_reason: Option<String>,
+        ips: Vec<std::net::IpAddr>,
+    }
+
+    let mut path_signals: HashMap<(&str, &str), PathAggSignals> = HashMap::new();
+    for tx in http_txns {
+        let entry = path_signals
+            .entry((tx.host.as_str(), tx.path.as_str()))
+            .or_default();
+        let tx_sig = NoiseSafetySignals::from_http_txn(tx, None);
+        if entry.suspicious_method.is_none() {
+            entry.suspicious_method = tx_sig.suspicious_method;
+        }
+        if entry.anomalous_response.is_none() {
+            entry.anomalous_response = tx_sig.anomalous_response;
+        }
+        if entry.ips.len() < 8
+            && let Some(s) = cap.streams.get(tx.stream_id as usize)
+        {
+            if !entry.ips.contains(&s.src_ip) {
+                entry.ips.push(s.src_ip);
+            }
+            if !entry.ips.contains(&s.dst_ip) {
+                entry.ips.push(s.dst_ip);
+            }
+        }
+    }
+
+    let mut stream_high_alert: HashMap<(u32, &str), String> = HashMap::new();
+    for f in web_findings {
+        if matches!(f.severity, Severity::High | Severity::Critical) {
+            stream_high_alert
+                .entry((f.stream_id, f.path.as_str()))
+                .or_insert_with(|| format!("{}: {}", f.category.label(), f.rule));
+        }
+    }
+    for f in webshell_findings {
+        stream_high_alert
+            .entry((f.stream_id, f.path.as_str()))
+            .or_insert_with(|| format!("Webshell ({})", f.family.label()));
+    }
+
+    let mut polyglot_streams: HashSet<u32> = HashSet::new();
+    let mut spoof_streams: HashSet<u32> = HashSet::new();
+    for a in artifacts {
+        if a.risks
+            .iter()
+            .any(|r| matches!(r, ArtifactRisk::PolyglotTail | ArtifactRisk::EmbeddedMagic))
+        {
+            polyglot_streams.insert(a.stream_id);
+        }
+        if a.risks
+            .iter()
+            .any(|r| matches!(r, ArtifactRisk::ExtMismatch))
+        {
+            spoof_streams.insert(a.stream_id);
+        }
+    }
+
+    for n in http_paths {
+        let entry = path_signals
+            .entry((n.host.as_str(), n.path.as_str()))
+            .or_default();
+        for &sid in &n.stream_ids {
+            if entry.high_alert.is_none()
+                && let Some(a) = stream_high_alert.get(&(sid, n.path.as_str()))
+            {
+                entry.high_alert = Some(a.clone());
+            }
+            if polyglot_streams.contains(&sid) {
+                entry.polyglot_or_trailing = true;
+            }
+            if entry.spoof_reason.is_none() && spoof_streams.contains(&sid) {
+                entry.spoof_reason = Some("提取产物存在魔数/扩展名不匹配".to_string());
+            }
+        }
+    }
 
     let needle = state.http_search.trim().to_ascii_lowercase();
-    let mut rows: Vec<&HttpPathNode> = http_paths
-        .iter()
-        .filter(|n| {
-            if state.hide_404 && n.all_404 && !n.spoof_exempt {
-                return false;
+    let mut suppressed_cnt = 0usize;
+    let mut exempt_cnt = 0usize;
+    let mut rows: Vec<(&HttpPathNode, NoiseDecision, bool)> = Vec::new();
+    for n in http_paths {
+        let mut sig = NoiseSafetySignals::from_http_path_node(n);
+        let ips = if let Some(agg) = path_signals.get(&(n.host.as_str(), n.path.as_str())) {
+            if sig.suspicious_method.is_none() {
+                sig.suspicious_method = agg.suspicious_method.clone();
             }
-            if state.fold_static && n.is_static && !n.spoof_exempt {
-                return false;
+            if sig.anomalous_response.is_none() {
+                sig.anomalous_response = agg.anomalous_response.clone();
             }
-            needle.is_empty()
-                || n.host.to_ascii_lowercase().contains(&needle)
-                || n.path.to_ascii_lowercase().contains(&needle)
-        })
-        .collect();
-    // Always float spoofed anomalies to the top.
-    rows.sort_by_key(|n| (!n.spoof_exempt, std::cmp::Reverse(n.count)));
+            if sig.high_severity_alert.is_none() {
+                sig.high_severity_alert = agg.high_alert.clone();
+            }
+            if agg.polyglot_or_trailing {
+                sig.polyglot_or_trailing = true;
+            }
+            if !sig.spoof_exempt && agg.spoof_reason.is_some() {
+                sig.spoof_exempt = true;
+                sig.spoof_reason = agg.spoof_reason.clone();
+            }
+            agg.ips.as_slice()
+        } else {
+            &[]
+        };
+        let has_safety_exemption = sig.exemption_reason().is_some();
+        if state.hide_404 && n.all_404 && !has_safety_exemption {
+            continue;
+        }
+        if state.fold_static && n.is_static && !has_safety_exemption {
+            continue;
+        }
+        let decision = noise_whitelist.evaluate(
+            (!n.host.is_empty()).then_some(n.host.as_str()),
+            ips,
+            (!n.path.is_empty()).then_some(n.path.as_str()),
+            None,
+            &sig,
+        );
+        match &decision {
+            NoiseDecision::Suppress { .. } => {
+                suppressed_cnt += 1;
+                continue;
+            }
+            NoiseDecision::Exempt { .. } => {
+                exempt_cnt += 1;
+            }
+            NoiseDecision::Keep => {}
+        }
+        if !needle.is_empty()
+            && !n.host.to_ascii_lowercase().contains(&needle)
+            && !n.path.to_ascii_lowercase().contains(&needle)
+        {
+            continue;
+        }
+        rows.push((n, decision, has_safety_exemption));
+    }
+    // Always float spoofed, safety-flagged, and whitelist-exempt anomalies to the top.
+    rows.sort_by_key(|(n, d, has_sig)| {
+        (
+            !(n.spoof_exempt || d.is_exempt() || *has_sig),
+            std::cmp::Reverse(n.count),
+        )
+    });
+
+    if suppressed_cnt > 0 || exempt_cnt > 0 {
+        ui.label(
+            RichText::new(format!(
+                "降噪统计：已折叠 {suppressed_cnt} 条白名单路径 | 安全豁免置顶 {exempt_cnt} 条"
+            ))
+            .size(11.0)
+            .color(if exempt_cnt > 0 { t.err } else { t.text_muted }),
+        );
+        ui.add_space(4.0);
+    }
 
     card_frame(t).show(ui, |ui| {
         if rows.is_empty() {
@@ -1542,7 +1814,7 @@ fn show_http_tree_tab(
             .id_salt("http_path_tree_table")
             .striped(true)
             .resizable(true)
-            .column(Column::initial(84.0).at_least(66.0))
+            .column(Column::initial(96.0).at_least(72.0))
             .column(Column::initial(160.0).at_least(100.0))
             .column(Column::initial(260.0).at_least(140.0))
             .column(Column::initial(64.0).at_least(48.0))
@@ -1558,18 +1830,26 @@ fn show_http_tree_tab(
             })
             .body(|body| {
                 body.rows(23.0, rows.len(), |mut row| {
-                    let n = rows[row.index()];
+                    let (n, ref decision, _has_sig) = rows[row.index()];
                     row.col(|ui| {
-                        let (lbl, color) = if n.spoof_exempt {
-                            ("伪装异常!", t.err)
-                        } else if n.all_404 {
-                            ("全 404", t.text_muted)
-                        } else if n.is_static {
-                            ("静态资源", t.text_secondary)
-                        } else {
-                            ("动态路径", t.ok)
+                        let (lbl, color, tip) = match decision {
+                            NoiseDecision::Exempt {
+                                matched_rule,
+                                reason,
+                            } => (
+                                "白名单豁免!",
+                                t.err,
+                                Some(format!("命中 {matched_rule}，因 {reason} 强制豁免")),
+                            ),
+                            _ if n.spoof_exempt => ("伪装异常!", t.err, None),
+                            _ if n.all_404 => ("全 404", t.text_muted, None),
+                            _ if n.is_static => ("静态资源", t.text_secondary, None),
+                            _ => ("动态路径", t.ok, None),
                         };
-                        ui.label(RichText::new(lbl).size(11.2).strong().color(color));
+                        let resp = ui.label(RichText::new(lbl).size(11.2).strong().color(color));
+                        if let Some(tmsg) = tip {
+                            resp.on_hover_text(tmsg);
+                        }
                     });
                     row.col(|ui| {
                         ui.add(

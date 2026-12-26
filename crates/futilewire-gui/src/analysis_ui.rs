@@ -3,9 +3,10 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    CaptureIndex, DnsCovertChannel, IcmpCovertResult, MAX_TUNNEL_FINDINGS, MAX_WEBSHELL_FINDINGS,
-    MAX_WEBSHELL_KEYS, Severity, SqlBlindResult, TunnelFinding, UsbHidResult, WebFinding,
-    WebVulnCategory, WebshellConfidence, WebshellFinding,
+    CaptureIndex, DnsCovertChannel, DnsDeepReport, IcmpCovertResult, MAX_TUNNEL_FINDINGS,
+    MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, MailReport, Severity, SqlBlindResult, TunnelFinding,
+    UsbHidResult, WebFinding, WebVulnCategory, WebshellConfidence, WebshellFinding, WsReport,
+    sanitize_terminal_inline,
 };
 
 use crate::theme::ThemeTokens;
@@ -14,6 +15,9 @@ use crate::theme::ThemeTokens;
 pub enum AnalysisSubTab {
     WebAudit,
     Webshell,
+    WebSocket,
+    Mail,
+    DnsDeep,
     SqlBlind,
     Covert,
     UsbHid,
@@ -42,6 +46,11 @@ pub struct AnalysisUiState {
     pub category_filter: Option<WebVulnCategory>,
     pub search_text: String,
     pub selected_finding_idx: Option<usize>,
+    pub selected_ws_session_idx: Option<usize>,
+    pub selected_ws_msg_idx: Option<usize>,
+    pub selected_mail_idx: Option<usize>,
+    pub mail_show_html: bool,
+    pub dns_deep_filter: String,
     pub webshell_keys_input: String,
     pub webshell_no_defaults: bool,
     pub webshell_key_file: Option<std::path::PathBuf>,
@@ -66,6 +75,11 @@ impl Default for AnalysisUiState {
             category_filter: None,
             search_text: String::new(),
             selected_finding_idx: None,
+            selected_ws_session_idx: None,
+            selected_ws_msg_idx: None,
+            selected_mail_idx: None,
+            mail_show_html: false,
+            dns_deep_filter: String::new(),
             webshell_keys_input: String::new(),
             webshell_no_defaults: false,
             webshell_key_file: None,
@@ -89,6 +103,9 @@ impl AnalysisUiState {
     pub fn reset_for_new_capture(&mut self) {
         self.reset_caches();
         self.selected_finding_idx = None;
+        self.selected_ws_session_idx = None;
+        self.selected_ws_msg_idx = None;
+        self.selected_mail_idx = None;
         self.selected_webshell_idx = None;
         self.webshell_key_file = None;
     }
@@ -127,6 +144,9 @@ pub fn show_analysis_view(
     web_findings: &[WebFinding],
     webshell_findings: &[WebshellFinding],
     tunnel_findings: &[TunnelFinding],
+    ws_report: &WsReport,
+    mail_report: &MailReport,
+    dns_deep_report: &DnsDeepReport,
     sql_blinds: &[SqlBlindResult],
     dns_coverts: &[DnsCovertChannel],
     icmp_coverts: &[IcmpCovertResult],
@@ -152,6 +172,27 @@ pub fn show_analysis_view(
                     "Webshell 与隧道 ({}/{})",
                     webshell_findings.len(),
                     tunnel_findings.len()
+                ),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                AnalysisSubTab::WebSocket,
+                format!("WebSocket ({})", ws_report.sessions.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                AnalysisSubTab::Mail,
+                format!("邮件钓鱼 ({})", mail_report.messages.len()),
+            );
+            ui.selectable_value(
+                &mut state.sub_tab,
+                AnalysisSubTab::DnsDeep,
+                format!(
+                    "深度 DNS ({})",
+                    dns_deep_report.nxdomain_bursts.len()
+                        + dns_deep_report.dga_candidates.len()
+                        + dns_deep_report.doh_dot_endpoints.len()
+                        + dns_deep_report.fast_flux_domains.len()
                 ),
             );
             ui.selectable_value(
@@ -202,6 +243,15 @@ pub fn show_analysis_view(
                 state,
             )
             .or(action);
+        }
+        AnalysisSubTab::WebSocket => {
+            action = show_websocket_tab(ui, t, cap, ws_report, state).or(action);
+        }
+        AnalysisSubTab::Mail => {
+            action = show_mail_tab(ui, t, cap, mail_report, state).or(action);
+        }
+        AnalysisSubTab::DnsDeep => {
+            action = show_dns_deep_tab(ui, t, cap, dns_deep_report, state).or(action);
         }
         AnalysisSubTab::SqlBlind => {
             action = show_sql_blind_tab(ui, t, sql_blinds).or(action);
@@ -1242,4 +1292,693 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
             }
         }
     });
+}
+
+fn show_websocket_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    cap: &CaptureIndex,
+    report: &WsReport,
+    state: &mut AnalysisUiState,
+) -> Option<AnalysisAction> {
+    let mut action = None;
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "会话 {} | 总消息 {} | 总字节 {} B | 畸形帧 {}{}",
+                    report.sessions.len(),
+                    report.total_messages,
+                    report.total_bytes,
+                    report.malformed_frames,
+                    if report.truncated {
+                        " | [已截断]"
+                    } else {
+                        ""
+                    }
+                ))
+                .size(11.5)
+                .color(if report.malformed_frames > 0 || report.truncated {
+                    t.warn
+                } else {
+                    t.text_secondary
+                }),
+            );
+        });
+        for n in &report.notes {
+            ui.label(
+                RichText::new(format!("• {n}"))
+                    .size(10.8)
+                    .color(t.text_muted),
+            );
+        }
+    });
+    ui.add_space(6.0);
+
+    if report.sessions.is_empty() {
+        card_frame(t).show(ui, |ui| {
+            ui.label(RichText::new("未检测到 HTTP 101 WebSocket 升级会话。").color(t.text_muted));
+        });
+        return None;
+    }
+
+    let sel_s = state
+        .selected_ws_session_idx
+        .filter(|&i| i < report.sessions.len())
+        .unwrap_or(0);
+    state.selected_ws_session_idx = Some(sel_s);
+
+    card_frame(t).show(ui, |ui| {
+        ui.label(RichText::new("WebSocket 会话").strong().size(12.0));
+        ui.add_space(4.0);
+        TableBuilder::new(ui)
+            .id_salt("ws_sessions_table")
+            .striped(true)
+            .max_scroll_height(150.0)
+            .column(Column::initial(66.0).at_least(54.0))
+            .column(Column::initial(220.0).at_least(140.0))
+            .column(Column::initial(180.0).at_least(100.0))
+            .column(Column::initial(64.0).at_least(48.0))
+            .column(Column::initial(56.0).at_least(44.0))
+            .column(Column::remainder().at_least(120.0))
+            .header(22.0, |mut h| {
+                for name in ["流", "端点", "Host / URI", "消息", "畸形", "操作"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.0).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, report.sessions.len(), |mut row| {
+                    let idx = row.index();
+                    let s = &report.sessions[idx];
+                    let selected = idx == sel_s;
+                    row.set_selected(selected);
+                    row.col(|ui| {
+                        let ord = format_stream_ord(cap, s.stream_id);
+                        if ui.selectable_label(selected, format!("#{ord}")).clicked() {
+                            state.selected_ws_session_idx = Some(idx);
+                            state.selected_ws_msg_idx = None;
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}:{} → {}:{}",
+                                s.src_ip, s.src_port, s.dst_ip, s.dst_port
+                            ))
+                            .monospace()
+                            .size(10.8),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{}{}", s.host, s.uri))
+                                    .monospace()
+                                    .size(10.8),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(s.message_count.to_string())
+                                .monospace()
+                                .size(11.0),
+                        );
+                    });
+                    row.col(|ui| {
+                        let c = if s.malformed_frames > 0 {
+                            t.err
+                        } else {
+                            t.text_muted
+                        };
+                        ui.label(
+                            RichText::new(s.malformed_frames.to_string())
+                                .color(c)
+                                .size(11.0),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("追踪流").clicked() {
+                                action = Some(AnalysisAction::FollowStream(s.stream_id));
+                            }
+                            if s.first_frame > 0
+                                && ui.small_button(format!("帧 #{}", s.first_frame)).clicked()
+                            {
+                                action = Some(AnalysisAction::JumpPacket(s.first_frame - 1));
+                            }
+                        });
+                    });
+                });
+            });
+    });
+
+    ui.add_space(6.0);
+    let session = &report.sessions[sel_s];
+    card_frame(t).show(ui, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "消息明细（共 {} 条，子协议：{}）",
+                session.messages.len(),
+                session.subprotocol.as_deref().unwrap_or("—")
+            ))
+            .strong()
+            .size(12.0),
+        );
+        ui.add_space(4.0);
+        if session.messages.is_empty() {
+            ui.label(RichText::new("该会话暂无可解析的 WebSocket 帧。").color(t.text_muted));
+            return;
+        }
+        let sel_m = state
+            .selected_ws_msg_idx
+            .filter(|&i| i < session.messages.len())
+            .unwrap_or(0);
+        TableBuilder::new(ui)
+            .id_salt("ws_messages_table")
+            .striped(true)
+            .max_scroll_height(190.0)
+            .column(Column::initial(42.0).at_least(36.0))
+            .column(Column::initial(48.0).at_least(40.0))
+            .column(Column::initial(84.0).at_least(70.0))
+            .column(Column::initial(64.0).at_least(50.0))
+            .column(Column::initial(48.0).at_least(40.0))
+            .column(Column::initial(48.0).at_least(40.0))
+            .column(Column::remainder().at_least(160.0))
+            .header(22.0, |mut h| {
+                for name in ["#", "方向", "类型", "长度", "分片", "掩码", "预览"] {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.0).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, session.messages.len(), |mut row| {
+                    let midx = row.index();
+                    let m = &session.messages[midx];
+                    let selected = midx == sel_m;
+                    row.set_selected(selected);
+                    row.col(|ui| {
+                        if ui.selectable_label(selected, m.index.to_string()).clicked() {
+                            state.selected_ws_msg_idx = Some(midx);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(m.direction.label()).size(10.8));
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(m.opcode.label()).size(10.8));
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} B", m.payload_len))
+                                .monospace()
+                                .size(10.8),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(
+                            RichText::new(m.fragment_count.to_string())
+                                .monospace()
+                                .size(10.8),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(if m.masked { "是" } else { "否" }).size(10.8));
+                    });
+                    row.col(|ui| {
+                        let prev = m.text_preview.as_deref().unwrap_or(&m.hex_preview);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sanitize_terminal_inline(prev))
+                                    .monospace()
+                                    .size(10.8),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+
+        ui.add_space(6.0);
+        let msg = &session.messages[sel_m];
+        ui.horizontal(|ui| {
+            if let Some(code) = msg.close_code {
+                ui.label(
+                    RichText::new(format!("Close Code: {code}"))
+                        .size(11.0)
+                        .color(t.warn),
+                );
+            }
+            if let Some(ref txt) = msg.text_preview
+                && ui.small_button("发送至解码台").clicked()
+            {
+                action = Some(AnalysisAction::SendToDecode(txt.clone()));
+            }
+        });
+        ScrollArea::vertical()
+            .id_salt("ws_msg_preview")
+            .max_height(110.0)
+            .show(ui, |ui| {
+                if let Some(ref txt) = msg.text_preview {
+                    ui.label(RichText::new(txt).monospace().size(11.0));
+                } else {
+                    ui.label(RichText::new(&msg.hex_preview).monospace().size(11.0));
+                }
+            });
+    });
+
+    action
+}
+
+fn show_mail_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    cap: &CaptureIndex,
+    report: &MailReport,
+    state: &mut AnalysisUiState,
+) -> Option<AnalysisAction> {
+    let mut action = None;
+    card_frame(t).show(ui, |ui| {
+        ui.label(
+            RichText::new(format!(
+                "邮件 {} 封 | 已处理 {} B{} | 严格零明文凭据存储 / 附件仅内存哈希",
+                report.messages.len(),
+                report.total_bytes_processed,
+                if report.truncated {
+                    " | [已截断]"
+                } else {
+                    ""
+                }
+            ))
+            .size(11.5)
+            .color(if report.truncated {
+                t.warn
+            } else {
+                t.text_secondary
+            }),
+        );
+    });
+    ui.add_space(6.0);
+
+    if report.messages.is_empty() {
+        card_frame(t).show(ui, |ui| {
+            ui.label(RichText::new("未在 SMTP/POP3/IMAP 流中提取到邮件实体。").color(t.text_muted));
+        });
+        return None;
+    }
+
+    let sel = state
+        .selected_mail_idx
+        .filter(|&i| i < report.messages.len())
+        .unwrap_or(0);
+    state.selected_mail_idx = Some(sel);
+
+    card_frame(t).show(ui, |ui| {
+        TableBuilder::new(ui)
+            .id_salt("mail_list_table")
+            .striped(true)
+            .max_scroll_height(170.0)
+            .column(Column::initial(80.0).at_least(68.0))
+            .column(Column::initial(54.0).at_least(46.0))
+            .column(Column::initial(180.0).at_least(120.0))
+            .column(Column::initial(220.0).at_least(140.0))
+            .column(Column::initial(120.0).at_least(90.0))
+            .column(Column::remainder().at_least(110.0))
+            .header(22.0, |mut h| {
+                for name in ["风险", "协议", "发件人", "主题", "SPF/DKIM/DMARC", "操作"]
+                {
+                    h.col(|ui| {
+                        ui.label(RichText::new(name).size(11.0).strong().color(t.text_muted));
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, report.messages.len(), |mut row| {
+                    let idx = row.index();
+                    let m = &report.messages[idx];
+                    let selected = idx == sel;
+                    row.set_selected(selected);
+                    row.col(|ui| {
+                        let color = if m.risk_score >= 50 {
+                            t.err
+                        } else if m.risk_score >= 25 {
+                            t.warn
+                        } else {
+                            t.ok
+                        };
+                        if ui
+                            .selectable_label(
+                                selected,
+                                RichText::new(format!("{} {}", m.risk_level, m.risk_score))
+                                    .color(color)
+                                    .strong()
+                                    .size(11.0),
+                            )
+                            .clicked()
+                        {
+                            state.selected_mail_idx = Some(idx);
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(&m.protocol).monospace().size(10.8));
+                    });
+                    row.col(|ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(m.from_addr.as_deref().unwrap_or("—")).size(10.8),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(RichText::new(&m.subject).size(10.8)).truncate());
+                    });
+                    row.col(|ui| {
+                        let auth_s = format!(
+                            "{}/{}/{}",
+                            m.auth.spf.as_deref().unwrap_or("-"),
+                            m.auth.dkim.as_deref().unwrap_or("-"),
+                            m.auth.dmarc.as_deref().unwrap_or("-")
+                        );
+                        ui.label(RichText::new(auth_s).monospace().size(10.5));
+                    });
+                    row.col(|ui| {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("追踪流").clicked() {
+                                action = Some(AnalysisAction::FollowStream(m.stream_id));
+                            }
+                            if m.first_frame > 0
+                                && ui.small_button(format!("#{}", m.first_frame)).clicked()
+                            {
+                                action = Some(AnalysisAction::JumpPacket(m.first_frame - 1));
+                            }
+                        });
+                    });
+                });
+            });
+    });
+
+    ui.add_space(6.0);
+    let m = &report.messages[sel];
+    let ord = format_stream_ord(cap, m.stream_id);
+    card_frame(t).show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("mail_detail_scroll")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "流 #{ord} | From: {} <{}> | Reply-To: {} | Return-Path: {}",
+                        m.from_display.as_deref().unwrap_or("—"),
+                        m.from_addr.as_deref().unwrap_or("—"),
+                        m.reply_to_addr.as_deref().unwrap_or("—"),
+                        m.return_path_addr.as_deref().unwrap_or("—")
+                    ))
+                    .size(11.0),
+                );
+                if !m.risk_reasons.is_empty() {
+                    ui.add_space(4.0);
+                    for r in &m.risk_reasons {
+                        ui.label(RichText::new(format!("⚠ {r}")).size(11.0).color(t.err));
+                    }
+                }
+                if !m.received_hops.is_empty() {
+                    ui.add_space(4.0);
+                    ui.collapsing(
+                        format!("Received 跳数链 ({})", m.received_hops.len()),
+                        |ui| {
+                            for hop in &m.received_hops {
+                                ui.label(RichText::new(hop).monospace().size(10.4));
+                            }
+                        },
+                    );
+                }
+                if !m.urls.is_empty() {
+                    ui.add_space(4.0);
+                    ui.collapsing(format!("提取 URL ({})", m.urls.len()), |ui| {
+                        for u in &m.urls {
+                            ui.label(RichText::new(u).monospace().size(10.5).color(t.primary));
+                        }
+                    });
+                }
+                if !m.attachments.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("附件摘要：").strong().size(11.2));
+                    for a in &m.attachments {
+                        let badge = if a.double_extension {
+                            " [双扩展名高危]"
+                        } else if a.risky {
+                            " [高危扩展名]"
+                        } else {
+                            ""
+                        };
+                        let color = if a.risky || a.double_extension {
+                            t.err
+                        } else {
+                            t.text_secondary
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "• {} ({}, {} B, sha256={}){badge}",
+                                a.filename,
+                                a.content_type,
+                                a.decoded_size,
+                                &a.sha256[..a.sha256.len().min(16)]
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(color),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut state.mail_show_html, false, "纯文本预览");
+                    ui.selectable_value(&mut state.mail_show_html, true, "HTML 去标签预览");
+                });
+                let preview = if state.mail_show_html {
+                    m.html_preview.as_deref().unwrap_or("（无 HTML 正文）")
+                } else {
+                    m.text_preview
+                        .as_deref()
+                        .or(m.html_preview.as_deref())
+                        .unwrap_or("（无正文）")
+                };
+                ui.label(RichText::new(preview).monospace().size(10.8));
+            });
+    });
+
+    action
+}
+
+fn show_dns_deep_tab(
+    ui: &mut Ui,
+    t: &ThemeTokens,
+    _cap: &CaptureIndex,
+    report: &DnsDeepReport,
+    state: &mut AnalysisUiState,
+) -> Option<AnalysisAction> {
+    let mut action = None;
+    card_frame(t).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "DNS 包 {} | 查询 {} | 响应 {} | NXDOMAIN {}{}",
+                    report.total_dns_packets,
+                    report.total_queries,
+                    report.total_responses,
+                    report.total_nxdomain,
+                    if report.truncated {
+                        " | [已截断]"
+                    } else {
+                        ""
+                    }
+                ))
+                .size(11.5)
+                .color(if report.truncated {
+                    t.warn
+                } else {
+                    t.text_secondary
+                }),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut state.dns_deep_filter)
+                    .hint_text("过滤域名 / IP...")
+                    .desired_width(180.0),
+            );
+        });
+        for n in &report.notes {
+            ui.label(
+                RichText::new(format!("• {n}"))
+                    .size(10.8)
+                    .color(t.text_muted),
+            );
+        }
+    });
+    ui.add_space(6.0);
+
+    let needle = state.dns_deep_filter.trim().to_ascii_lowercase();
+    let matches_q = |a: &str, b: &str| {
+        needle.is_empty()
+            || a.to_ascii_lowercase().contains(&needle)
+            || b.to_ascii_lowercase().contains(&needle)
+    };
+
+    ScrollArea::vertical()
+        .id_salt("dns_deep_scroll")
+        .show(ui, |ui| {
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("NXDOMAIN 爆破 ({})", report.nxdomain_bursts.len()))
+                        .strong()
+                        .size(12.0),
+                );
+                for b in report
+                    .nxdomain_bursts
+                    .iter()
+                    .filter(|b| matches_q(&b.src_ip, &b.parent_domain))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} → {} | {}",
+                                b.src_ip, b.parent_domain, b.reason
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(t.err),
+                        );
+                        if b.first_frame > 0
+                            && ui.small_button(format!("帧 #{}", b.first_frame)).clicked()
+                        {
+                            action = Some(AnalysisAction::JumpPacket(b.first_frame - 1));
+                        }
+                    });
+                }
+                if report.nxdomain_bursts.is_empty() {
+                    ui.label(RichText::new("未发现 NXDOMAIN 爆破。").color(t.text_muted));
+                }
+            });
+            ui.add_space(6.0);
+
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("DGA 域名初筛 ({})", report.dga_candidates.len()))
+                        .strong()
+                        .size(12.0),
+                );
+                for d in report
+                    .dga_candidates
+                    .iter()
+                    .filter(|d| matches_q(&d.domain, &d.label))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} (分={:.2}, 熵={:.2}) | {}",
+                                d.domain, d.score, d.entropy, d.reason
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(t.warn),
+                        );
+                        if d.first_frame > 0
+                            && ui.small_button(format!("帧 #{}", d.first_frame)).clicked()
+                        {
+                            action = Some(AnalysisAction::JumpPacket(d.first_frame - 1));
+                        }
+                    });
+                }
+                if report.dga_candidates.is_empty() {
+                    ui.label(RichText::new("未发现疑似 DGA 域名。").color(t.text_muted));
+                }
+            });
+            ui.add_space(6.0);
+
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "DoH / DoT 端点 ({})",
+                        report.doh_dot_endpoints.len()
+                    ))
+                    .strong()
+                    .size(12.0),
+                );
+                for e in report
+                    .doh_dot_endpoints
+                    .iter()
+                    .filter(|e| matches_q(&e.dst_ip, &e.indicator))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "[{}] {} → {}:{} | {} (命中 {})",
+                                e.kind, e.src_ip, e.dst_ip, e.dst_port, e.indicator, e.hit_count
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(t.primary),
+                        );
+                        if let Some(sid) = e.stream_id
+                            && ui.small_button("追踪流").clicked()
+                        {
+                            action = Some(AnalysisAction::FollowStream(sid));
+                        }
+                        if e.first_frame > 0
+                            && ui.small_button(format!("帧 #{}", e.first_frame)).clicked()
+                        {
+                            action = Some(AnalysisAction::JumpPacket(e.first_frame - 1));
+                        }
+                    });
+                }
+                if report.doh_dot_endpoints.is_empty() {
+                    ui.label(RichText::new("未检测到 DoH / DoT 端点。").color(t.text_muted));
+                }
+            });
+            ui.add_space(6.0);
+
+            card_frame(t).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Fast-Flux 多 IP 抖动 ({})",
+                        report.fast_flux_domains.len()
+                    ))
+                    .strong()
+                    .size(12.0),
+                );
+                for f in report
+                    .fast_flux_domains
+                    .iter()
+                    .filter(|f| matches_q(&f.domain, &f.reason))
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} | {} | 示例: {}",
+                                f.domain,
+                                f.reason,
+                                f.sample_ips.join(", ")
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(t.err),
+                        );
+                        if f.first_frame > 0
+                            && ui.small_button(format!("帧 #{}", f.first_frame)).clicked()
+                        {
+                            action = Some(AnalysisAction::JumpPacket(f.first_frame - 1));
+                        }
+                    });
+                }
+                if report.fast_flux_domains.is_empty() {
+                    ui.label(RichText::new("未发现 Fast-Flux 抖动域名。").color(t.text_muted));
+                }
+            });
+        });
+
+    action
 }

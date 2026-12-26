@@ -499,6 +499,126 @@ impl CaptureIndex {
         }
     }
 
+    /// Re-read TCP packets for a stream in capture arrival order, preserving
+    /// client/server interleaving while deduplicating retransmitted/overlapping
+    /// bytes per direction and enforcing `max_bytes`.
+    ///
+    /// Unlike [`Self::follow_stream`], which groups all A→B chunks before B→A
+    /// chunks, this preserves request/response turn ordering needed for
+    /// lockstep protocols such as SMTP `DATA`/`354`.
+    pub fn follow_tcp_stream_chronological(
+        &self,
+        stream_id: u32,
+        max_bytes: usize,
+    ) -> Result<StreamPayload, CoreError> {
+        let summary = self
+            .streams
+            .get(stream_id as usize)
+            .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
+        if summary.proto != TransportProto::Tcp {
+            return self.follow_stream(stream_id, max_bytes);
+        }
+
+        let mut file = std::fs::File::open(&self.path)?;
+        let mut segments: Vec<StreamSegment> = Vec::new();
+        let mut first_seq: [Option<u32>; 2] = [None, None];
+        let mut next_seq: [Option<u32>; 2] = [None, None];
+        let mut used = 0usize;
+        let mut truncated = summary.truncated;
+
+        for &idx_u32 in self.packets_for_stream(stream_id) {
+            let idx = idx_u32 as usize;
+            let Some(rec) = self.packets.get(idx) else {
+                continue;
+            };
+            let bytes = self.read_packet_bytes_from(&mut file, idx)?;
+            let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
+            let mut parsed = protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
+            if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
+                protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+            }
+            if parsed.transport != Some(TransportProto::Tcp) {
+                continue;
+            }
+            let Some(seq) = parsed.tcp_seq else {
+                continue;
+            };
+            let payload: &[u8] = if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32))
+            {
+                let start = parsed.l4_payload_offset.min(full.len());
+                let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
+                &full[start..end]
+            } else {
+                parsed.l4_payload(&bytes)
+            };
+            if payload.is_empty() {
+                continue;
+            }
+
+            let is_b2a = packet_is_b2a(summary, &parsed);
+            let dir_idx = usize::from(is_b2a);
+            let tail: &[u8] = if let Some(expected) = next_seq[dir_idx] {
+                let diff = seq.wrapping_sub(expected) as i32;
+                if diff > 0 {
+                    truncated = true;
+                    payload
+                } else if diff < 0 {
+                    if let Some(first) = first_seq[dir_idx]
+                        && (seq.wrapping_sub(first) as i32) < 0
+                    {
+                        truncated = true;
+                    }
+                    let skip = expected.wrapping_sub(seq) as usize;
+                    if skip >= payload.len() {
+                        continue;
+                    }
+                    &payload[skip..]
+                } else {
+                    payload
+                }
+            } else {
+                first_seq[dir_idx] = Some(seq);
+                payload
+            };
+            if tail.is_empty() {
+                continue;
+            }
+            let remaining = max_bytes.saturating_sub(used);
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            let take = tail.len().min(remaining);
+            if take < tail.len() {
+                truncated = true;
+            }
+            let chunk = &tail[..take];
+            let chunk_start_seq = if tail.len() == payload.len() {
+                seq
+            } else {
+                seq.wrapping_add((payload.len() - tail.len()) as u32)
+            };
+            next_seq[dir_idx] = Some(chunk_start_seq.wrapping_add(take as u32));
+            if let Some(last) = segments.last_mut()
+                && last.is_b2a == is_b2a
+            {
+                last.data.extend_from_slice(chunk);
+            } else {
+                segments.push(StreamSegment {
+                    is_b2a,
+                    data: chunk.to_vec(),
+                });
+            }
+            used += take;
+        }
+
+        Ok(StreamPayload {
+            stream_id,
+            segments,
+            truncated,
+        })
+    }
+
     /// Packet indices belonging to `stream_id` (empty when out of range).
     pub fn packets_for_stream(&self, stream_id: u32) -> &[u32] {
         self.stream_packets
@@ -783,5 +903,87 @@ mod tests {
         assert_eq!(cfg.max_frag_count, 16);
         assert_eq!(cfg.max_frag_bytes, 1024 * 1024);
         assert_eq!(cfg.frag_timeout_us, 30_000_000);
+    }
+
+    #[test]
+    fn follow_tcp_stream_chronological_marks_truncated_on_gap_or_late_ooo() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        fn build_pcap(pkts: &[(u32, &[u8])]) -> Vec<u8> {
+            let mut buf = Vec::new();
+            // PCAP global header (little-endian, LINKTYPE_RAW_IP = 101).
+            buf.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+            buf.extend_from_slice(&2u16.to_le_bytes());
+            buf.extend_from_slice(&4u16.to_le_bytes());
+            buf.extend_from_slice(&0i32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&65535u32.to_le_bytes());
+            buf.extend_from_slice(&(linktype::RAW_IP as u32).to_le_bytes());
+
+            for (i, (seq, payload)) in pkts.iter().enumerate() {
+                let ip_len = (20 + 20 + payload.len()) as u16;
+                let mut pkt = Vec::with_capacity(ip_len as usize);
+                // IPv4 header
+                pkt.push(0x45);
+                pkt.push(0);
+                pkt.extend_from_slice(&ip_len.to_be_bytes());
+                pkt.extend_from_slice(&(i as u16).to_be_bytes());
+                pkt.extend_from_slice(&0u16.to_be_bytes());
+                pkt.push(64);
+                pkt.push(6); // TCP
+                pkt.extend_from_slice(&0u16.to_be_bytes());
+                pkt.extend_from_slice(&[10, 0, 0, 1]);
+                pkt.extend_from_slice(&[10, 0, 0, 2]);
+                // TCP header
+                pkt.extend_from_slice(&40000u16.to_be_bytes());
+                pkt.extend_from_slice(&25u16.to_be_bytes());
+                pkt.extend_from_slice(&seq.to_be_bytes());
+                pkt.extend_from_slice(&1u32.to_be_bytes());
+                pkt.push(0x50); // data offset 5 (20 bytes)
+                pkt.push(0x18); // PSH+ACK
+                pkt.extend_from_slice(&8192u16.to_be_bytes());
+                pkt.extend_from_slice(&0u16.to_be_bytes());
+                pkt.extend_from_slice(&0u16.to_be_bytes());
+                pkt.extend_from_slice(payload);
+
+                // PCAP packet header
+                buf.extend_from_slice(&(i as u32).to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&pkt);
+            }
+            buf
+        }
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let run_case = |label: &str, pkts: &[(u32, &[u8])]| {
+            let p = std::env::temp_dir().join(format!(
+                "fw_model_gap_{}_{}_{}.pcap",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed),
+                label
+            ));
+            std::fs::write(&p, build_pcap(pkts)).unwrap();
+            let idx = crate::index_capture(&p, &ReassemblyConfig::default(), |_| {}).unwrap();
+            let res = idx.follow_tcp_stream_chronological(0, 64 * 1024).unwrap();
+            let _ = std::fs::remove_file(&p);
+            res
+        };
+
+        // Forward sequence gap (missing bytes 6..10).
+        let gap = run_case("gap", &[(1, b"HELLO"), (10, b"WORLD")]);
+        assert!(gap.truncated, "forward TCP gap must set truncated");
+
+        // Late out-of-order segment arriving after a later segment.
+        let ooo = run_case("ooo", &[(10, b"WORLD"), (1, b"HELLO")]);
+        assert!(ooo.truncated, "dropped late OOO segment must set truncated");
+
+        // Exact duplicate retransmission must NOT mark truncated.
+        let dup = run_case("dup", &[(1, b"HELLO"), (1, b"HELLO"), (6, b"WORLD")]);
+        assert!(
+            !dup.truncated,
+            "duplicate retransmit must not set truncated"
+        );
     }
 }

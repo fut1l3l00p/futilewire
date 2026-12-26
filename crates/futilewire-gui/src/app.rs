@@ -13,21 +13,23 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
     AuthLateralReport, BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel,
-    EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, ExtractedArtifact, FilterError,
-    HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, LanAnomalyReport,
-    NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload,
-    SubPcapExportReport, TlsSummary, TunnelFinding, UsbHidResult, WebFinding, WebshellFinding,
-    WebshellKeyConfig, WifiReport, analyze_auth_lateral, analyze_bluetooth_cancellable,
-    analyze_dns_covert_cancellable, analyze_icmp_covert_cancellable, analyze_intel_cancellable,
-    analyze_lan_anomalies, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
+    DnsDeepReport, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, ExtractedArtifact,
+    FilterError, HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport,
+    LanAnomalyReport, MailReport, NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult,
+    StorylineReport, StreamPayload, SubPcapExportReport, TlsSummary, TunnelFinding, UsbHidResult,
+    WebFinding, WebshellFinding, WebshellKeyConfig, WifiReport, WsReport, analyze_auth_lateral,
+    analyze_bluetooth_cancellable, analyze_dns_covert_cancellable, analyze_dns_deep_cancellable,
+    analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_lan_anomalies,
+    analyze_mail_cancellable, analyze_proxy_tunnels_cancellable, analyze_sql_blind_cancellable,
     analyze_tls_summary_cancellable, analyze_usb_hid_cancellable, analyze_webshells_cancellable,
-    analyze_webshells_with_extra_keys, analyze_wifi_cancellable,
+    analyze_webshells_with_extra_keys, analyze_websocket_cancellable, analyze_wifi_cancellable,
     audit_http_transactions_cancellable, auto_decode_cancellable, build_http_path_tree,
     build_storyline, decode_stream_segments_cancellable, default_quarantine_dir,
     export_evidence_bundle, export_subpcap_by_indices, extend_storyline_with_m4,
     extract_candidate_keys_from_artifacts, filter_packets, find_default_clues_cancellable,
-    index_capture_cancellable, load_webshell_key_file, proto, render_storyline_markdown,
-    run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
+    index_capture_cancellable, load_noise_whitelist_file, load_webshell_key_file, proto,
+    render_storyline_markdown, run_decode_chain_cancellable, search_clues_cancellable,
+    write_quarantined_artifact,
 };
 #[cfg(feature = "yara")]
 use futilewire_core::{
@@ -304,6 +306,7 @@ enum WorkerEvent {
         tls_summary: Box<TlsSummary>,
         auth_lateral: Box<AuthLateralReport>,
         lan_anomaly: Box<LanAnomalyReport>,
+        m1_reports: Box<(WsReport, MailReport, DnsDeepReport)>,
         wireless_err: Option<String>,
     },
     LateralEnrichDone {
@@ -483,6 +486,9 @@ pub struct FutilewireApp {
     tls_decrypt_gen: u64,
     auth_lateral_report: AuthLateralReport,
     lan_anomaly_report: LanAnomalyReport,
+    ws_report: WsReport,
+    mail_report: MailReport,
+    dns_deep_report: DnsDeepReport,
     lateral_ui: LateralUiState,
     lateral_enrich_gen: u64,
     wireless_ui: WirelessUiState,
@@ -606,6 +612,9 @@ impl FutilewireApp {
             tls_decrypt_gen: 0,
             auth_lateral_report: AuthLateralReport::default(),
             lan_anomaly_report: LanAnomalyReport::default(),
+            ws_report: WsReport::default(),
+            mail_report: MailReport::default(),
+            dns_deep_report: DnsDeepReport::default(),
             lateral_ui: LateralUiState::default(),
             lateral_enrich_gen: 0,
             wireless_ui: WirelessUiState::default(),
@@ -1027,6 +1036,18 @@ impl FutilewireApp {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                let ws_report = analyze_websocket_cancellable(&cap, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mail_report = analyze_mail_cancellable(&cap, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let dns_deep_report = analyze_dns_deep_cancellable(&cap, &txns, Some(&cancel));
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let mut storyline = build_storyline(
                     cap.path.display().to_string(),
                     &cap,
@@ -1067,6 +1088,7 @@ impl FutilewireApp {
                     tls_summary: Box::new(tls_summary),
                     auth_lateral: Box::new(auth_lateral),
                     lan_anomaly: Box::new(lan_anomaly),
+                    m1_reports: Box::new((ws_report, mail_report, dns_deep_report)),
                     wireless_err,
                 })
             }));
@@ -1895,6 +1917,9 @@ impl FutilewireApp {
                             self.tls_ui.reset_for_new_capture();
                             self.auth_lateral_report = AuthLateralReport::default();
                             self.lan_anomaly_report = LanAnomalyReport::default();
+                            self.ws_report = WsReport::default();
+                            self.mail_report = MailReport::default();
+                            self.dns_deep_report = DnsDeepReport::default();
                             self.lateral_ui.reset_for_new_capture();
                             self.wireless_ui.reset_for_new_capture(
                                 index.stats.has_wireless,
@@ -1957,6 +1982,7 @@ impl FutilewireApp {
                     tls_summary,
                     auth_lateral,
                     lan_anomaly,
+                    m1_reports,
                     wireless_err,
                 } => {
                     if capture_gen != self.capture_gen || scan_gen != self.scan_gen {
@@ -1981,6 +2007,10 @@ impl FutilewireApp {
                     self.tls_summary = *tls_summary;
                     self.auth_lateral_report = *auth_lateral;
                     self.lan_anomaly_report = *lan_anomaly;
+                    let (ws_report, mail_report, dns_deep_report) = *m1_reports;
+                    self.ws_report = ws_report;
+                    self.mail_report = mail_report;
+                    self.dns_deep_report = dns_deep_report;
                     if let Some((enrich_cap_gen, outcome)) = self.pending_bt_enrich.as_ref()
                         && *enrich_cap_gen == capture_gen
                     {
@@ -4469,6 +4499,10 @@ impl FutilewireApp {
             &evidence_path,
             Arc::make_mut(&mut self.artifacts),
             &self.http_paths,
+            &self.http_txns,
+            &self.web_findings,
+            &self.webshell_findings,
+            &mut self.prefs.noise_whitelist,
             &self.clues,
             scanning,
             &mut self.workbench_ui,
@@ -4597,6 +4631,40 @@ impl FutilewireApp {
                     self.yara_gen = self.yara_gen.wrapping_add(1);
                     self.workbench_ui.yara_scanning = false;
                     self.workbench_ui.yara_status = Some(("已取消 YARA 扫描".to_string(), false));
+                }
+                WorkbenchAction::NoiseWhitelistChanged => {
+                    self.save_prefs();
+                    self.workbench_ui.status_msg = Some((
+                        format!(
+                            "已更新并保存降噪白名单（共 {} 条规则）",
+                            self.prefs.noise_whitelist.rule_count()
+                        ),
+                        false,
+                    ));
+                }
+                WorkbenchAction::ImportNoiseRules => {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("降噪规则 JSON", &["json"])
+                        .add_filter("所有文件", &["*"])
+                        .pick_file()
+                    {
+                        match load_noise_whitelist_file(&path) {
+                            Ok(cfg) => {
+                                let cnt = cfg.rule_count();
+                                self.prefs.noise_whitelist = cfg;
+                                self.workbench_ui.noise_inputs_synced = false;
+                                self.save_prefs();
+                                self.workbench_ui.status_msg = Some((
+                                    format!("已安全导入降噪白名单（共 {cnt} 条规则）"),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                self.workbench_ui.status_msg =
+                                    Some((format!("导入降噪白名单失败：{e}"), true));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4794,6 +4862,9 @@ impl eframe::App for FutilewireApp {
                         &self.web_findings,
                         &self.webshell_findings,
                         &self.tunnel_findings,
+                        &self.ws_report,
+                        &self.mail_report,
+                        &self.dns_deep_report,
                         &self.sql_blinds,
                         &self.dns_coverts,
                         &self.icmp_coverts,
@@ -4901,10 +4972,18 @@ impl eframe::App for FutilewireApp {
                     };
                     let t = self.tokens;
                     let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    let ja3_alerts = futilewire_core::Ja3AlertContext::from_reports(
+                        &self.web_findings,
+                        &self.webshell_findings,
+                        &self.tunnel_findings,
+                        Some(&self.intel_report),
+                    );
                     if let Some(act) = show_tls_view(
                         ui,
                         &t,
                         &self.tls_summary,
+                        &self.prefs.noise_whitelist,
+                        &ja3_alerts,
                         &self.tshark,
                         scanning,
                         &mut self.tls_ui,

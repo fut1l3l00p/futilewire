@@ -86,6 +86,9 @@ pub struct TlsServerHelloInfo {
     pub selected_version: Option<u16>,
 }
 
+/// Maximum sample stream IDs / IPs / SNIs retained per [`TlsCountEntry`].
+pub const MAX_TLS_ENTRY_SAMPLES: usize = 64;
+
 /// One aggregated row in [`TlsSummary`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsCountEntry {
@@ -96,6 +99,12 @@ pub struct TlsCountEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_sni: Option<String>,
     pub first_frame: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_stream_ids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_ips: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_snis: Vec<String>,
 }
 
 /// Bounded TLS summary aggregated across a [`CaptureIndex`].
@@ -543,25 +552,59 @@ impl BoundedCounter {
         }
     }
 
-    fn record(
+    fn record_with_context(
         &mut self,
         key: String,
         frame_number: u32,
         sample_raw: Option<&str>,
         sample_sni: Option<&str>,
+        stream_id: Option<u32>,
+        ips: &[String],
     ) {
         if let Some(entry) = self.map.get_mut(&key) {
             entry.count = entry.count.saturating_add(1);
-            if entry.sample_sni.is_none()
-                && let Some(s) = sample_sni
+            if let Some(s) = sample_sni {
+                if entry.sample_sni.is_none() {
+                    entry.sample_sni = Some(s.to_string());
+                }
+                if entry.sample_snis.len() < MAX_TLS_ENTRY_SAMPLES
+                    && !entry.sample_snis.iter().any(|x| x == s)
+                {
+                    entry.sample_snis.push(s.to_string());
+                }
+            }
+            if let Some(sid) = stream_id
+                && entry.sample_stream_ids.len() < MAX_TLS_ENTRY_SAMPLES
+                && !entry.sample_stream_ids.contains(&sid)
             {
-                entry.sample_sni = Some(s.to_string());
+                entry.sample_stream_ids.push(sid);
+            }
+            for ip in ips {
+                if entry.sample_ips.len() < MAX_TLS_ENTRY_SAMPLES
+                    && !entry.sample_ips.iter().any(|x| x == ip)
+                {
+                    entry.sample_ips.push(ip.clone());
+                }
             }
             return;
         }
         if self.map.len() >= self.cap {
             self.truncated = true;
             return;
+        }
+        let mut sample_stream_ids = Vec::new();
+        if let Some(sid) = stream_id {
+            sample_stream_ids.push(sid);
+        }
+        let mut sample_ips = Vec::new();
+        for ip in ips {
+            if sample_ips.len() < MAX_TLS_ENTRY_SAMPLES && !sample_ips.iter().any(|x| x == ip) {
+                sample_ips.push(ip.clone());
+            }
+        }
+        let mut sample_snis = Vec::new();
+        if let Some(s) = sample_sni {
+            sample_snis.push(s.to_string());
         }
         self.map.insert(
             key.clone(),
@@ -571,8 +614,22 @@ impl BoundedCounter {
                 sample_raw: sample_raw.map(str::to_string),
                 sample_sni: sample_sni.map(str::to_string),
                 first_frame: frame_number,
+                sample_stream_ids,
+                sample_ips,
+                sample_snis,
             },
         );
+    }
+
+    #[cfg(test)]
+    fn record(
+        &mut self,
+        key: String,
+        frame_number: u32,
+        sample_raw: Option<&str>,
+        sample_sni: Option<&str>,
+    ) {
+        self.record_with_context(key, frame_number, sample_raw, sample_sni, None, &[]);
     }
 
     fn into_sorted_vec(self) -> Vec<TlsCountEntry> {
@@ -638,21 +695,46 @@ pub fn analyze_tls_summary_cancellable(
         let payload = parsed.l4_payload(norm.as_ref());
         let (ch_opt, sh_opt) = parse_tls_handshake_info(payload);
 
+        let stream_id = (rec.stream_id != crate::model::NO_STREAM).then_some(rec.stream_id);
+        let mut pkt_ips = Vec::with_capacity(2);
+        if let Some(ip) = parsed.src_ip {
+            pkt_ips.push(ip.to_canonical().to_string());
+        }
+        if let Some(ip) = parsed.dst_ip {
+            pkt_ips.push(ip.to_canonical().to_string());
+        }
+
         if let Some(ch) = ch_opt {
             summary.client_hello_count = summary.client_hello_count.saturating_add(1);
             if let Some(ref sni) = ch.sni {
-                sni_counter.record(sanitize_terminal_inline(sni), frame_number, None, None);
+                sni_counter.record_with_context(
+                    sanitize_terminal_inline(sni),
+                    frame_number,
+                    None,
+                    None,
+                    stream_id,
+                    &pkt_ips,
+                );
             }
             if let Some(ref alpn) = ch.alpn {
-                alpn_counter.record(sanitize_terminal_inline(alpn), frame_number, None, None);
+                alpn_counter.record_with_context(
+                    sanitize_terminal_inline(alpn),
+                    frame_number,
+                    None,
+                    None,
+                    stream_id,
+                    &pkt_ips,
+                );
             }
             if let Some(ref ja3) = ch.ja3 {
                 let sni_clean = ch.sni.as_deref().map(sanitize_terminal_inline);
-                ja3_counter.record(
+                ja3_counter.record_with_context(
                     ja3.hash.clone(),
                     frame_number,
                     Some(&ja3.raw),
                     sni_clean.as_deref(),
+                    stream_id,
+                    &pkt_ips,
                 );
                 let version_label = ch
                     .supported_versions
@@ -661,25 +743,60 @@ pub fn analyze_tls_summary_cancellable(
                     .max()
                     .map(format_tls_version)
                     .unwrap_or_else(|| format_tls_version(ja3.legacy_version));
-                ver_counter.record(version_label, frame_number, None, None);
+                ver_counter.record_with_context(version_label, frame_number, None, None, None, &[]);
             }
         } else if let Some(ref sni) = parsed.tls_sni {
             // Preserve SNI visibility from partial ClientHello records when metadata existed.
-            sni_counter.record(sanitize_terminal_inline(sni), frame_number, None, None);
+            sni_counter.record_with_context(
+                sanitize_terminal_inline(sni),
+                frame_number,
+                None,
+                None,
+                stream_id,
+                &pkt_ips,
+            );
             if let Some(ref alpn) = parsed.tls_alpn {
-                alpn_counter.record(sanitize_terminal_inline(alpn), frame_number, None, None);
+                alpn_counter.record_with_context(
+                    sanitize_terminal_inline(alpn),
+                    frame_number,
+                    None,
+                    None,
+                    stream_id,
+                    &pkt_ips,
+                );
             }
         }
 
         if let Some(sh) = sh_opt {
             summary.server_hello_count = summary.server_hello_count.saturating_add(1);
             if let Some(ref alpn) = sh.alpn {
-                alpn_counter.record(sanitize_terminal_inline(alpn), frame_number, None, None);
+                alpn_counter.record_with_context(
+                    sanitize_terminal_inline(alpn),
+                    frame_number,
+                    None,
+                    None,
+                    stream_id,
+                    &pkt_ips,
+                );
             }
             if let Some(ref ja3s) = sh.ja3s {
-                ja3s_counter.record(ja3s.hash.clone(), frame_number, Some(&ja3s.raw), None);
+                ja3s_counter.record_with_context(
+                    ja3s.hash.clone(),
+                    frame_number,
+                    Some(&ja3s.raw),
+                    None,
+                    stream_id,
+                    &pkt_ips,
+                );
                 let ver = sh.selected_version.unwrap_or(ja3s.legacy_version);
-                ver_counter.record(format_tls_version(ver), frame_number, None, None);
+                ver_counter.record_with_context(
+                    format_tls_version(ver),
+                    frame_number,
+                    None,
+                    None,
+                    None,
+                    &[],
+                );
             }
         }
     }

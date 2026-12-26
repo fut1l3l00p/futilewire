@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    TlsCountEntry, TlsSummary, sanitize_terminal_inline, sanitize_terminal_text,
+    Ja3AlertContext, NoiseDecision, NoiseWhitelistConfig, TlsCountEntry, TlsSummary,
+    sanitize_terminal_inline, sanitize_terminal_text,
 };
 use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkStatus};
 
@@ -16,13 +17,26 @@ pub enum TlsAction {
     DecryptWithTshark { keylog_path: Option<PathBuf> },
 }
 
-#[derive(Default)]
 pub struct TlsUiState {
     pub keylog_path: String,
     pub search: String,
+    pub hide_whitelisted_ja3: bool,
     pub decrypting: bool,
     pub status_msg: Option<(String, bool)>,
     pub decrypt_report: Option<TlsDecryptReport>,
+}
+
+impl Default for TlsUiState {
+    fn default() -> Self {
+        Self {
+            keylog_path: String::new(),
+            search: String::new(),
+            hide_whitelisted_ja3: true,
+            decrypting: false,
+            status_msg: None,
+            decrypt_report: None,
+        }
+    }
 }
 
 impl TlsUiState {
@@ -72,10 +86,13 @@ fn matches_query(entry: &TlsCountEntry, needle: &str) -> bool {
             .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_tls_view(
     ui: &mut Ui,
     t: &ThemeTokens,
     summary: &TlsSummary,
+    noise_whitelist: &NoiseWhitelistConfig,
+    ja3_alerts: &Ja3AlertContext,
     tshark: &TsharkBridge,
     scanning: bool,
     state: &mut TlsUiState,
@@ -200,6 +217,12 @@ pub fn show_tls_view(
                             .desired_width(180.0)
                             .hint_text("搜索 JA3/JA3S/SNI…"),
                     );
+                    if !noise_whitelist.ja3.is_empty()
+                        || !noise_whitelist.domains.is_empty()
+                        || !noise_whitelist.cidrs.is_empty()
+                    {
+                        ui.checkbox(&mut state.hide_whitelisted_ja3, "隐藏白名单 JA3");
+                    }
                 });
 
                 if summary.truncated {
@@ -230,24 +253,61 @@ pub fn show_tls_view(
 
             ui.add_space(8.0);
 
-            // JA3 table
-            let ja3_rows: Vec<&TlsCountEntry> = summary
+            // JA3 table with noise whitelist evaluation
+            let mut ja3_suppressed = 0usize;
+            let mut ja3_exempt = 0usize;
+            let mut ja3_rows: Vec<(&TlsCountEntry, NoiseDecision)> = summary
                 .ja3_top
                 .iter()
-                .filter(|r| matches_query(r, &needle))
-                .take(200)
+                .filter_map(|r| {
+                    if !matches_query(r, &needle) {
+                        return None;
+                    }
+                    let decision = ja3_alerts.evaluate_tls_entry(noise_whitelist, r);
+                    match decision {
+                        NoiseDecision::Suppress { .. } => {
+                            ja3_suppressed += 1;
+                            if state.hide_whitelisted_ja3 {
+                                return None;
+                            }
+                        }
+                        NoiseDecision::Exempt { .. } => {
+                            ja3_exempt += 1;
+                        }
+                        NoiseDecision::Keep => {}
+                    }
+                    Some((r, decision))
+                })
                 .collect();
+            ja3_rows.sort_by_key(|(_, d)| !d.is_exempt());
+            ja3_rows.truncate(200);
             card_frame(t).show(ui, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "JA3 指纹榜（显示 {}/{}）",
-                        ja3_rows.len(),
-                        summary.ja3_top.len()
-                    ))
-                    .size(13.5)
-                    .strong()
-                    .color(t.text_primary),
-                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "JA3 指纹榜（显示 {}/{}）",
+                            ja3_rows.len(),
+                            summary.ja3_top.len()
+                        ))
+                        .size(13.5)
+                        .strong()
+                        .color(t.text_primary),
+                    );
+                    if ja3_suppressed > 0 || ja3_exempt > 0 {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "白名单命中：折叠 {ja3_suppressed} | 安全豁免 {ja3_exempt}"
+                            ))
+                            .size(11.0)
+                            .color(if ja3_exempt > 0 {
+                                t.err
+                            } else {
+                                t.text_muted
+                            }),
+                        );
+                    }
+                });
                 ui.add_space(4.0);
                 if ja3_rows.is_empty() {
                     ui.label(RichText::new("暂无 JA3 记录。").color(t.text_muted));
@@ -278,18 +338,49 @@ pub fn show_tls_view(
                             });
                         })
                         .body(|mut body| {
-                            for row in ja3_rows {
+                            for (row, decision) in ja3_rows {
                                 body.row(20.0, |mut r| {
                                     r.col(|ui| {
-                                        if ui
-                                            .link(RichText::new(&row.value).monospace().size(11.5))
-                                            .clicked()
-                                        {
-                                            action = Some(TlsAction::ApplyFilter(format!(
-                                                "tls.ja3 == \"{}\"",
-                                                row.value
-                                            )));
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .link(
+                                                    RichText::new(&row.value)
+                                                        .monospace()
+                                                        .size(11.5),
+                                                )
+                                                .clicked()
+                                            {
+                                                action = Some(TlsAction::ApplyFilter(format!(
+                                                    "tls.ja3 == \"{}\"",
+                                                    row.value
+                                                )));
+                                            }
+                                            match decision {
+                                                NoiseDecision::Suppress { ref matched_rule } => {
+                                                    ui.label(
+                                                        RichText::new("[白名单]")
+                                                            .size(10.0)
+                                                            .color(t.text_muted),
+                                                    )
+                                                    .on_hover_text(format!("命中 {matched_rule}"));
+                                                }
+                                                NoiseDecision::Exempt {
+                                                    ref matched_rule,
+                                                    ref reason,
+                                                } => {
+                                                    ui.label(
+                                                        RichText::new("[豁免!]")
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(t.err),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "命中 {matched_rule}，因 {reason} 豁免"
+                                                    ));
+                                                }
+                                                NoiseDecision::Keep => {}
+                                            }
+                                        });
                                     });
                                     r.col(|ui| {
                                         ui.label(row.count.to_string());
@@ -519,6 +610,7 @@ mod tests {
         let mut state = TlsUiState {
             keylog_path: "some_keylog.txt".to_string(),
             search: "abcd".to_string(),
+            hide_whitelisted_ja3: true,
             decrypting: true,
             status_msg: Some(("ok".to_string(), false)),
             decrypt_report: Some(TlsDecryptReport {

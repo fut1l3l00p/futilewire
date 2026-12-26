@@ -1,133 +1,132 @@
-# futilewire v0.3.0 工程企划（应急响应核心版）
+# futilewire v0.3.5 工程企划（应急专项 + 生态联动与 MCP 版）
 
-> 基线版本：`v0.2.0`（提交 `547ffa4`）。本企划严格继承 [`DESIGN.md`](../DESIGN.md) 架构与安全红线，按用户确认的首批范围拆分为 `M1`（批次 A）、`M2`（批次 C）、`M3`（批次 D）、`M4`（批次 B 顺延）与 `M5`（收口发布）。
+> 基线版本：`v0.3.2`（提交 `55946fe`，4/4 CI 全绿，`RELEASE_CHECK=PASS`）。本企划严格继承 [`DESIGN.md`](../DESIGN.md) 架构与安全红线，拆分为 `M1`–`M5` 五个可独立验收的里程碑。
 
 ## 0. 文档元信息与状态
 
 - **项目名称**：`futilewire`（MIT 开源协议，离线网络流量取证与应急响应工作台）
-- **目标版本**：`v0.3.0`（首批覆盖批次 A / C / D；批次 B 列为 `M4` 顺延）
+- **目标版本**：`v0.3.5`（应急专项 + 生态联动与只读 MCP + 底层改良 + 双平台便携包发布）
 - **架构约束**：`futilewire-core`（无 UI 核心引擎）/ `futilewire-tshark`（可选增强）/ `futilewire-cli` / `futilewire-gui`
-- **协作分工**：编码实现派发 `Gemini Helium (High)` 子代理；独立盲审采用 `Gemini Helium (Medium)` + `Gemini Neon (Medium)`（**`Neon (Medium)` 仅在第 1 轮与第 3 轮双审时使用**，第 2/4/5 轮仅用 `Helium (Medium)` 单审；后续若配置可用 DeepSeek API 可按需并入）；**严禁使用任何 GLM 模型**；所有经确认的 `P0–P3` 审计问题全修。
-- **状态**：已全部交付（`v0.3.0`，`M1`–`M5` 全部完成并收口）。
+- **协作分工**：编码实现派发 `Gemini Helium (High)` 子代理；独立盲审采用 **`Gemini Helium (Medium)` + `Gemini Neon (Medium)`**（**`Neon (Medium)` 仅在第 1 轮与第 3 轮双审使用**，第 2/4/5 轮仅用 `Helium (Medium)` 单审）；**严禁使用任何 GLM 模型**；所有经确认的 `P0–P3` 审计问题全修。
+- **状态**：进行中（`M1` 已完成，`M2` 启动）。
 
 ## 1. 背景与目标
 
-- `v0.2.0` 已交付 Wi-Fi 802.11、蓝牙/BLE `btsnoop` 专项分析、`tshark` 联动与 5 轮审计收口。
-- `v0.3.0` 聚焦离线单包应急响应闭环：**解密回灌（TLS Key Log / DSB）→ 线索与指纹排查（JA3/JA3S、Webshell 提密、Artifact 内联预览、GUI YARA）→ ATT&CK 攻击线对齐 → 子 PCAP 与离线证据包一键固定（含脱敏导出）**。
-- 完成后，分析人员可在无外网、不污染原始抓包目录的前提下，完成常见加密/明文流量研判并输出可复核、防篡改（`SHA256SUMS.txt`）的证据报告。
+- `v0.3.0`–`v0.3.2` 已落地单包应急响应核心闭环（TLS `--keylog`/DSB、JA3/JA3S、子 PCAP、离线证据包与 `--redact`、ATT&CK、认证横向、L2–L3 内网异常、Artifact 预览、GUI 可选 `yara-x`）并达成双平台 CI 与 `cargo-deny` 全绿。
+- `v0.3.5` 将应急响应场景补齐为**多包、多维关联与外部生态联动工作台**：
+  1. 补齐高频实战盲区（WebSocket 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单）；
+  2. 提供宏观时间轴框选、有界拓扑关联图与双包对比/多包合并能力；
+  3. 打通松耦合外部接口 A/B/C、离线 IOC/Sigma-like/Suricata EVE 批量匹配与 `triage-dir` 批量目录分诊；
+  4. 提供本地只读 stdio MCP 服务（`futilewire-cli mcp`）供 AI 安全分析工作流调用；
+  5. 补齐 `v0.3.0` 审出的全部底层改良项，并建设双平台 GitHub Release 便携包与 `SBOM` 发布工程。
 
 ## 2. 范围与非目标
 
-### 2.1 本期核心范围（首批：批次 A / C / D）
-- **批次 A（`M1`）**：TLS `--keylog`（NSS Key Log Format）与 PCAPNG Decryption Secrets Block（DSB）经可选 `tshark` 解密回灌主分析流水线；纯 Rust JA3 / JA3S 指纹提取、索引展示与 CLI/GUI 查询。
-- **批次 C（`M2`）**：过滤结果导出子 PCAP/PCAPNG；离线证据包一键固定（纯文本转义零外链 HTML + JSON + CSV + Markdown + `SHA256SUMS.txt`）；`--redact` 脱敏导出；`Storyline` 对齐 MITRE ATT&CK 战术/技术编号。
-- **批次 D（`M3`）**：Artifact 内联预览（图片/文本/Hex/PE 节熵，只读有界）；Webshell `--key-file` 字典与上传包候选密钥提取；GUI 接入可选 `yara-x`（`>= 1.19.0`，默认无 `protoc`）；防误关确认、隔离区退出清理提示与便携同级 `data/` 目录；顺带加固 `write_quarantined_artifact` 在 Windows 下为 `hard_link` 优先消除 `rename` 窄 TOCTOU 窗口。
+### 2.1 本期核心范围（`M1`–`M5`）
+- **`M1`（应急专项与深度分析）**：WebSocket RFC 6455 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、深度 DNS 专项视图（NXDOMAIN 爆破、DGA 初筛、DoH/DoT 识别、Fast-Flux 抖动）、自定义降噪白名单规则（带安全豁免）。
+- **`M2`（时间轴、拓扑关联图与多包工具）**：总览/攻击线时间轴直方图与框选时间窗过滤、有界拓扑关联图视图（Host ↔ 协议 ↔ 域名/JA3/Artifact）、`diff-pcap` 双抓包基线对比、`merge-pcap` 多分片抓包流式合并（支持时钟偏移校准）。
+- **`M3`（离线规则匹配、生态联动接口 A/B/C 与批量分诊）**：离线 Sigma-like / Suricata EVE / CSV-JSON IOC 批量匹配器、接口 A（只读入站 IOC/时间线交叉命中）、接口 B（受控 Artifact + `SHA256SUMS.txt` 交接导出）、接口 C（可选用户自配外部工具路径 + 二次确认 + 参数数组调用）、`triage-dir` 批量目录分诊。
+- **`M4`（只读 stdio MCP 服务与底层改良）**：`futilewire-cli mcp` 只读 stdio MCP 服务，以及全部已批准底层改良项（`storyline --with-m4`、可配置脱敏规则与含空格用户名脱敏、`evidence --filter` 真正派生过滤、`lan_anomaly` SLL/SLL2 & DHCPv6/ICMPv6 Redirect、`auth_lateral` 有界乱序重组、`subpcap` 流式 `All` 选择器与 SPB 时间戳保留、WebP 预览、GUI YARA 磁盘回读、Windows keylog `(volume, file_index)` + DACL、真实合成 TLS 1.3 `keylog`/DSB & `tshark` 端到端实测）。
+- **`M5`（发布工程与收口）**：双平台 GitHub Release 便携包工作流（标准版与 `--features yara` 双变体、`SHA256SUMS.txt`、`SBOM`、`OFL-1.1`/`Ubuntu-font-1.0` 完整许可文本）、版本升至 `0.3.5`、文档与 `CHANGELOG.md` 同步、发布审计收口、`release-check`、本机便携同步、打 Tag 推送与 CI 验证。
 
-### 2.2 顺延范围（`M4`：批次 B）
-- 认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）。
-- L2–L3 内网异常检测（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）。
-
-### 2.3 明确非目标
-- 不纯 Rust 手写 TLS 1.3 / QUIC / HTTP/3 解密器或 SMB 全协议栈（交给可选 `tshark`）。
-- 不做在线抓包、主机采集、内存镜像解析、二进制静态反汇编或自定义脚本沙箱。
-- 不引入重型嵌入式数据库（如 LSM），保持 Index-Then-Slice 流式有界内存模型。
+### 2.2 明确非目标（用户已裁定不做或顺延）
+- **明确不做**：CTF 题解辅助报告导出、`.fwproj` 轻量可复现工作区快照。
+- **顺延版本**：工控 ICS/OT 与车联网 IoV/CAN 归 `v0.4.0`；VoIP/SIP/RTP 与物联网/特种无线（MQTT/CoAP/AMQP、Zigbee/802.15.4、LoRaWAN/NFC）归 `v0.4.5`。
+- **架构红线不变**：不做在线抓包、主机采集、内存镜像解析、自定义脚本沙箱或重型嵌入式数据库。
 
 ## 3. 技术方案与模块映射
 
 | 模块 | 涉及 crate / 文件 | 关键设计要点 |
 | --- | --- | --- |
-| TLS Key Log / DSB 回灌 | `futilewire-tshark/src/{bridge,discovery}.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/app.rs` | 仅在用户显式提供 `--keylog` 或检测到 PCAPNG DSB 时调用 `tshark`；密钥路径与配置通过私有 `0o700`/`0o600` 临时目录传递，不泄露到无关日志/参数；私有输出目录 + `TempDecryptDirGuard` RAII 清理；无 `tshark` 优雅降级。 |
-| 纯 Rust JA3 / JA3S | `futilewire-core/src/{protocols,model,reader,filter}.rs`、`futilewire-gui/src/{overview,workbench}.rs` | 解析 TLS ClientHello/ServerHello（剔除 GREASE 值），按标准字段顺序生成 MD5 JA3/JA3S（仅指纹兼容，标注非安全校验用途）；接入过滤与总览聚合。 |
-| 子 PCAP/PCAPNG 导出 | `futilewire-core/src/{reader,model}.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/app.rs` | 按当前命中帧索引流式切片写新文件（禁止覆盖既有文件、禁止写入原始抓包目录树）；保留原始 linktype、时间戳与有效元数据（含必要 IDB/SHB）。 |
-| 证据包与 `--redact` | `futilewire-core/src/{intel,extract}.rs`（按需拆 `evidence.rs`）、`futilewire-cli/src/main.rs`、`futilewire-gui/src/workbench.rs` | 原子创建导出目录；HTML 严格全量转义、零外链、零内联脚本（CSP `default-src 'none'`）；CSV 防公式注入（`=`, `+`, `-`, `@`, `\t`, `\r` 前缀转义）；`SHA256SUMS.txt` 逐文件流式校验生成；`--redact` 统一脱敏 IP/域名/Token/Cookie/密钥/邮箱/用户名，保持关联 ID 一致。 |
-| ATT&CK 映射 | `futilewire-core/src/intel.rs` | 给 `Storyline` 节点与告警规则挂载明确战术/技术编号（如 `T1190`/`T1505.003`/`T1071`/`T1041`/`T1046`/`T1110`），附置信度与命中依据。 |
-| Artifact 内联预览 | `futilewire-core/src/extract.rs`（或 `preview.rs`）、`futilewire-gui/src/workbench.rs` | 只读有界读取：文本 UTF-8 安全截断与控制字符转义、Hex 分页、图片解码尺寸/像素硬上限、PE 节表与香农熵纯 Rust 只读解析（畸形 PE 容错不 panic）。 |
-| Webshell 密钥增强 | `futilewire-core/src/webshell.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/analysis_ui.rs` | `--key-file` 严格限制文件大小/行数/UTF-8 容错；从已提取上传包文本中提取有限候选密钥（带去重与上限），防止爆炸式尝试。 |
-| GUI 可选 `yara-x` | `futilewire-gui/Cargo.toml`、`futilewire-gui/src/workbench.rs`、`futilewire-core/src/yara_scan.rs` | 仅通过 `--features yara` 可选启用，保持 `yara-x >= 1.19.0`（默认 `1.25.0`，关闭默认特性，无 `protoc`）；复用受信任规则有界单句柄读取与超时/取消保护。 |
-| 桌面安全与便携 `data/` | `futilewire-gui/src/{app,prefs}.rs`、`futilewire-core/src/extract.rs` | 扫描中/有未导出结果关闭窗口弹出确认；退出时检测到隔离区残留提示清理（不误删用户指定导出目录）；便携模式下自动识别可执行文件同级 `data/`（拒绝 symlink 且不位于抓包目录树）；加固 `write_quarantined_artifact` 为 `hard_link` 优先并保留 `ErrorKind::Unsupported` 降级。 |
+| WebSocket 帧重组 | `futilewire-core/src/websocket.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/{analysis_ui,workbench}.rs` | 识别 HTTP `101 Switching Protocols` 升级流，纯 Rust 解析 RFC 6455 帧头/掩码/分片续传（Continuation），双向有序还原 Text/Binary/Control 帧；严格设定单消息上限、总消息上限与字节池上限，超限标 `truncated`。 |
+| 邮件钓鱼视图 | `futilewire-core/src/mail.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/analysis_ui.rs` | 从 SMTP/POP3/IMAP 流抽取邮件头与 MIME 实体，解码 RFC 2047 标题与 Quoted-Printable/Base64 正文（有界膨胀保护），输出 `Received` 跳数链、`Authentication-Results`（SPF/DKIM/DMARC）、附件摘要与钓鱼风险信号（发件人/Reply-To/Return-Path 错配、punycode、IP URL、双扩展名/高危附件）；零明文凭据落盘。 |
+| 深度 DNS 专项 | `futilewire-core/src/dns_deep.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/analysis_ui.rs` | 流式扫描 DNS 报文与 TLS/HTTP 元数据，聚合 NXDOMAIN 爆破（按源 IP/父域名）、DGA 初筛（香农熵 + 辅音/数字比 + 标签长启发式 + 白名单抑制）、DoH/DoT 识别（853 端口、已知 DoH SNI/IP、`/dns-query` 路径）、Fast-Flux（短 TTL + 多解析 IP 抖动）；全部哈希表与返回列表设硬上限。 |
+| 自定义降噪白名单 | `futilewire-core/src/noise.rs`、`futilewire-gui/src/{prefs,app,workbench}.rs`、`futilewire-cli/src/main.rs` | 支持域名/后缀、IP/CIDR、URL 路径前缀、JA3 规则；支持从受限大小的 JSON 文件只读加载及 GUI 持久化至便携 `data/`；强制复用安全豁免逻辑（命中伪装魔数/尾随夹带/异常方法/高危告警/高熵异常响应时绝不隐藏）。 |
+| 时间轴直方图与关联图 | `futilewire-core/src/graph.rs`、`futilewire-gui/src/{overview,intel_ui,graph_ui,app}.rs` | 自适应时间分桶（包/字节/告警）+ 鼠标框选时间窗联动过滤；有界拓扑图（硬上限节点 `<= 200` / 边 `<= 500`，Top-K 裁剪与截断提示），纯离线 `egui` 交互绘制（缩放/平移/高亮/双向跳转）。 |
+| `diff-pcap` & `merge-pcap` | `futilewire-core/src/{diff_pcap,merge_pcap}.rs`、`futilewire-cli/src/main.rs` | `diff-pcap` 只读对比双包新增/消失端点、域名、JA3/JA3S、端口与告警增量；`merge-pcap` 用有界 k-way 最小堆流式合并多路 PCAP/PCAPNG 为标准 PCAPNG，支持每文件毫秒级 `--offset` 时钟偏移校准，保留各接口 LinkType，默认剔除 DSB，禁止写入输入抓包目录树与覆盖已有文件。 |
+| 离线 IOC/Sigma/EVE 与接口 A/B/C | `futilewire-core/src/{ioc,handoff,triage_dir}.rs`、`futilewire-cli/src/main.rs`、`futilewire-gui/src/{prefs,workbench,intel_ui}.rs` | 接口 A：只读有界导入 CSV/JSON IOC、声明式简化 Sigma-like 规则与 Suricata EVE 告警，交叉标注端点/Artifact/攻击线；接口 B：原子导出交接包 + `SHA256SUMS.txt`；接口 C：用户自配外部工具路径（默认空且隐藏），唤起前强二次确认并用独立参数数组执行；`triage-dir` 只读目录扫描（拒绝 symlink、有界数量/超时）输出风险降序汇总。 |
+| 只读 stdio MCP 服务 | `crates/futilewire-cli/src/mcp.rs`（及核心查询封装） | JSON-RPC 2.0 / MCP stdio 实现，严格只读工具集，所有输出强制有界条数/字节截断与可选脱敏，禁止写入磁盘或执行外部任意命令，单请求输入上限防 OOM。 |
+| 底层改良批次 | `core/src/{intel,evidence,lan_anomaly,auth_lateral,subpcap,preview}.rs`、`tshark/src/bridge.rs`、`gui/src/{workbench,app}.rs` | 落地 `storyline --with-m4`、可配置脱敏与含空格用户名脱敏、`evidence --filter` 真正派生裁剪、`lan_anomaly` SLL/SLL2+DHCPv6/ICMPv6、`auth_lateral` 有界乱序重组、`subpcap` 流式 `All`+SPB 时间戳、WebP 预览（核查 MIT 许可）、GUI YARA 磁盘回读、Windows keylog `(volume, file_index)`+DACL、真实 TLS 1.3 + `tshark` 端到端测试。 |
+| 发布工程 | `.github/workflows/release.yml`、`THIRD_PARTY_NOTICES.md`、`licenses/`、`CHANGELOG.md` | Windows/Linux 双平台自动打包（标准版 + YARA 版）、生成 `SHA256SUMS.txt` 与离线 `SBOM`、内置 `OFL-1.1` 与 `Ubuntu-font-1.0` 完整许可文本。 |
 
 ## 4. 安全与开源合规红线
 
-- **原始证据只读**：严禁自动在原抓包文件所在目录及其子目录创建或写入任何文件。
-- **有界内存与流式处理**：保持 Index-Then-Slice，禁止将多 GB 载荷全量载入内存；对解密回灌、图片预览、PE 解析、候选密钥尝试、证据包写入均设定显式硬上限与可取消标志。
-- **防覆盖与防路径穿越**：所有导出/证据包均通过安全路径校验（拒绝 symlink 与抓包目录树）、先写临时文件再原子落盘、默认不覆盖已有文件。
-- **防注入与防泄漏**：HTML 全量转义零外链零脚本；CSV 防公式注入；终端与 UI 输出复用控制字符净化；密钥/密码不写入日志或报告（`--redact` 模式强制替换）。
-- **依赖与隐私**：主依赖保持 MIT 兼容；`yara-x >= 1.19.0` 且无 `protoc`/`generate-module-docs`；严禁提交个人路径、本机代理、真实样本或 `AGENTS.md`。
+- **原始证据只读**：严禁在任何原始抓包文件所在目录及其子目录自动创建或写入文件（含 `merge-pcap`、`triage-dir`、接口 A/B/C、MCP 服务）。
+- **有界内存与防 DoS**：所有新增解析器（WebSocket、MIME/邮件、DNS 聚合、关联图、IOC/Sigma/EVE、MCP JSON-RPC、`merge-pcap` 缓冲、乱序 TCP 窗口）均须设显式硬上限并标注 `truncated`，严禁无界 `Vec`/`HashMap` 增长与递归爆炸。
+- **防命令/公式/XSS 注入**：接口 C 严禁拼接 Shell 字符串；HTML/CSV/终端输出复用现有安全转义与控制字符净化；MCP 工具路径参数须做规范化与只读校验，绝不执行非只读操作。
+- **依赖与许可红线**：新增任何 crate 或 feature（含 WebP 解码、`serde_yaml`/YAML 解析等）前必须核查 MIT/Apache-2.0 兼容性并通过 `cargo deny check licenses`；保持 `yara-x >= 1.19.0`（无 `protoc`）；严禁抄袭 GPL/AGPL 代码或硬编码个人本机路径/代理/样本。
 
 ## 5. 目录与兼容性约定
 
-- CLI 新增参数保持向后兼容（不破坏既有 `v0.2.0` 命令与 `--json` 字段；新增字段仅做追加）。
-- 导出子 PCAP/PCAPNG、证据包、`--keylog` 解密缓存均须遵守系统临时目录或用户显式指定安全目录规则。
-- 文档、CLI 汇总与 GUI 界面保持中文优先；同步维护 `README.md`、`DESIGN.md` 与测试夹具（仅合成流量，严禁真实比赛或敏感抓包）。
+- CLI 既有命令与 `--json` 输出保持向后兼容，新增子命令：`websocket`、`mail`、`dns`、`diff-pcap`、`merge-pcap`、`ioc`、`triage-dir`、`mcp`；为 `storyline` 追加 `--with-m4`，为 `evidence` 追加可配置脱敏参数。
+- 所有新增文档、CLI 摘要与 GUI 面板保持中文优先；全部测试使用纯合成良性测试夹具（避免触发安全软件误报）。
 
 ## 6. 验证基线与构建命令
 
-每个里程碑完成与收口前必须执行并通过以下基线校验：
+每个里程碑完成与收口前必须执行并通过以下全部校验：
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p futilewire-core -p futilewire-cli --all-targets --features yara -- -D warnings
+cargo clippy -p futilewire-gui --all-targets --features yara -- -D warnings
 cargo test --workspace
 cargo test -p futilewire-core -p futilewire-cli --features yara
-```
-
-如启用了 GUI `yara` 特性，追加校验：
-
-```powershell
-cargo clippy -p futilewire-gui --all-targets --features yara -- -D warnings
 cargo test -p futilewire-gui --features yara
+cargo deny check licenses
+cargo deny check licenses --all-features
 ```
 
 发布验收前追加执行：
 
 ```powershell
 cargo build --release --workspace
+cargo build --release -p futilewire-cli -p futilewire-gui --features yara
 ```
 
 ## 7. 里程碑规划与验收清单
 
 | ID | 里程碑 | 范围 | 依赖 | 验收要点 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| M1 | 批次 A：TLS 解密回灌与 JA3/JA3S | `tshark` `--keylog`/DSB 回灌（CLI+GUI）+ 纯 Rust JA3/JA3S 过滤与总览 | v0.2.0 | 合成 TLS 流量可解密回灌并生成一致 JA3/JA3S；无 `tshark` 优雅降级；零密钥泄漏 | 已完成 |
-| M2 | 批次 C：子 PCAP、证据包与 ATT&CK | 子 PCAP/PCAPNG 导出、离线证据包（HTML/JSON/CSV/MD/`SHA256SUMS.txt`）+ `--redact`、`Storyline` ATT&CK 映射 | M1（可独立开发，联合验收） | 子 PCAP 可复读；HTML 零外链零 XSS；CSV 防公式注入；`--redact` 脱敏一致；拒绝覆盖与抓包目录写入 | 已完成 |
-| M3 | 批次 D：预览、提密、GUI YARA 与桌面加固 | Artifact 内联预览、Webshell `--key-file`/上传包提密、GUI 可选 `yara-x`、防误关/隔离区清理提示/便携 `data/`、`write_quarantined_artifact` `hard_link` 加固 | M1–M2 | 畸形 PE/大图不 panic 且有界；字典上限生效；GUI `--features yara` 编译测试通过；退出与隔离提示正常 | 已完成 |
-| M4 | 批次 B：认证爆破与内网异常 | 明文/Token/可选 `tshark` 认证与横向移动聚合 + ARP/DHCP/ICMP Redirect 异常 | M1–M3 | 合成暴力破解/横向/ARP/DHCP/ICMP 准确识别，零明文口令/令牌落盘，无 `tshark` 优雅降级 | 已完成 |
-| M5 | `v0.3.0` 审计收口与发布 | 第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审，其余轮次 `Helium (Medium)` 单审（禁 GLM）、全修 `P0–P3`、`Cargo.toml` 升 `0.3.0`、`release-check`、便携同步、`tag/push` | M1–M4 | 全部 CI 命令 exit 0、审计闭环、无脱敏阻断、远端 `v0.3.0` tag 发布 | 已完成 |
+| M1 | 应急专项与深度分析 | WebSocket 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单 | v0.3.2 | 合成 WS/SMTP-POP3-IMAP/DNS-DGA-DoH-FastFlux 准确还原与识别；降噪安全豁免不可绕过；CLI+GUI 联动可用 | 已完成 |
+| M2 | 时间轴、关联图与多包工具 | 时间轴直方图与框选过滤、有界拓扑关联图、`diff-pcap`、`merge-pcap`（含时钟偏移） | M1 | 时间窗联动准确；关联图有界交互流畅；`diff-pcap` 增量准确；`merge-pcap` 输出标准 PCAPNG 且可被本工具复读、不写输入目录 | 进行中 |
+| M3 | 离线规则匹配与生态联动 A/B/C | 离线 Sigma-like/Suricata EVE/CSV-JSON IOC 匹配、接口 A/B/C、`triage-dir` 批量分诊 | M1–M2 | IOC/Sigma/EVE 交叉命中正确且有界；接口 B 原子交接带 `SHA256SUMS.txt`；接口 C 默认隐藏+二次确认+参数数组；`triage-dir` 拒 symlink 且排序正确 | 待开始 |
+| M4 | 只读 MCP 服务与底层改良 | `futilewire-cli mcp` 只读 stdio MCP + 全部 10 项底层改良 | M1–M3 | MCP 严格只读有界零写盘；10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP、SLL/DHCPv6/ICMPv6、乱序重组、SPB、Windows `(volume, file_index)`+DACL 等）逐项实测通过 | 待开始 |
+| M5 | 发布工程与 `v0.3.5` 收口 | 双平台 Release workflow（含标准/YARA 双变体、`SHA256SUMS.txt`、`SBOM`、字体许可文本）、升 `0.3.5`、全仓盲审、`release-check`、便携同步、Tag & Push | M1–M4 | 全 9 项校验与双 Release 构建 exit 0；`RELEASE_CHECK=PASS 0/0`；双平台 CI 全绿 | 待开始 |
 
 ### 可勾选验收清单
-- [x] M1：提供 `--keylog` 文件与含 DSB 的合成 PCAPNG 时，可通过可选 `tshark` 解密回灌主分析流程，且无 `tshark` 时提示明确并正常降级至元数据模式
-- [x] M1：纯 Rust 正确计算 TLS ClientHello/ServerHello 的 JA3/JA3S（剔除 GREASE），并在核心过滤器、CLI、GUI 总览中可检索展示
-- [x] M1：密钥文件与临时配置严格限制权限并在结束/出错/取消时由 RAII 守卫清理，不向抓包目录写入且不泄露敏感内容到日志
-- [x] M2：过滤结果支持流式导出子 PCAP/PCAPNG，保留原时间戳与 linktype，可被本工具与 `tshark` 正常读取，且拒绝覆盖既有文件或写入抓包目录
-- [x] M2：离线证据包包含转义 HTML（零外链/零脚本）、JSON、CSV（防公式注入）、Markdown 与准确的 `SHA256SUMS.txt`；`--redact` 对敏感字段做一致性脱敏
-- [x] M2：`Storyline` 报告与 GUI 视图输出 ATT&CK 战术/技术编号与命中依据
-- [x] M3：Artifact 内联预览支持文本、Hex、受限尺寸图片与只读 PE 节熵（畸形输入容错不崩溃、无磁盘执行风险）
-- [x] M3：Webshell 检测支持有界 `--key-file` 字典与从上传包提取候选密钥，命中率提升且不产生无界尝试
-- [x] M3：GUI `--features yara` 接入 `yara-x`（无 `protoc`），规则扫描可取消且有界；防误关确认、隔离区退出清理提示与便携同级 `data/` 生效
-- [x] M3：`write_quarantined_artifact` 在 Windows 下改为 `hard_link` 优先（仅 `ErrorKind::Unsupported` 回退 `rename`），消除窄 TOCTOU 窗口
-- [x] M4：完成认证爆破/横向移动聚合（HTTP/FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis + 可选 `tshark` NTLM/Kerberos/SMB2-3/HTTP2-QUIC）与 L2–L3 内网异常（ARP 欺骗/Rogue DHCP/ICMP Redirect），零明文口令/令牌存储
-- [x] M5：完成第 1/3 轮 `Helium (Medium)` + `Neon (Medium)` 双审与必要复审（禁 GLM），全部确认 `P0–P3` 修复并通过全部 CI 命令、`release-check` 与便携同步后打 `v0.3.0` tag 并推送
+- [x] M1：纯 Rust 解析 RFC 6455 WebSocket 帧（含掩码、分片重组、控制帧与有界截断），CLI `websocket` 与 GUI 面板正常展示
+- [x] M1：纯 Rust 解析 SMTP/POP3/IMAP 邮件头、MIME 正文与附件摘要，准确识别钓鱼特征（发件人错配/认证失败/高危附件/punycode），零明文口令存储
+- [x] M1：深度 DNS 视图覆盖 NXDOMAIN 爆破、DGA 初筛、DoH/DoT 识别与 Fast-Flux 多 IP 抖动，CLI `dns` 与 GUI 面板可用且严格有界
+- [x] M1：自定义降噪白名单支持域名/IP-CIDR/路径/JA3 与 JSON 只读加载、GUI 便携持久化，异常报文强制豁免不隐藏
+- [ ] M2：总览/攻击线支持时间轴直方图与鼠标框选时间窗联动过滤及一键重置
+- [ ] M2：有界拓扑关联图视图（节点/边硬上限 + 截断提示）离线流畅渲染，支持缩放、拖拽、悬停高亮与双向跳转
+- [ ] M2：`diff-pcap` 准确输出双包基线对比（新增/消失端点、域名、JA3、端口与告警增量）
+- [ ] M2：`merge-pcap` 支持多包流式归并输出标准 PCAPNG 与 `--offset` 时钟偏移校准，默认剔除 DSB，拒绝覆盖与写入输入目录
+- [ ] M3：离线 IOC/Sigma-like/Suricata EVE 批量匹配器（接口 A）有界只读导入并在端点/Artifact/攻击线标注交叉命中
+- [ ] M3：接口 B 受控交接导出 Artifact + 报告 + `SHA256SUMS.txt`；接口 C 默认空隐藏、显式二次确认且仅用参数数组调用
+- [ ] M3：`triage-dir` 只读目录扫描（拒绝 symlink、有界上限）输出按风险降序的汇总表与 JSON/MD 报告
+- [ ] M4：`futilewire-cli mcp` 提供标准只读 stdio MCP 服务，全程零写盘、有界输出、支持脱敏模式
+- [ ] M4：完成全部 10 项底层改良并补齐对应单测/集成测试（含真实合成 TLS 1.3 + `tshark` 端到端测试）
+- [ ] M5：完成双平台 GitHub Release 工作流（含双变体、`SHA256SUMS.txt`、`SBOM`、字体完整许可文本）、`0.3.5` 版本收口、多层盲审、`release-check`、便携同步与远端 CI 4/4 全绿
 
 ## 8. 调度与审计策略
 
-- **主控对话**：负责任务拆解、接口契约定义、进度追踪、验收把关与 Git 发布确认，保持主上下文精简，不直接批量读取/修改大文件。
-- **编码实现**：派发上下文隔离的 **`Gemini Helium (High)`** 子代理逐里程碑/子任务实现，每次附明确文件边界、输入输出契约、安全红线与验证命令。
-- **独立盲审**：每个里程碑及发布收口前，先向用户汇报范围/轮次/席位并经确认后，**第 1 轮与第 3 轮**派发全新无上下文 **`Gemini Helium (Medium)` + `Gemini Neon (Medium)`** 双审，**第 2/4/5 轮**派发 **`Gemini Helium (Medium)`** 单审（后续若配置可用 DeepSeek API 可按需并入；当前环境变量未设置 `DEEPSEEK_API_KEY` 且 OpenCode Go 无额度）。
-- **硬禁令与收口原则**：严禁调用任何 GLM 模型；严禁复用旧审计上下文；所有经确认的 `P0–P3` 缺陷全修；每完成一个里程碑更新 `docs/PROGRESS.md`（已完成项压成一行）并本地提交。
+- **主控对话**：负责规划、契约定义、进度追踪、验收把关与 Git 发布确认，保持主上下文精简。
+- **编码实现**：派发上下文隔离的 **`Gemini Helium (High)`** 子代理实现各里程碑与审计修复，附明确文件边界、安全红线与验证命令。
+- **独立盲审**：每里程碑完成后：**第 1 轮与第 3 轮**派发全新无上下文 **`Gemini Helium (Medium)` + `Gemini Neon (Medium)`** 双审，**第 2/4/5 轮**派发 **`Gemini Helium (Medium)`** 单审；**严禁 GLM**；所有经确认的 `P0–P3` 缺陷全修；每里程碑收口更新 `docs/PROGRESS.md`（已完成项压成一行）并本地提交。
 
 ## 9. 风险与应对
 
-- **TLS 1.3 / ECH / `tshark` 版本差异**：以合成 TLS 1.2/1.3 + `--keylog` / DSB 测试夹具覆盖；按 `tshark -v` 动态探测参数并明确提示不可解密边界（如启用 ECH）。
-- **证据包 XSS / CSV 注入 / 大包 OOM**：严格使用统一转义辅助函数、CSP `default-src 'none'` 与流式写入；单文件预览与图片解码设字节/分辨率硬上限。
-- **Windows Defender 误报测试样本**：所有测试夹具使用良性合成字节（避免经典 webshell 特征串或真实恶意载荷），绝不关闭或修改安全软件设置。
-- **`cargo-deny` 与跨平台差异**：新增依赖前核查 MIT 兼容性与 `deny.toml`；Windows/Unix 权限与原子落盘分支均需明确 `#[cfg]` 注释与针对性单测。
+- **新增依赖与 `cargo-deny` 门禁**：WebP 解码或 YAML/规则解析优先选择纯 Rust MIT/Apache-2.0 轻量 crate 或手写有界解析器，引入后立即执行 `cargo deny check licenses --all-features` 验证。
+- **跨平台 CI（Rust `1.101+` / MSRV `1.96` / Linux POSIX）**：路径切分兼顾 `/` 与 `\`；Unix 临时目录权限显式设置 `0o700`；避免触发较新 Clippy lint（如 `needless_bool`、`manual_strip` 等）。
+- **大包与畸形报文 OOM / Panic**：所有字符串切片使用安全 UTF-8 边界，所有映射/重组队列设硬上限并配畸形输入单测；全部合成测试载荷使用良性内容，避免安全软件误报。
 
 ## 10. 开工提示词模板
 
 ```text
-请按 docs/PLAN.md 与 docs/PROGRESS.md 启动 futilewire v0.3.0 的 <M1/M2/M3>：
-1. 保持主上下文精简，编码实现派发 Gemini Helium (High) 子代理执行，独立盲审待汇报方案并经我确认后：第 1/3 轮派发 Gemini Helium (Medium) + Gemini Neon (Medium) 双审，第 2/4/5 轮派发 Gemini Helium (Medium) 单审（严禁 GLM）。
-2. 严守原抓包只读、禁写抓包目录树、有界流式内存、防覆盖/防注入/防密钥泄漏与 MIT 依赖红线。
-3. 完成后跑通第 6 章全部 CI 验证命令，同步便携产物并更新 docs/PROGRESS.md。
+请按 docs/PLAN.md 与 docs/PROGRESS.md 启动 futilewire v0.3.5 的 <M1/M2/M3/M4/M5>：
+1. 保持主上下文精简，编码实现派发 Gemini Helium (High) 子代理，盲审第 1/3 轮派发 Gemini Helium (Medium) + Gemini Neon (Medium) 双审，第 2/4/5 轮派发 Gemini Helium (Medium) 单审（严禁 GLM），所有确认的 P0–P3 缺陷全修。
+2. 严守原抓包只读、禁写抓包目录树、有界流式内存、防覆盖/防注入/防密钥泄漏与 MIT/cargo-deny 依赖红线。
+3. 完成后跑通第 6 章全部校验命令，更新 docs/PROGRESS.md 并本地提交。
 ```

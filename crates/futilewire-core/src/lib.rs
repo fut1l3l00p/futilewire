@@ -4,6 +4,7 @@ pub mod auth_lateral;
 pub mod bluetooth;
 pub mod ctf;
 pub mod decode;
+pub mod dns_deep;
 pub mod error;
 pub mod evidence;
 pub mod extract;
@@ -11,7 +12,9 @@ pub mod filter;
 pub mod http;
 pub mod intel;
 pub mod lan_anomaly;
+pub mod mail;
 pub mod model;
+pub mod noise;
 pub mod preview;
 pub mod protocols;
 pub mod reader;
@@ -21,6 +24,7 @@ pub mod subpcap;
 pub mod tls;
 pub mod web_audit;
 pub mod webshell;
+pub mod websocket;
 pub mod wifi;
 pub mod yara_scan;
 
@@ -51,6 +55,12 @@ pub use decode::{
     DecodeResult, DecodeStepResult, apply_decode_op, auto_decode, auto_decode_cancellable,
     builtin_decode_presets, decode_stream_segments, decode_stream_segments_cancellable,
     run_decode_chain, run_decode_chain_cancellable,
+};
+pub use dns_deep::{
+    DNS_FAST_FLUX_MIN_IPS, DNS_FAST_FLUX_TTL_SECS, DgaCandidate, DnsDeepReport, DohDotEndpoint,
+    FastFluxDomain, MAX_DNS_DOH_ENDPOINTS, MAX_DNS_FINDINGS, MAX_DNS_IPS_PER_DOMAIN,
+    MAX_DNS_NX_GROUPS, MAX_DNS_SUBDOMAINS_PER_GROUP, MAX_DNS_TRACKED_DOMAINS, NxdomainBurst,
+    analyze_dns_deep, analyze_dns_deep_cancellable,
 };
 pub use error::{CoreError, FilterError};
 pub use evidence::{
@@ -87,11 +97,21 @@ pub use lan_anomaly::{
     LanAnomalyReport, MAX_ARP_IPS, MAX_DHCP_SERVERS, MAX_ICMP_REDIRECTS, MAX_MACS_PER_IP,
     analyze_lan_anomalies,
 };
+pub use mail::{
+    MAX_MAIL_ATTACHMENTS, MAX_MAIL_BODY_PREVIEW_BYTES, MAX_MAIL_MESSAGES, MAX_MAIL_MIME_DEPTH,
+    MAX_MAIL_MIME_PARTS, MAX_MAIL_RECEIVED_HOPS, MAX_MAIL_TOTAL_BYTES, MAX_MAIL_URLS,
+    MailAttachment, MailAuthVerdicts, MailMessage, MailReport, analyze_mail,
+    analyze_mail_cancellable, decode_rfc2047,
+};
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
     PacketDetail, PacketLayer, PacketMeta, PacketRecord, ReassemblyConfig, StreamPayload,
     StreamSegment, StreamSummary, TransportProto, linktype, proto, sanitize_terminal_inline,
     sanitize_terminal_text,
+};
+pub use noise::{
+    Ja3AlertContext, MAX_NOISE_RULE_FILE_BYTES, MAX_NOISE_RULE_STR_LEN, MAX_NOISE_RULES_TOTAL,
+    NoiseDecision, NoiseSafetySignals, NoiseWhitelistConfig, load_noise_whitelist_file,
 };
 pub use preview::{
     HexPreviewPage, ImagePreviewMeta, MAX_PE_ENTROPY_TOTAL_BYTES, MAX_PE_SECTIONS,
@@ -114,8 +134,8 @@ pub use subpcap::{
 };
 pub use tls::{
     Ja3Fingerprint, MAX_JA3_ENTRIES, MAX_JA3_RAW_LEN, MAX_JA3S_ENTRIES, MAX_TLS_ALPN_ENTRIES,
-    MAX_TLS_SNI_ENTRIES, MAX_TLS_VERSION_ENTRIES, PCAPNG_DSB_TYPE_TLSK, TlsClientHelloInfo,
-    TlsCountEntry, TlsServerHelloInfo, TlsSummary, analyze_tls_summary,
+    MAX_TLS_ENTRY_SAMPLES, MAX_TLS_SNI_ENTRIES, MAX_TLS_VERSION_ENTRIES, PCAPNG_DSB_TYPE_TLSK,
+    TlsClientHelloInfo, TlsCountEntry, TlsServerHelloInfo, TlsSummary, analyze_tls_summary,
     analyze_tls_summary_cancellable, format_tls_version, is_grease_value, parse_tls_handshake_info,
 };
 pub use web_audit::{
@@ -130,6 +150,11 @@ pub use webshell::{
     analyze_proxy_tunnels, analyze_proxy_tunnels_cancellable, analyze_webshells,
     analyze_webshells_cancellable, analyze_webshells_with_extra_keys,
     extract_candidate_keys_from_artifacts, load_webshell_key_file,
+};
+pub use websocket::{
+    MAX_WS_HEX_PREVIEW_BYTES, MAX_WS_MESSAGE_BYTES, MAX_WS_MESSAGES_PER_SESSION,
+    MAX_WS_PREVIEW_BYTES, MAX_WS_SESSIONS, MAX_WS_TOTAL_BYTES, MAX_WS_TOTAL_MESSAGES, WsDirection,
+    WsMessage, WsOpcode, WsReport, WsSession, analyze_websocket, analyze_websocket_cancellable,
 };
 pub use wifi::{
     DeauthEvent, Hc22000Entry, Hc22000Kind, MAX_HC22000_LINES, MAX_WIFI_APS, MAX_WIFI_CLIENTS,
