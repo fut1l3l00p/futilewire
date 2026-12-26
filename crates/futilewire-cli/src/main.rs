@@ -228,7 +228,7 @@ enum Commands {
         /// 使用 tshark 经 wpa-pwd（pass 或 pass:ssid）解密 WiFi 抓包后回灌分析（可重复指定）
         #[arg(long = "wpa-pwd")]
         wpa_pwds: Vec<String>,
-        /// 保存解密回灌后的临时 PCAP 路径（省略则使用系统临时目录）
+        /// 保存解密回灌后的中间 PCAP 路径（省略则使用系统暂存目录）
         #[arg(long)]
         decrypted_out: Option<PathBuf>,
         /// 当本机 tshark 可用时对蓝牙 ATT/OBEX 做交叉字段补全统计

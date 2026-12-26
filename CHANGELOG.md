@@ -2,7 +2,19 @@
 
 本项目遵循语义化版本（SemVer `0.X.Y`）。本文件记录各版本实际已合入并验证的能力与修复。
 
-## [0.3.0] - 2026-12-25（已交付）
+## [0.3.1] - 2026-12-26
+
+CI 绿灯、许可合规补齐与路线图重排：
+
+- **Clippy 修复（Rust `1.101.0`）**：修复 `futilewire-core` 中两处 `clippy::needless_bool`（`src/ctf.rs` `is_standard_ping_fill`、`src/webshell.rs` `is_normal_json_or_multipart`），直接返回布尔表达式；全仓扫描确认无其他同型位置。
+- **许可与第三方声明**：在 `deny.toml` 的 `[licenses].allow` 中补充 `OFL-1.1` 与 `Ubuntu-font-1.0`（用于 `epaint_default_fonts 0.38.1` 默认字体），并新增 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)（保留原有全部许可白名单）。
+- **CI 覆盖增强**：在 `.github/workflows/ci.yml` 的双平台 `check` 任务中新增 `cargo clippy --locked -p futilewire-gui --all-targets --features yara -- -D warnings` 与 `cargo test --locked -p futilewire-gui --features yara`。
+- **文案与 hygiene**：调整 `crates/futilewire-cli/src/main.rs` 中 `--decrypted-out` 帮助文档措辞，消除 `release-check` R6 误报。
+- **路线图重排**：基于 `v0.3.0`（`c6b991b`）重排 `DESIGN.md` 与 `README.md`——将原应急专项与生态联动/MCP 合并为 `v0.3.5`，将工控 ICS/OT 与车联网 IoV/CAN 前移至 `v0.4.0`，预留 `v0.5.0+`。
+
+---
+
+## [0.3.0] - 2026-12-25（`c6b991b`，已交付）
 
 应急响应核心版，按 M1–M4 四个里程碑交付：
 

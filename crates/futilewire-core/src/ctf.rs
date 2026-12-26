@@ -820,14 +820,10 @@ fn is_standard_ping_fill(payload: &[u8]) -> bool {
     }
     // Linux/BSD ping: bytes 0x10..=0x17 at fixed timestamp offsets (8, 16, or 24 bytes).
     let linux_seq = b"\x10\x11\x12\x13\x14\x15\x16\x17";
-    if payload.len() >= 24
+    payload.len() >= 24
         && (payload[8..].starts_with(linux_seq)
             || payload[16..].starts_with(linux_seq)
             || (payload.len() >= 32 && payload[24..].starts_with(linux_seq)))
-    {
-        return true;
-    }
-    false
 }
 
 fn analyze_icmp_direction(

@@ -1027,17 +1027,14 @@ fn is_normal_json_or_multipart(txn: &HttpTransaction, body: &[u8]) -> bool {
         }
     }
     // Skip known benign binary file formats (e.g. direct media/archive upload).
-    if infer::get(body).is_some_and(|k| {
+    infer::get(body).is_some_and(|k| {
         let m = k.mime_type();
         m.starts_with("image/")
             || m.starts_with("video/")
             || m.starts_with("audio/")
             || m == "application/pdf"
             || m == "application/zip"
-    }) {
-        return true;
-    }
-    false
+    })
 }
 
 fn is_likely_benign_form_or_compressed_json(req_lossy: &str, dec_bytes: Option<&[u8]>) -> bool {

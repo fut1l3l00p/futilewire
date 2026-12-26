@@ -16,6 +16,7 @@ futilewire/
 ├── CHANGELOG.md                # 版本更新日志
 ├── DESIGN.md                   # 架构设计与阶段规划（v2）
 ├── LICENSE                     # MIT 许可证
+├── THIRD_PARTY_NOTICES.md      # 第三方许可证说明（含默认字体与可选 yara-x）
 ├── deny.toml                   # cargo-deny 许可证与安全公告基线
 ├── .github/workflows/ci.yml    # Windows + Linux 双平台 CI 检查
 └── crates/
@@ -83,14 +84,15 @@ cargo test --workspace
   - **WiFi 802.11**：Radiotap 元数据与 FCS 剥离、AP / 客户端清单、隐藏 SSID 反推、同名多 BSSID（伪 AP）预警、Deauth/Disassoc 统计、多轮 EAPOL M1–M2 / M2–M3 与 PMKID 纯 Rust `.hc22000` 导出（含全局预算与严格截断校验）、可选 `tshark` `wpa-pwd` 解密回灌主流水线（排他创建、失败自动清理、分离 `origin_capture_path`）；
   - **蓝牙 / BLE / 经典蓝牙**：按 tcpdump.org 标准支持 `linktype` `187`（H4；注意原始 H4 不含方向头，ACL 默认按单向处理，建议优先使用 `201`/`254`/`btsnoop`）/ `201`（H4+4B direction）/ `254`（Linux Monitor），对 `251`（BLE LL）目前仅累计包数并提示未深度解析；校验 `btsnoop` v1 及 `1001`/`1002`/`2001`（拒绝 `1003`/`1004`/未知类型）；支持 LE 广播包解析、有界 L2CAP 分片重组（含 `PB=0b11`）、ATT/GATT Handle 分组汇总、RFCOMM/SPP（含 2B 扩展长度与 TS 27.010 CRC-8 FCS 校验）、OBEX PUT 文件提取（TX/RX 状态分离、64 MiB 单文件 / 128 MiB 全局预算、图种风险初筛与安全隔离导出）及 Classic/BLE HID 报告；
   - **统一契约与前端/CLI**：无线 DTO 与 `wireless --json` 统一为 1-based 帧号；`extract --json` 新增 `exported_path` 与 `skipped_reason`；CLI 新增 `wireless` 子命令与交叉参数约束；GUI 新增 `无线专项` 一级视图（密码框掩码、分号分隔、渲染限流），并支持可取消索引。
-- **当前版本：`v0.3.0`（应急响应核心版，已交付）**：在 `v0.2.0` 基础上按 M1–M4 完成交付，详见 [CHANGELOG.md](CHANGELOG.md)：
+- **`v0.3.0`（应急响应核心版，已交付，`c6b991b`）**：在 `v0.2.0` 基础上按 M1–M4 完成交付，详见 [CHANGELOG.md](CHANGELOG.md)：
   - **M1（`ce7b63f`）**：纯 Rust JA3/JA3S 指纹过滤与总览、可选 `tshark` TLS `--keylog` / PCAPNG DSB 解密回灌与指定流明文预览、CLI `tls` 子命令与 GUI `TLS / JA3` 视图；
   - **M2（`031f463`）**：按过滤/帧号范围流式导出子 PCAP/PCAPNG/`btsnoop`（默认剔除 DSB 密钥块）、一键离线证据包（纯文本转义 HTML/JSON/CSV/MD + `SHA256SUMS.txt`）与确定性 `--redact` 脱敏、`Storyline` 对齐 ATT&CK 战术编号、CLI `export-pcap` / `evidence` 子命令；
   - **M3（`f82a4e2`）**：工作台「文件与线索」只读有界内联预览（文本 UTF-8 安全截断与控制字符转义、16 KiB 分页 Hex、受限尺寸/像素 PNG/JPEG/GIF/BMP 图片预览、纯 Rust PE32/PE32+ 节表与香农熵解析）；`webshell` CLI/GUI 有界 `--key-file`（≤2 MiB、≤4096 条、拒绝符号链接）与 `--auto-keys`（≤256 条候选密钥）；GUI 可选 `--features yara` 接入 `yara-x`（默认关闭，无 `protoc`）；防误关确认、退出清理临时隔离文件提示、便携同级 `data/` 目录识别及 `write_quarantined_artifact` `hard_link` 优先防覆盖加固；
   - **M4（`bd70b87`）**：纯 Rust 认证事件/爆破/横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis，严禁存储口令/令牌/哈希）、L2–L3 内网异常检测（ARP 欺骗/网关 MAC 变更/无偿 ARP 洪泛、Rogue DHCP、ICMP Redirect）、可选 `tshark` `--tshark-enrich` NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据增强、攻击线/证据包联动、CLI `auth` / `lan` 子命令与 GUI `认证 / 内网` 视图。
+- **当前版本：`v0.3.1`（CI 绿灯与体验修补）**：修复 Rust `1.101` `clippy::needless_bool`、`deny.toml` 补齐 `OFL-1.1` / `Ubuntu-font-1.0` 许可白名单、新增 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、CI 补 `futilewire-gui --features yara` 检查与测试、调整 CLI 文档文案并重排后续路线图，详见 [CHANGELOG.md](CHANGELOG.md)。
 - **后续版本规划（SemVer `0.X.Y`）**：
-  - **`v0.3.x`**：WebSocket 帧重组、邮件正文/钓鱼视图、时间轴直方图与框选过滤、自定义降噪白名单；
-  - **`v0.4.0`（生态联动与发布版）**：与外部取证/应急工具（如 Lovely 系列 / Volatility / EDR）的**松耦合 A/B/C 接口**（只读 IOC 导入、受控产物交接、可选快捷唤起）、`triage-dir` 批量分诊、`futilewire-cli mcp` 只读 MCP 服务、双平台便携包与 SBOM 发布；
-  - **`v0.5.0+`（预留）**：ICS/OT 工控协议（Modbus / S7comm / IEC-104）。
+  - **`v0.3.5`（应急专项 + 生态联动与 MCP 版）**：合并原应急专项与生态联动/MCP——WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则、外部工具松耦合 A/B/C 接口、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包与 `SBOM` 发布，以及 TLS/M4/`subpcap`/预览/脱敏等改良项；
+  - **`v0.4.0`（工控与车联网专项版，前移）**：工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP / BACnet / OPC UA）与车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` / DoIP / SOME/IP / UDS / OBD-II / J1939）纯 Rust 只读解析与异常检测；
+  - **`v0.5.0+`（预留）**：待后续评估（如跨抓包会话关联、VoIP/SIP/RTP、工控/车联网深度行为建模等）。
 
 完整设计与接口分界见 [DESIGN.md](DESIGN.md)，版本变更明细见 [CHANGELOG.md](CHANGELOG.md)。

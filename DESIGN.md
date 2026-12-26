@@ -210,10 +210,11 @@ futilewire/
 | **`v0.1.0`（M1a–M3，已交付）** | 紧凑索引 + 有界重组 + 双层过滤 + 文件提取/图种初筛 + 解码链 + Web 审计 + CTF 专项 + Webshell/隧道识别解密 + 端点风险/改进版心跳/攻击线 + 可选 CLI `yara-x` | 完成第十~十三次审计全部修复与回归测试（153/153 passed，MSRV 1.96 通过，零敏感信息）；M3 取舍：常见端口水平扫描 `dsts >= 20 && small_ratio >= 0.7`，垂直扫描排除 `total_stream_bytes > 1024 && bytes_b2a > 0` 的双向大流量 |
 | **`v0.1.x`** | 稳定性与体验修补 | 用户实机深度体验反馈的 Bug 修复、小规则与交互调整 |
 | **`v0.2.0`（无线专项版，已交付，`547ffa4`）** | WiFi 802.11（纯 Rust `.hc22000` + `wpa-pwd` 回灌、AP/客户端、隐藏 SSID、伪 AP 多 BSSID、Deauth 统计）、蓝牙（`btsnoop` v1 H1/H4/Monitor、标准 `linktype` `187/201/254` 解析与 `251` BLE LL 计数提示、BLE ADV / ATT Handle / RFCOMM / OBEX TX-RX 分离文件提取 / HID）、统一 1-based 帧号、`wireless` CLI、`无线专项` GUI、可取消索引、`extract --json` `exported_path`/`skipped_reason` | 合成无线/蓝牙测试通过；真实 `BlueTrace.pcapng`（21.5 MB / 34,746 帧）与 `tshark 5.0.0` 全指标一致并还原 `yuji.jpg`；无 `tshark` 优雅降级 |
-| **`v0.3.0`（应急响应核心版，已交付）** | TLS `--keylog` / PCAPNG DSB 解密回灌（`tshark` 增强）、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、Webshell `--key-file` 字典与 `--auto-keys` 候选密钥提取、GUI 接入可选 `yara-x`、防误关确认、隔离区退出清理提示、便携同级 `data/` 目录 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
-| **`v0.3.x`** | 应急专项小模块迭代 | WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则 |
-| **`v0.4.0`（生态联动与发布版）** | 外部工具松耦合接口 A/B/C（A：只读 CSV/JSON IOC 与时间线关联导入；B：受控产物与 `SHA256SUMS.txt` 交接导出；C：可选用户配置路径与二次确认的快捷唤起）、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包发布与 `SBOM` / `THIRD_PARTY_NOTICES.md` | 外部接口零强依赖、零硬编码路径、可独立运行；双二进制便携发布附带 SHA-256 与许可证清单 |
-| **`v0.5.0+`（预留）** | ICS/OT 工控协议支持（Modbus / S7comm / IEC-104） | 暂不排期，仅保留扩展位 |
+| **`v0.3.0`（应急响应核心版，已交付，`c6b991b`）** | TLS `--keylog` / PCAPNG DSB 解密回灌（`tshark` 增强）、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、Webshell `--key-file` 字典与 `--auto-keys` 候选密钥提取、GUI 接入可选 `yara-x`、防误关确认、隔离区退出清理提示、便携同级 `data/` 目录 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
+| **`v0.3.1`（CI 绿灯与体验修补）** | Rust `1.101` `clippy::needless_bool` 修复、`deny.toml` 字体许可白名单（`OFL-1.1` / `Ubuntu-font-1.0`）、`THIRD_PARTY_NOTICES.md`、CI 补 `futilewire-gui --features yara` 校验与测试、消除 `release-check` R6 误报、路线图重排 | 双平台 CI 与 `cargo-deny` 全绿；`cargo clippy`/`test`（含 GUI `yara`）与 Release 构建通过且 `--version` 为 `0.3.1` |
+| **`v0.3.5`（应急专项 + 生态联动与 MCP 版）** | 合并原 `v0.3.x` 应急专项与 `v0.4.0` 生态联动/MCP——WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则、松耦合外部接口 A/B/C、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包发布与 `SBOM`、以及此前梳理的改良项（真实 TLS 1.3 `keylog`/DSB & `tshark` 端到端实测、`storyline --with-m4`、`evidence --filter` 派生裁剪评估、`lan_anomaly` SLL/SLL2 & DHCPv6/ICMPv6 Redirect、`auth_lateral` 有界乱序重组、`subpcap` 流式 `All` 选择器与 SPB 时间戳保留、WebP 预览、GUI YARA 磁盘回读、Windows keylog `(volume, file_index)` + DACL、`--redact` 含空格用户名、带/不带 YARA 双便携构建） | 外部接口零强依赖、零硬编码路径、可独立运行；双二进制便携发布附带 SHA-256 与许可证清单 |
+| **`v0.4.0`（工控与车联网专项版，前移）** | 工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP / BACnet / OPC UA）与车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` / DoIP / SOME/IP / UDS / OBD-II / J1939）纯 Rust 只读解析与异常检测 | 合成工控与车联网抓包回归测试通过；零外部依赖、有界流式解析 |
+| **`v0.5.0+`（预留）** | 待后续评估（如跨抓包会话关联、VoIP/SIP/RTP、工控/车联网深度行为建模等） | 暂不排期，仅保留扩展位 |
 
 ### 7.1 与外部取证 / 应急工具（如 Lovely 系列）的接口分界
 
@@ -221,7 +222,7 @@ futilewire/
 
 1. **许可与源码边界**：禁止复制或内嵌 AGPL/GPL 项目源码（如 `LovelyHawk`、`LovelyMiscLab` 等），仅参考公开的工作流与交互思路。
 2. **依赖与分发边界**：不捆绑外部二进制、不将其设为必选依赖、不在源码中硬编码本机安装路径；外部路径仅支持用户手动配置或经 `PATH` 探测，缺失时零报错降级。
-3. **数据与执行边界（A/B/C 接口，归属 `v0.4.0`）**：
+3. **数据与执行边界（A/B/C 接口，归属 `v0.3.5`）**：
    - **A · 入站（只读导入）**：通过统一、有界的只读 CSV/JSON IOC 与时间线 Schema（`ip` / `domain` / `sha256` / `process` / `pid` / `ts` / `source`）导入内存/主机侧发现（如 `LovelyMem` / `LovelyWinInspect` / Volatility / EDR），在 `futilewire` 的端点风险、提取文件与攻击线中标注交叉命中，不解析原始内存 dump 或注册表文件。
    - **B · 出站（受控交接）**：将已隔离的 Artifact、报告与 `SHA256SUMS.txt` 导出至用户指定的交接目录，供 `LovelyCarve` / `LovelyMiscLab` / 其他工具深挖。
    - **C · 可选快捷唤起**：用户自行在设置中填写外部程序路径（默认留空、未配置时隐藏或置灰），点击后须显式二次确认，使用独立参数数组传递交接目录或单文件路径（禁止拼接 Shell 字符串）。
