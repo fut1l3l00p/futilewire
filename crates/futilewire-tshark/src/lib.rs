@@ -17,6 +17,7 @@ pub use bridge::{
     NtlmMetaRow, Smb2MetaRow, TlsDecryptReport, TlsDecryptedHttpRow, TlsMetadataRow, TsharkBridge,
     TsharkBtAttRow, TsharkBtObexRow, escape_uat_value,
 };
+pub use discovery::discover_tshark;
 pub use fields::{FIELD_FALLBACKS, FieldMap};
 
 /// Errors produced by tshark discovery and execution.

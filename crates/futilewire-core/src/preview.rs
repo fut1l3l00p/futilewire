@@ -2,7 +2,7 @@
 //!
 //! Covers sanitized UTF-8 text preview, paged hex + ASCII dumps, bounded
 //! PE32/PE32+ section table + Shannon entropy parsing, and header-only image
-//! dimension/limit inspection (PNG, JPEG, GIF, BMP). Never executes bytes or
+//! dimension/limit inspection (PNG, JPEG, GIF, BMP, WebP). Never executes bytes or
 //! touches the filesystem.
 
 use serde::{Deserialize, Serialize};
@@ -406,7 +406,55 @@ fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Inspect PNG / JPEG / GIF / BMP headers without performing full pixel decode,
+fn read_u24_le(data: &[u8], off: usize) -> Option<u32> {
+    let end = off.checked_add(3)?;
+    let slice = data.get(off..end)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], 0]))
+}
+
+fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 20 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    let chunk_size = read_u32_le(data, 16)? as usize;
+    match &data[12..16] {
+        b"VP8 " => {
+            if chunk_size < 10 || data.len() < 30 {
+                return None;
+            }
+            // Bit 0 of frame tag is 0 for keyframe.
+            if (data[20] & 0x01) != 0 {
+                return None;
+            }
+            if data.get(23..26) != Some(&[0x9d, 0x01, 0x2a]) {
+                return None;
+            }
+            let width = (read_u16_le(data, 26)? & 0x3fff) as u32;
+            let height = (read_u16_le(data, 28)? & 0x3fff) as u32;
+            Some((width, height))
+        }
+        b"VP8L" => {
+            if chunk_size < 5 || data.len() < 25 || data[20] != 0x2f {
+                return None;
+            }
+            let bits = read_u32_le(data, 21)?;
+            let width = (bits & 0x3fff) + 1;
+            let height = ((bits >> 14) & 0x3fff) + 1;
+            Some((width, height))
+        }
+        b"VP8X" => {
+            if chunk_size < 10 || data.len() < 30 {
+                return None;
+            }
+            let width = read_u24_le(data, 24)?.checked_add(1)?;
+            let height = read_u24_le(data, 27)?.checked_add(1)?;
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+/// Inspect PNG / JPEG / GIF / BMP / WebP headers without performing full pixel decode,
 /// enforcing [`MAX_PREVIEW_IMAGE_BYTES`], [`MAX_PREVIEW_IMAGE_DIM`], and
 /// [`MAX_PREVIEW_IMAGE_PIXELS`].
 pub fn inspect_image_metadata(data: &[u8]) -> Option<ImagePreviewMeta> {
@@ -437,6 +485,8 @@ pub fn inspect_image_metadata(data: &[u8]) -> Option<ImagePreviewMeta> {
         } else {
             return None;
         }
+    } else if let Some((w, h)) = parse_webp_dimensions(data) {
+        ("WEBP", w, h)
     } else if let Some((w, h)) = parse_jpeg_dimensions(data) {
         ("JPEG", w, h)
     } else {
@@ -701,6 +751,61 @@ mod tests {
         assert_eq!(mbmp_min.format, "BMP");
         assert_eq!(mbmp_min.height, (i32::MIN).unsigned_abs());
         assert!(!mbmp_min.within_limits);
+
+        // WebP VP8 (lossy) header
+        let mut webp_vp8 = vec![0u8; 30];
+        webp_vp8[0..4].copy_from_slice(b"RIFF");
+        webp_vp8[4..8].copy_from_slice(&22u32.to_le_bytes());
+        webp_vp8[8..12].copy_from_slice(b"WEBP");
+        webp_vp8[12..16].copy_from_slice(b"VP8 ");
+        webp_vp8[16..20].copy_from_slice(&10u32.to_le_bytes());
+        webp_vp8[20] = 0x00; // keyframe
+        webp_vp8[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        webp_vp8[26..28].copy_from_slice(&320u16.to_le_bytes());
+        webp_vp8[28..30].copy_from_slice(&240u16.to_le_bytes());
+        let mw_vp8 = inspect_image_metadata(&webp_vp8).expect("webp vp8 meta");
+        assert_eq!(
+            (mw_vp8.format.as_str(), mw_vp8.width, mw_vp8.height),
+            ("WEBP", 320, 240)
+        );
+        assert!(mw_vp8.within_limits);
+
+        // WebP VP8L (lossless) header: width=64 (stored 63), height=48 (stored 47)
+        let mut webp_vp8l = vec![0u8; 25];
+        webp_vp8l[0..4].copy_from_slice(b"RIFF");
+        webp_vp8l[4..8].copy_from_slice(&17u32.to_le_bytes());
+        webp_vp8l[8..12].copy_from_slice(b"WEBP");
+        webp_vp8l[12..16].copy_from_slice(b"VP8L");
+        webp_vp8l[16..20].copy_from_slice(&5u32.to_le_bytes());
+        webp_vp8l[20] = 0x2f;
+        let bits: u32 = 63 | (47 << 14);
+        webp_vp8l[21..25].copy_from_slice(&bits.to_le_bytes());
+        let mw_vp8l = inspect_image_metadata(&webp_vp8l).expect("webp vp8l meta");
+        assert_eq!(
+            (mw_vp8l.format.as_str(), mw_vp8l.width, mw_vp8l.height),
+            ("WEBP", 64, 48)
+        );
+        assert!(mw_vp8l.within_limits);
+
+        // WebP VP8X (extended) header with oversized dimensions rejected before decode
+        let mut webp_vp8x = vec![0u8; 30];
+        webp_vp8x[0..4].copy_from_slice(b"RIFF");
+        webp_vp8x[4..8].copy_from_slice(&22u32.to_le_bytes());
+        webp_vp8x[8..12].copy_from_slice(b"WEBP");
+        webp_vp8x[12..16].copy_from_slice(b"VP8X");
+        webp_vp8x[16..20].copy_from_slice(&10u32.to_le_bytes());
+        let w_minus_1 = 9_999u32.to_le_bytes();
+        let h_minus_1 = 9_999u32.to_le_bytes();
+        webp_vp8x[24..27].copy_from_slice(&w_minus_1[..3]);
+        webp_vp8x[27..30].copy_from_slice(&h_minus_1[..3]);
+        let mw_vp8x = inspect_image_metadata(&webp_vp8x).expect("webp vp8x meta");
+        assert_eq!(mw_vp8x.format, "WEBP");
+        assert_eq!((mw_vp8x.width, mw_vp8x.height), (10_000, 10_000));
+        assert!(!mw_vp8x.within_limits);
+        assert!(mw_vp8x.reject_reason.is_some());
+
+        // Truncated/malformed WebP rejected cleanly
+        assert!(inspect_image_metadata(b"RIFF\x10\x00\x00\x00WEBPVP8 ").is_none());
     }
 
     #[test]

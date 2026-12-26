@@ -36,7 +36,7 @@ use futilewire_core::{
 #[cfg(feature = "yara")]
 use futilewire_core::{
     DEFAULT_YARA_RULES, YaraMatch, compile_yara_rules, load_yara_rules_file,
-    scan_bytes_with_compiled,
+    read_quarantined_artifact_bytes, scan_bytes_with_compiled,
 };
 use futilewire_tshark::{
     LateralEnrichReport, TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus,
@@ -107,7 +107,7 @@ fn split_endpoint_ip(ep: &str) -> (&str, bool) {
 }
 
 #[cfg(feature = "yara")]
-type YaraScanPayload = (HashMap<usize, Vec<YaraMatch>>, usize, usize);
+type YaraScanPayload = (HashMap<usize, Vec<YaraMatch>>, usize, usize, Vec<String>);
 
 type WebshellRescanPayload = (
     Vec<WebshellFinding>,
@@ -1174,6 +1174,7 @@ impl FutilewireApp {
         let yara_gen = self.yara_gen;
         let capture_gen = self.capture_gen;
         let artifacts = self.artifacts.clone();
+        let quarantine_dir = default_quarantine_dir();
         let tx = self.tx.clone();
         self.workbench_ui.yara_scanning = true;
         self.workbench_ui.yara_status =
@@ -1188,22 +1189,43 @@ impl FutilewireApp {
                 let mut matches_map: HashMap<usize, Vec<YaraMatch>> = HashMap::new();
                 let mut scanned = 0usize;
                 let mut hit_files = 0usize;
+                let mut read_warnings: Vec<String> = Vec::new();
                 for art in artifacts.iter() {
                     if cancel.load(Ordering::Relaxed) {
                         return Ok(None);
                     }
-                    if !art.content_retained || art.data.is_empty() {
+                    let disk_bytes =
+                        match read_quarantined_artifact_bytes(&quarantine_dir, &art.sha256) {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                let msg =
+                                    format!("跳过隔离产物 #{}（{}）：{e}", art.id, art.filename);
+                                eprintln!("[futilewire] {msg}");
+                                if read_warnings.len() < 5 {
+                                    read_warnings.push(msg);
+                                }
+                                None
+                            }
+                        };
+                    let target: &[u8] = if let Some(ref full) = disk_bytes {
+                        full.as_slice()
+                    } else if art.content_retained && !art.data.is_empty() {
+                        art.data.as_slice()
+                    } else {
+                        continue;
+                    };
+                    if target.is_empty() {
                         continue;
                     }
                     scanned += 1;
-                    let hits = scan_bytes_with_compiled(&art.data, &compiled)
-                        .map_err(|e| e.to_string())?;
+                    let hits =
+                        scan_bytes_with_compiled(target, &compiled).map_err(|e| e.to_string())?;
                     if !hits.is_empty() {
                         hit_files += 1;
                         matches_map.insert(art.id, hits);
                     }
                 }
-                Ok(Some((matches_map, scanned, hit_files)))
+                Ok(Some((matches_map, scanned, hit_files, read_warnings)))
             }))
             .unwrap_or_else(|_| Err("YARA 扫描后台线程发生内部异常".to_string()));
             if cancel.load(Ordering::Relaxed) {
@@ -1663,6 +1685,15 @@ impl FutilewireApp {
                     || self.time_window.is_some())
                     && !self.filter_running)
                     .then_some(self.visible_indices.len());
+                let matched_frames: Option<HashSet<u32>> = ((!self.applied_filter.is_empty()
+                    || self.time_window.is_some())
+                    && !self.filter_running)
+                    .then(|| {
+                        self.visible_indices
+                            .iter()
+                            .map(|&i| i.saturating_add(1))
+                            .collect()
+                    });
                 let storyline = sl.clone();
                 let intel = self.intel_report.clone();
                 let web_findings = self.web_findings.clone();
@@ -1679,6 +1710,7 @@ impl FutilewireApp {
                         index: &index,
                         filter_expr: filter_expr.as_deref(),
                         matched_packets,
+                        matched_frames: matched_frames.as_ref(),
                         storyline: &storyline,
                         intel: &intel,
                         web_findings: &web_findings,
@@ -1692,6 +1724,7 @@ impl FutilewireApp {
                     };
                     let opts = EvidenceBundleOptions {
                         redact,
+                        redaction_config: None,
                         ..EvidenceBundleOptions::default()
                     };
                     let result =
@@ -2797,13 +2830,23 @@ impl FutilewireApp {
                     self.workbench_ui.yara_scanning = false;
                     self.yara_cancel = None;
                     match result {
-                        Ok((matches_map, scanned, hit_files)) => {
+                        Ok((matches_map, scanned, hit_files, read_warnings)) => {
                             self.workbench_ui.yara_matches = matches_map;
+                            let warn_suffix = if read_warnings.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "（{} 项隔离读取告警：{}）",
+                                    read_warnings.len(),
+                                    read_warnings[0]
+                                )
+                            };
+                            let has_warn = !read_warnings.is_empty();
                             self.workbench_ui.yara_status = Some((
                                 format!(
-                                    "YARA 扫描完成：检查 {scanned} 个文件，命中 {hit_files} 个文件"
+                                    "YARA 扫描完成：检查 {scanned} 个文件，命中 {hit_files} 个文件{warn_suffix}"
                                 ),
-                                hit_files > 0,
+                                hit_files > 0 || has_warn,
                             ));
                         }
                         Err(e) => {

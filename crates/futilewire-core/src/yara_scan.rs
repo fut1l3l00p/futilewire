@@ -14,6 +14,9 @@ pub const DEFAULT_YARA_RULES: &str = include_str!("../../../rules/default.yar");
 /// Maximum allowed size for a custom YARA rules file (4 MiB).
 pub const MAX_YARA_RULE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum bytes re-read from a quarantined artifact on disk for YARA scanning (32 MiB).
+pub const MAX_YARA_DISK_READ_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default per-artifact YARA scan timeout to guard against adversarial rules/payloads.
 pub const DEFAULT_YARA_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -42,6 +45,18 @@ pub fn is_yara_enabled() -> bool {
     cfg!(feature = "yara")
 }
 
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
 /// Load a custom YARA rule file from disk using a single bounded read
 /// (`MAX_YARA_RULE_BYTES`) to avoid a metadata/read TOCTOU window.
 pub fn load_yara_rules_file(path: &Path) -> Result<String, CoreError> {
@@ -64,6 +79,96 @@ pub fn load_yara_rules_file(path: &Path) -> Result<String, CoreError> {
     String::from_utf8(buf).map_err(|e| {
         CoreError::InvalidArgument(format!("YARA 规则文件非有效 UTF-8 {}：{e}", path.display()))
     })
+}
+
+/// Safely re-read a quarantined artifact (`<quarantine_dir>/<sha256>.bin`) from disk
+/// using a bounded single-handle non-symlink/non-reparse read (`<= 32 MiB`).
+///
+/// Returns `Ok(None)` if the quarantined copy does not exist or `sha256` is malformed.
+pub fn read_quarantined_artifact_bytes(
+    quarantine_dir: &Path,
+    sha256: &str,
+) -> Result<Option<Vec<u8>>, CoreError> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let root_meta = match std::fs::symlink_metadata(quarantine_dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if root_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&root_meta)
+        || !root_meta.file_type().is_dir()
+    {
+        return Err(CoreError::Malformed(
+            "安全拒绝：隔离目录不得为符号链接或非目录".to_string(),
+        ));
+    }
+    let root_canon = std::fs::canonicalize(quarantine_dir)?;
+    let candidate = quarantine_dir.join(format!("{}.bin", sha256.to_ascii_lowercase()));
+    let meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink()
+        || is_windows_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：隔离产物必须是常规非符号链接文件：{}",
+            candidate.display()
+        )));
+    }
+    let file_canon = std::fs::canonicalize(&candidate)?;
+    if file_canon.parent() != Some(root_canon.as_path()) {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：隔离产物规范路径越界：{}",
+            candidate.display()
+        )));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = match opts.open(&candidate) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let open_meta = file.metadata()?;
+    if open_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&open_meta)
+        || !open_meta.file_type().is_file()
+    {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：打开后的隔离产物为符号链接或非常规文件：{}",
+            candidate.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：隔离产物在校验后发生替换：{}",
+                candidate.display()
+            )));
+        }
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_YARA_DISK_READ_BYTES as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_YARA_DISK_READ_BYTES {
+        buf.truncate(MAX_YARA_DISK_READ_BYTES);
+    }
+    Ok(Some(buf))
 }
 
 #[cfg(feature = "yara")]
@@ -231,6 +336,38 @@ mod tests {
         std::fs::write(&big_path, vec![b'a'; MAX_YARA_RULE_BYTES + 1]).unwrap();
         let err = load_yara_rules_file(&big_path).unwrap_err().to_string();
         assert!(err.contains("过大"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_quarantined_artifact_bytes_reads_regular_and_rejects_bad_sha() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fw_yara_qread_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sha = "ab".repeat(32);
+        let p = dir.join(format!("{sha}.bin"));
+        std::fs::write(&p, b"full quarantined payload").unwrap();
+
+        let got = read_quarantined_artifact_bytes(&dir, &sha)
+            .unwrap()
+            .expect("disk copy");
+        assert_eq!(got, b"full quarantined payload");
+        assert!(
+            read_quarantined_artifact_bytes(&dir, "../etc/passwd")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read_quarantined_artifact_bytes(&dir, &"cd".repeat(32))
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

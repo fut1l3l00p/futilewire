@@ -253,7 +253,7 @@ pub(crate) fn decode_bounded_image(data: &[u8]) -> DecodedImagePayload {
         return DecodedImagePayload {
             color_image: None,
             meta_line: String::new(),
-            error: Some("未识别为 PNG / JPEG / GIF / BMP 图片或头信息已损坏".to_string()),
+            error: Some("未识别为 PNG / JPEG / GIF / BMP / WebP 图片或头信息已损坏".to_string()),
         };
     };
     let meta_line = format!(
@@ -282,6 +282,7 @@ pub(crate) fn decode_bounded_image(data: &[u8]) -> DecodedImagePayload {
         "JPEG" => image::ImageFormat::Jpeg,
         "GIF" => image::ImageFormat::Gif,
         "BMP" => image::ImageFormat::Bmp,
+        "WEBP" => image::ImageFormat::WebP,
         _ => {
             return DecodedImagePayload {
                 color_image: None,

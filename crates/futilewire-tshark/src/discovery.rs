@@ -387,6 +387,14 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
     candidates
 }
 
+/// Locate a local `tshark` executable on disk without spawning any subprocess.
+pub fn discover_tshark(custom_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(custom) = custom_path {
+        return custom.is_file().then(|| custom.to_path_buf());
+    }
+    candidate_paths(None).into_iter().find(|p| p.is_file())
+}
+
 fn probe_version(path: &Path, timeout: Option<Duration>) -> Result<TsharkVersion, TsharkError> {
     let mut cmd = new_command(path);
     cmd.arg("--version");

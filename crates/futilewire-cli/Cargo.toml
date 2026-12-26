@@ -22,5 +22,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+aes.workspace = true
 hex.workspace = true
 sha2.workspace = true

@@ -51,7 +51,7 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe filter <path-to-capture.pcap> "http" [--limit <N>] [--json]
 .\target\release\futilewire-cli.exe extract <path-to-capture.pcap> -o <out-dir> [--carve-polyglot] [--preserve-name] [--yara] [--yara-rules <file>] [--json]
 .\target\release\futilewire-cli.exe search <path-to-capture.pcap> [-r 'flag\{[^}]+\}'] [--decoded] [--limit <N>] [--json]
-.\target\release\futilewire-cli.exe storyline <path-to-capture.pcap> [--format md|json] [-o <out-file>]
+.\target\release\futilewire-cli.exe storyline <path-to-capture.pcap> [--format md|json] [--with-m4] [--redact] [-o <out-file>]
 .\target\release\futilewire-cli.exe decode [input] [--chain url,b64,gzip] [--auto] [--max-depth 8] [--max-ratio 100] [--max-step-bytes 16777216] [--json]
 .\target\release\futilewire-cli.exe web-audit <path-to-capture.pcap> [--limit 200] [--json]
 .\target\release\futilewire-cli.exe ctf <path-to-capture.pcap> --mode sqli|icmp|dns|usb [--full] [-o <out-bin> [--index N]] [--json]
@@ -60,12 +60,22 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe wireless <path-to-capture.pcap> [--mode wifi|bt|all] [--export-hc22000 <out>] [--extract-obex <dir>] [--preserve-name] [--wpa-pwd <pass[:ssid]>]... [--decrypted-out <pcap>] [--tshark-enrich] [--json]
 .\target\release\futilewire-cli.exe tls <path-to-capture.pcapng> [--keylog <path>] [--tshark-decrypt] [--follow-stream <id>] [--limit 100] [--json]
 .\target\release\futilewire-cli.exe export-pcap <path-to-capture.pcapng> -o <out-file> [--filter <expr> | --frames 1,3-5] [--limit <N>] [--json]
-.\target\release\futilewire-cli.exe evidence <path-to-capture.pcapng> -o <out-dir> [--filter <expr>] [--redact] [--json]  # --filter（仅记录计数元数据）
+.\target\release\futilewire-cli.exe evidence <path-to-capture.pcapng> -o <out-dir> [--filter <expr>] [--redact] [--redact-config <json>] [--json]
 .\target\release\futilewire-cli.exe auth <path-to-capture.pcap> [--tshark-enrich] [--limit 100] [--json]
 .\target\release\futilewire-cli.exe lan <path-to-capture.pcap> [--limit 100] [--json]
+.\target\release\futilewire-cli.exe websocket <path-to-capture.pcap> [--limit 100] [--json]
+.\target\release\futilewire-cli.exe mail <path-to-capture.pcap> [--limit 50] [--json]
+.\target\release\futilewire-cli.exe dns <path-to-capture.pcap> [--limit 50] [--json]
+.\target\release\futilewire-cli.exe diff-pcap <baseline.pcap> <target.pcap> [--limit 100] [--json]
+.\target\release\futilewire-cli.exe merge-pcap <file1> <file2> ... -o <out.pcapng> [--offset 2=+1500] [--json]
+.\target\release\futilewire-cli.exe ioc <path-to-capture.pcap> --rules <rule-file>... [--limit 200] [--json]
+.\target\release\futilewire-cli.exe handoff <path-to-capture.pcap> -o <out-dir> [--rules <rule-file>...] [--redact] [--json]
+.\target\release\futilewire-cli.exe triage-dir <dir> [--recursive] [--max-files 128] [--timeout-per-file 60] [--rules <rule-file>...] [--format text|md|json] [-o <out>]
+.\target\release\futilewire-cli.exe mcp
 ```
 
-- **桌面 GUI 11 个一级视图**：`总览与统计`、`包与会话`、`流追踪`、`文件与线索`、`解码工作台`、`检测与专项`、`端点与心跳`、`攻击线`、`TLS / JA3`、`认证 / 内网`、`无线专项`；偏好与缓存支持便携模式同级 `data/` 目录识别（拒绝符号链接与抓包目录树）。
+- **双变体便携发布**：`.github/workflows/release.yml` 在打 `v*.*.*` 标签时自动构建 Windows/Linux 标准版与 `--features yara` 便携压缩包，附带 `licenses/`、`THIRD_PARTY_NOTICES.md`、离线 CycloneDX 1.5 `SBOM` 与汇总 `SHA256SUMS.txt`。
+- **桌面 GUI 视图**：覆盖 `总览与统计`、`包与会话`、`流追踪`、`文件与线索`、`解码工作台`、`检测与专项`、`端点与心跳`、`攻击线`、`TLS / JA3`、`认证 / 内网`、`无线专项`、`WebSocket / 邮件 / DNS`、`拓扑关联图` 等模块；偏好与缓存支持便携模式同级 `data/` 目录识别（拒绝符号链接与抓包目录树）。
 
 ## 安全默认值
 
@@ -90,7 +100,7 @@ cargo test --workspace
   - **M3（`f82a4e2`）**：工作台「文件与线索」只读有界内联预览（文本 UTF-8 安全截断与控制字符转义、16 KiB 分页 Hex、受限尺寸/像素 PNG/JPEG/GIF/BMP 图片预览、纯 Rust PE32/PE32+ 节表与香农熵解析）；`webshell` CLI/GUI 有界 `--key-file`（≤2 MiB、≤4096 条、拒绝符号链接）与 `--auto-keys`（≤256 条候选密钥）；GUI 可选 `--features yara` 接入 `yara-x`（默认关闭，无 `protoc`）；防误关确认、退出清理临时隔离文件提示、便携同级 `data/` 目录识别及 `write_quarantined_artifact` `hard_link` 优先防覆盖加固；
   - **M4（`bd70b87`）**：纯 Rust 认证事件/爆破/横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis，严禁存储口令/令牌/哈希）、L2–L3 内网异常检测（ARP 欺骗/网关 MAC 变更/无偿 ARP 洪泛、Rogue DHCP、ICMP Redirect）、可选 `tshark` `--tshark-enrich` NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据增强、攻击线/证据包联动、CLI `auth` / `lan` 子命令与 GUI `认证 / 内网` 视图。
 - **`v0.3.1`（CI 绿灯与体验修补，已交付，`ed090f5`）**：修复 Rust `1.101` `clippy::needless_bool`、`deny.toml` 补齐 `OFL-1.1` / `Ubuntu-font-1.0` 许可白名单、新增 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、CI 补 `futilewire-gui --features yara` 检查与测试、调整 CLI 文档文案并重排后续路线图，详见 [CHANGELOG.md](CHANGELOG.md)。
-- **当前版本：`v0.3.2`（Linux CI 跨平台修复）**：修复 `Redactor::redact_capture_path` 在 POSIX 下对 Windows 反斜杠抓包路径的 basename 脱敏提取，并为 `extract.rs` 中 3 个预建 `qdir` 的隔离区单测补齐 Unix `0o700` 目录权限，详见 [CHANGELOG.md](CHANGELOG.md)。
+- **当前版本：`v0.3.5`（应急专项 + 生态联动与只读 MCP 版，M1–M5 实现完成待终审）**：在 `v0.3.2` 基础上交付 WebSocket RFC 6455 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单与安全豁免、时间轴直方图与框选过滤、有界拓扑关联图、`diff-pcap`/`merge-pcap`、离线 IOC/Sigma/EVE 匹配与接口 A/B/C、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、全部 10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP 预览、SLL/SLL2+DHCPv6/ICMPv6、乱序 TCP 认证重组、SPB 保留、GUI YARA 磁盘回读、Windows keylog 句柄标识 + 私有 DACL、可配置脱敏与 `evidence --filter` 派生裁剪），以及双平台 Release 工作流（标准/YARA 双变体、CycloneDX 1.5 `SBOM`、`SHA256SUMS.txt`、`licenses/`），详见 [CHANGELOG.md](CHANGELOG.md)。
 - **后续版本规划（SemVer `0.X.Y`）**：
   - **`v0.3.5`（应急专项 + 生态联动与 MCP 版）**：合并原应急专项与生态联动/MCP——WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则、外部工具松耦合 A/B/C 接口、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包与 `SBOM` 发布，以及 TLS/M4/`subpcap`/预览/脱敏等改良项；
   - **`v0.4.0`（工控与车联网专项版，前移）**：工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP / BACnet / OPC UA）与车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` / DoIP / SOME/IP / UDS / OBD-II / J1939）纯 Rust 只读解析与异常检测；

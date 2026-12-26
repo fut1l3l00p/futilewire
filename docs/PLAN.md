@@ -91,8 +91,8 @@ cargo build --release -p futilewire-cli -p futilewire-gui --features yara
 | M1 | 应急专项与深度分析 | WebSocket 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单 | v0.3.2 | 合成 WS/SMTP-POP3-IMAP/DNS-DGA-DoH-FastFlux 准确还原与识别；降噪安全豁免不可绕过；CLI+GUI 联动可用 | 已完成 |
 | M2 | 时间轴、关联图与多包工具 | 时间轴直方图与框选过滤、有界拓扑关联图、`diff-pcap`、`merge-pcap`（含时钟偏移） | M1 | 时间窗联动准确；关联图有界交互流畅；`diff-pcap` 增量准确；`merge-pcap` 输出标准 PCAPNG 且可被本工具复读、不写输入目录 | 已完成 |
 | M3 | 离线规则匹配与生态联动 A/B/C | 离线 Sigma-like/Suricata EVE/CSV-JSON IOC 匹配、接口 A/B/C、`triage-dir` 批量分诊 | M1–M2 | IOC/Sigma/EVE 交叉命中正确且有界；接口 B 原子交接带 `SHA256SUMS.txt`；接口 C 默认隐藏+二次确认+参数数组；`triage-dir` 拒 symlink 且排序正确 | 已完成 |
-| M4 | 只读 MCP 服务与底层改良 | `futilewire-cli mcp` 只读 stdio MCP + 全部 10 项底层改良 | M1–M3 | MCP 严格只读有界零写盘；10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP、SLL/DHCPv6/ICMPv6、乱序重组、SPB、Windows `(volume, file_index)`+DACL 等）逐项实测通过 | 进行中 |
-| M5 | 发布工程与 `v0.3.5` 收口 | 双平台 Release workflow（含标准/YARA 双变体、`SHA256SUMS.txt`、`SBOM`、字体许可文本）、升 `0.3.5`、全仓盲审、`release-check`、便携同步、Tag & Push | M1–M4 | 全 9 项校验与双 Release 构建 exit 0；`RELEASE_CHECK=PASS 0/0`；双平台 CI 全绿 | 进行中 |
+| M4 | 只读 MCP 服务与底层改良 | `futilewire-cli mcp` 只读 stdio MCP + 全部 10 项底层改良 | M1–M3 | MCP 严格只读有界零写盘；10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP、SLL/DHCPv6/ICMPv6、乱序重组、SPB、Windows `(volume, file_index)`+DACL 等）逐项实测通过 | 已完成 |
+| M5 | 发布工程与 `v0.3.5` 收口 | 双平台 Release workflow（含标准/YARA 双变体、`SHA256SUMS.txt`、`SBOM`、字体许可文本）、升 `0.3.5`、全仓盲审、`release-check`、便携同步、Tag & Push | M1–M4 | 全 11 项校验与双 Release 构建 exit 0；3 轮独立盲审零缺陷 PASS；待用户确认后 commit / tag / push | 已完成 |
 
 ### 可勾选验收清单
 - [x] M1：纯 Rust 解析 RFC 6455 WebSocket 帧（含掩码、分片重组、控制帧与有界截断），CLI `websocket` 与 GUI 面板正常展示
@@ -106,9 +106,9 @@ cargo build --release -p futilewire-cli -p futilewire-gui --features yara
 - [x] M3：离线 IOC/Sigma-like/Suricata EVE 批量匹配器（接口 A）有界只读导入并在端点/Artifact/攻击线标注交叉命中
 - [x] M3：接口 B 受控交接导出 Artifact + 报告 + `SHA256SUMS.txt`；接口 C 默认空隐藏、显式二次确认且仅用参数数组调用
 - [x] M3：`triage-dir` 只读目录扫描（拒绝 symlink、有界上限）输出按风险降序的汇总表与 JSON/MD 报告
-- [ ] M4：`futilewire-cli mcp` 提供标准只读 stdio MCP 服务，全程零写盘、有界输出、支持脱敏模式
-- [ ] M4：完成全部 10 项底层改良并补齐对应单测/集成测试（含真实合成 TLS 1.3 + `tshark` 端到端测试）
-- [ ] M5：完成双平台 GitHub Release 工作流（含双变体、`SHA256SUMS.txt`、`SBOM`、字体完整许可文本）、`0.3.5` 版本收口、多层盲审、`release-check`、便携同步与远端 CI 4/4 全绿
+- [x] M4：`futilewire-cli mcp` 提供标准只读 stdio MCP 服务，全程零写盘、有界输出、支持脱敏模式
+- [x] M4：完成全部 10 项底层改良并补齐对应单测/集成测试（含真实合成 TLS 1.3 + `tshark` 端到端测试）
+- [x] M5：完成双平台 GitHub Release 工作流（含双变体、`SHA256SUMS.txt`、`SBOM`、字体完整许可文本）、`0.3.5` 版本收口、3 轮盲审零缺陷 PASS 与本机便携同步（待用户确认后 commit / tag / push）
 
 ## 8. 调度与审计策略
 

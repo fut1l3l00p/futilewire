@@ -129,6 +129,68 @@ pub fn parse_frame_ranges(spec: &str) -> Result<Vec<(u32, u32)>, CoreError> {
     Ok(merged)
 }
 
+/// Streaming selector for [`export_subpcap`].
+#[derive(Clone, Debug)]
+pub enum SubPcapSelector<'a> {
+    /// Stream every packet in the capture without allocating a frame index set.
+    All,
+    /// Export sorted 0-based packet indices.
+    Indices(&'a [u32]),
+    /// Export sorted, merged 1-based inclusive frame intervals.
+    Ranges(&'a [(u32, u32)]),
+}
+
+/// Export all packets from a capture using streaming I/O (zero frame-set allocation),
+/// useful for sanitizing captures (e.g., stripping PCAPNG DSB blocks).
+pub fn export_subpcap_all(
+    index: &CaptureIndex,
+    evidence_capture_path: &Path,
+    out_path: &Path,
+    max_packets: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<SubPcapExportReport, CoreError> {
+    export_subpcap_internal(
+        index,
+        evidence_capture_path,
+        SubPcapSelector::All,
+        out_path,
+        max_packets.unwrap_or(DEFAULT_MAX_SUBPCAP_PACKETS),
+        cancel,
+    )
+}
+
+/// Export packets matching a [`SubPcapSelector`].
+pub fn export_subpcap(
+    index: &CaptureIndex,
+    evidence_capture_path: &Path,
+    selector: SubPcapSelector<'_>,
+    out_path: &Path,
+    max_packets: Option<usize>,
+    cancel: Option<&AtomicBool>,
+) -> Result<SubPcapExportReport, CoreError> {
+    match selector {
+        SubPcapSelector::All => {
+            export_subpcap_all(index, evidence_capture_path, out_path, max_packets, cancel)
+        }
+        SubPcapSelector::Indices(indices) => export_subpcap_by_indices(
+            index,
+            evidence_capture_path,
+            indices,
+            out_path,
+            max_packets,
+            cancel,
+        ),
+        SubPcapSelector::Ranges(ranges) => export_subpcap_by_ranges(
+            index,
+            evidence_capture_path,
+            ranges,
+            out_path,
+            max_packets,
+            cancel,
+        ),
+    }
+}
+
 /// Export packets matching a Wireshark-style display filter expression to a new file.
 pub fn export_subpcap_by_filter(
     index: &CaptureIndex,
@@ -139,11 +201,10 @@ pub fn export_subpcap_by_filter(
     cancel: Option<&AtomicBool>,
 ) -> Result<SubPcapExportReport, CoreError> {
     let trimmed = filter_expr.trim();
-    let selected = if trimmed.is_empty() {
-        (0..index.packets.len() as u32).collect()
-    } else {
-        filter_packets(index, trimmed)?
-    };
+    if trimmed.is_empty() {
+        return export_subpcap_all(index, evidence_capture_path, out_path, max_packets, cancel);
+    }
+    let selected = filter_packets(index, trimmed)?;
     export_subpcap_by_indices(
         index,
         evidence_capture_path,
@@ -183,7 +244,7 @@ pub fn export_subpcap_by_ranges(
         }
         merged.push((s, e));
     }
-    let selector = PacketSelector::Ranges(&merged);
+    let selector = SubPcapSelector::Ranges(&merged);
     export_subpcap_internal(
         index,
         evidence_capture_path,
@@ -207,7 +268,7 @@ pub fn export_subpcap_by_indices(
     let mut sorted = selected.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let selector = PacketSelector::Indices(&sorted);
+    let selector = SubPcapSelector::Indices(&sorted);
     export_subpcap_internal(
         index,
         evidence_capture_path,
@@ -218,15 +279,11 @@ pub fn export_subpcap_by_indices(
     )
 }
 
-enum PacketSelector<'a> {
-    Indices(&'a [u32]),
-    Ranges(&'a [(u32, u32)]),
-}
-
-impl PacketSelector<'_> {
+impl SubPcapSelector<'_> {
     fn contains_0based(&self, pkt_idx: usize, cursor: &mut usize) -> bool {
         match self {
-            PacketSelector::Indices(list) => {
+            SubPcapSelector::All => true,
+            SubPcapSelector::Indices(list) => {
                 let target = pkt_idx as u32;
                 while *cursor < list.len() && list[*cursor] < target {
                     *cursor += 1;
@@ -238,7 +295,7 @@ impl PacketSelector<'_> {
                     false
                 }
             }
-            PacketSelector::Ranges(ranges) => {
+            SubPcapSelector::Ranges(ranges) => {
                 let frame_1b = match u32::try_from(pkt_idx.saturating_add(1)) {
                     Ok(v) => v,
                     Err(_) => return false,
@@ -255,11 +312,12 @@ impl PacketSelector<'_> {
 
     fn count_out_of_bounds(&self, total_packets: usize) -> u64 {
         match self {
-            PacketSelector::Indices(list) => list
+            SubPcapSelector::All => 0,
+            SubPcapSelector::Indices(list) => list
                 .iter()
                 .filter(|&&idx| idx as usize >= total_packets)
                 .count() as u64,
-            PacketSelector::Ranges(ranges) => {
+            SubPcapSelector::Ranges(ranges) => {
                 let max_1b = total_packets as u64;
                 let mut oob = 0u64;
                 for &(s, e) in *ranges {
@@ -425,7 +483,7 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), CoreError> {
 fn export_subpcap_internal(
     index: &CaptureIndex,
     evidence_capture_path: &Path,
-    selector: PacketSelector<'_>,
+    selector: SubPcapSelector<'_>,
     out_path: &Path,
     max_packets: usize,
     cancel: Option<&AtomicBool>,
@@ -522,7 +580,7 @@ fn export_pcap_stream(
     src: &mut File,
     src_len: u64,
     index: &CaptureIndex,
-    selector: &PacketSelector<'_>,
+    selector: &SubPcapSelector<'_>,
     dst: &mut BufWriter<File>,
     max_packets: usize,
     cancel: Option<&AtomicBool>,
@@ -583,7 +641,7 @@ fn export_btsnoop_stream(
     src: &mut File,
     src_len: u64,
     index: &CaptureIndex,
-    selector: &PacketSelector<'_>,
+    selector: &SubPcapSelector<'_>,
     dst: &mut BufWriter<File>,
     max_packets: usize,
     cancel: Option<&AtomicBool>,
@@ -795,11 +853,42 @@ fn write_pcapng_epb(
     Ok(())
 }
 
+fn write_pcapng_spb(
+    dst: &mut BufWriter<File>,
+    origlen: u32,
+    caplen: u32,
+    src: &mut File,
+    scratch: &mut [u8],
+) -> Result<(), CoreError> {
+    let pad_len = (4 - (caplen as usize % 4)) % 4;
+    let body_len = 4usize
+        .checked_add(caplen as usize)
+        .and_then(|v| v.checked_add(pad_len))
+        .ok_or_else(|| CoreError::Malformed("PCAPNG SPB 长度溢出".to_string()))?;
+    let total_len = u32::try_from(body_len.saturating_add(12))
+        .map_err(|_| CoreError::Malformed("PCAPNG SPB 总长度超过 4 GiB".to_string()))?;
+
+    dst.write_all(&PCAPNG_BLOCK_SPB.to_le_bytes())?;
+    dst.write_all(&total_len.to_le_bytes())?;
+    dst.write_all(&origlen.to_le_bytes())?;
+    if !copy_exact_streamed(src, dst, caplen as u64, scratch)? {
+        return Err(CoreError::Malformed(
+            "读取源 PCAPNG SPB 载荷时遇到意外截断".to_string(),
+        ));
+    }
+    if pad_len > 0 {
+        let zeros = [0u8; 3];
+        dst.write_all(&zeros[..pad_len])?;
+    }
+    dst.write_all(&total_len.to_le_bytes())?;
+    Ok(())
+}
+
 fn export_pcapng_stream(
     src: &mut File,
     src_len: u64,
     index: &CaptureIndex,
-    selector: &PacketSelector<'_>,
+    selector: &SubPcapSelector<'_>,
     dst: &mut BufWriter<File>,
     max_packets: usize,
     cancel: Option<&AtomicBool>,
@@ -988,18 +1077,22 @@ fn export_pcapng_stream(
                                 emitted_idb_map.insert(idb.clone(), id);
                                 id
                             };
-                            write_pcapng_epb(
-                                dst,
-                                EpbHeader {
-                                    new_iface_id,
-                                    ts_high: 0,
-                                    ts_low: 0,
-                                    caplen: cap as u32,
-                                    origlen,
-                                },
-                                src,
-                                &mut scratch,
-                            )?;
+                            if new_iface_id == 0 {
+                                write_pcapng_spb(dst, origlen, cap as u32, src, &mut scratch)?;
+                            } else {
+                                write_pcapng_epb(
+                                    dst,
+                                    EpbHeader {
+                                        new_iface_id,
+                                        ts_high: 0,
+                                        ts_low: 0,
+                                        caplen: cap as u32,
+                                        origlen,
+                                    },
+                                    src,
+                                    &mut scratch,
+                                )?;
+                            }
                             written = written.saturating_add(1);
                         }
                     }
@@ -1470,6 +1563,31 @@ mod tests {
         let re_idx = index_capture(&out_ng, &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(re_idx.packets.len(), 2);
 
+        // Verify SPB block type 3 and original length are preserved (not rewritten as EPB).
+        let raw_out = std::fs::read(&out_ng).unwrap();
+        let mut pos = 0usize;
+        let mut spb_count = 0usize;
+        let mut spb_origlen = 0u32;
+        while pos + 8 <= raw_out.len() {
+            let btype = u32::from_le_bytes(raw_out[pos..pos + 4].try_into().unwrap());
+            let blen = u32::from_le_bytes(raw_out[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if btype == PCAPNG_BLOCK_SPB {
+                spb_count += 1;
+                spb_origlen = u32::from_le_bytes(raw_out[pos + 8..pos + 12].try_into().unwrap());
+            }
+            pos += blen;
+        }
+        assert_eq!(spb_count, 1);
+        assert_eq!(spb_origlen, p_spb.len() as u32);
+
+        // SubPcapSelector::All streams every packet without allocating an index set.
+        let out_all = out_dir.0.join("all_spb.pcapng");
+        let rep_all =
+            export_subpcap(&idx, &cap_path, SubPcapSelector::All, &out_all, None, None).unwrap();
+        assert_eq!(rep_all.written_packets, 2);
+        let re_all = index_capture(&out_all, &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(re_all.packets.len(), 2);
+
         // Corrupt trailing SHB length -> exporter must stop cleanly and write 0 packets.
         let mut bad = bytes.clone();
         bad[24..28].copy_from_slice(&99u32.to_be_bytes());
@@ -1507,5 +1625,80 @@ mod tests {
         let in_ev = ev_dir.0.join("in_ev.pcap");
         assert!(export_subpcap_by_indices(&idx, &ev_cap, &[0], &in_ev, None, None).is_err());
         assert!(!in_ev.exists());
+    }
+
+    #[test]
+    fn pcapng_spb_after_non_zero_idb_epb_preserves_ethernet_linktype() {
+        let src_dir = TestDir::new("spb_mixed_idb_src");
+        let out_dir = TestDir::new("spb_mixed_idb_out");
+        let cap_path = src_dir.0.join("mixed_idb.pcapng");
+
+        let mut bytes = Vec::new();
+        // SHB (LE)
+        bytes.extend_from_slice(&PCAPNG_BLOCK_SHB);
+        bytes.extend_from_slice(&28u32.to_le_bytes());
+        bytes.extend_from_slice(&0x1a2b_3c4du32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(&(-1i64).to_le_bytes());
+        bytes.extend_from_slice(&28u32.to_le_bytes());
+
+        let push_idb = |buf: &mut Vec<u8>, link_type: u16| {
+            let total = 20u32;
+            buf.extend_from_slice(&PCAPNG_BLOCK_IDB.to_le_bytes());
+            buf.extend_from_slice(&total.to_le_bytes());
+            buf.extend_from_slice(&link_type.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&65535u32.to_le_bytes());
+            buf.extend_from_slice(&total.to_le_bytes());
+        };
+        push_idb(&mut bytes, 1); // IDB 0: Ethernet
+        push_idb(&mut bytes, 113); // IDB 1: Linux SLL
+
+        // EPB on IDB 1 (Linux SLL header: 16 bytes + IPv4/UDP)
+        let mut sll_pkt = vec![0u8; 16];
+        sll_pkt[14..16].copy_from_slice(&0x0800u16.to_be_bytes());
+        let eth_pkt = eth_ipv4_udp([192, 0, 2, 1], [192, 0, 2, 2], 1234, 80, b"eth-spb");
+        sll_pkt.extend_from_slice(&eth_pkt[14..]);
+        let epb_pad = (4 - (sll_pkt.len() % 4)) % 4;
+        let epb_len = (12 + 20 + sll_pkt.len() + epb_pad) as u32;
+        bytes.extend_from_slice(&PCAPNG_BLOCK_EPB.to_le_bytes());
+        bytes.extend_from_slice(&epb_len.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes()); // iface_id = 1 (Linux SLL)
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1000u32.to_le_bytes());
+        bytes.extend_from_slice(&(sll_pkt.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(sll_pkt.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&sll_pkt);
+        bytes.resize(bytes.len() + epb_pad, 0);
+        bytes.extend_from_slice(&epb_len.to_le_bytes());
+
+        // SPB (implicitly IDB 0: Ethernet)
+        let spb_pad = (4 - (eth_pkt.len() % 4)) % 4;
+        let spb_len = (12 + 4 + eth_pkt.len() + spb_pad) as u32;
+        bytes.extend_from_slice(&PCAPNG_BLOCK_SPB.to_le_bytes());
+        bytes.extend_from_slice(&spb_len.to_le_bytes());
+        bytes.extend_from_slice(&(eth_pkt.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&eth_pkt);
+        bytes.resize(bytes.len() + spb_pad, 0);
+        bytes.extend_from_slice(&spb_len.to_le_bytes());
+
+        std::fs::write(&cap_path, &bytes).unwrap();
+        let idx = index_capture(&cap_path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(idx.packets.len(), 2);
+        assert_eq!(idx.packets[0].link_type, 113);
+        assert_eq!(idx.packets[1].link_type, 1);
+
+        let out_ng = out_dir.0.join("mixed_out.pcapng");
+        let rep = export_subpcap_by_indices(&idx, &cap_path, &[0, 1], &out_ng, None, None).unwrap();
+        assert_eq!(rep.written_packets, 2);
+
+        let re_idx = index_capture(&out_ng, &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(re_idx.packets.len(), 2);
+        assert_eq!(re_idx.packets[0].link_type, 113);
+        assert_eq!(
+            re_idx.packets[1].link_type, 1,
+            "SPB packet must retain Ethernet linktype 1, not Linux SLL 113"
+        );
     }
 }

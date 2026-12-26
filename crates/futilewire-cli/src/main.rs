@@ -1,21 +1,24 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+mod mcp;
+
 use clap::{Parser, Subcommand};
 use futilewire_core::{
     AuthLateralReport, BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp,
     EvidenceBundleOptions, EvidenceInput, ExtractedArtifact, FilterError, IntelReport,
     LanAnomalyReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
-    MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary, WebshellKeyConfig, WifiReport, YaraMatch,
-    analyze_auth_lateral, analyze_bluetooth, analyze_dns_covert, analyze_dns_deep,
+    MAX_WEBSHELL_KEYS, ReassemblyConfig, Redactor, TlsSummary, WebshellKeyConfig, WifiReport,
+    YaraMatch, analyze_auth_lateral, analyze_bluetooth, analyze_dns_covert, analyze_dns_deep,
     analyze_icmp_covert, analyze_intel, analyze_lan_anomalies, analyze_mail, analyze_proxy_tunnels,
     analyze_sql_blind, analyze_tls_summary, analyze_usb_hid, analyze_webshells,
     analyze_webshells_with_extra_keys, analyze_websocket, analyze_wifi, audit_http_transactions,
     auto_decode, build_storyline, compile_yara_rules, export_artifact, export_evidence_bundle,
-    export_subpcap_by_indices, export_subpcap_by_ranges, extend_storyline_with_m4,
-    extract_artifacts, extract_candidate_keys_from_artifacts, extract_http_transactions,
-    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_noise_whitelist_file,
-    load_webshell_key_file, load_yara_rules_file, parse_frame_ranges, render_hc22000,
+    export_subpcap_all, export_subpcap_by_indices, export_subpcap_by_ranges,
+    extend_storyline_with_m4, extract_artifacts, extract_candidate_keys_from_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    load_noise_whitelist_file, load_redaction_config_file, load_webshell_key_file,
+    load_yara_rules_file, parse_frame_ranges, redact_storyline_report, render_hc22000,
     render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
 use futilewire_tshark::{LateralEnrichReport, TlsDecryptReport, TsharkBridge, TsharkError};
@@ -115,6 +118,12 @@ enum Commands {
         /// 报告格式：md 或 json
         #[arg(long, default_value = "md", value_parser = ["md", "json"])]
         format: String,
+        /// 追加 M4 认证横向与 LAN 异常分析事件（与 GUI / 证据包一致）
+        #[arg(long)]
+        with_m4: bool,
+        /// 对导出攻击线文本执行确定性脱敏
+        #[arg(long)]
+        redact: bool,
         /// 将报告写入指定文件（默认输出到标准输出）
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -289,12 +298,15 @@ enum Commands {
         /// 证据包输出新目录（禁止已存在目录或位于抓包目录树）
         #[arg(short, long)]
         out: PathBuf,
-        /// 可选显示过滤表达式（仅记录 matched_packets 计数元数据，不过滤派生的告警与攻击线）
+        /// 可选显示过滤表达式（对告警、攻击线、Artifact、端点/心跳执行基于匹配帧/流的派生过滤）
         #[arg(long)]
         filter: Option<String>,
         /// 启用确定性脱敏导出（IP/域名/邮箱/Auth/Cookie/JWT/密钥/抓包路径）
         #[arg(long)]
         redact: bool,
+        /// 可选自定义脱敏配置 JSON 文件（<=256 KiB，常规非符号链接文件；指定时隐式启用 --redact）
+        #[arg(long)]
+        redact_config: Option<PathBuf>,
         /// 以 JSON 格式输出导出摘要
         #[arg(long)]
         json: bool,
@@ -439,6 +451,8 @@ enum Commands {
         #[arg(short = 'o', long)]
         out: Option<PathBuf>,
     },
+    /// 启动本地只读 stdio JSON-RPC 2.0 / MCP 服务（零写盘、有界输出、禁止外部命令执行）
+    Mcp,
 }
 
 #[derive(Serialize)]
@@ -888,7 +902,13 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Commands::Storyline { file, format, out } => {
+        Commands::Storyline {
+            file,
+            format,
+            with_m4,
+            redact,
+            out,
+        } => {
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
@@ -922,7 +942,7 @@ fn run() -> Result<(), String> {
                 &dns_coverts,
                 &icmp_coverts,
             );
-            let report = build_storyline(
+            let mut report = build_storyline(
                 file.display().to_string(),
                 &index,
                 &intel,
@@ -935,6 +955,24 @@ fn run() -> Result<(), String> {
                 &artifacts,
                 &clues,
             );
+            let (auth_report, lan_report) = if with_m4 {
+                let ar = analyze_auth_lateral(&index, &txns, None);
+                let lr = analyze_lan_anomalies(&index, None);
+                extend_storyline_with_m4(&mut report, &ar, &lr);
+                (Some(ar), Some(lr))
+            } else {
+                (None, None)
+            };
+            if redact {
+                let mut r = Redactor::new();
+                redact_storyline_report(
+                    &mut report,
+                    &file,
+                    auth_report.as_ref(),
+                    lan_report.as_ref(),
+                    &mut r,
+                );
+            }
             let rendered = if format == "json" {
                 serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             } else {
@@ -1658,9 +1696,7 @@ fn run() -> Result<(), String> {
                     Err(e) => return Err(e.to_string()),
                 }
             } else {
-                let all: Vec<u32> = (0..index.packets.len() as u32).collect();
-                export_subpcap_by_indices(&index, &file, &all, &out, limit, None)
-                    .map_err(|e| e.to_string())?
+                export_subpcap_all(&index, &file, &out, limit, None).map_err(|e| e.to_string())?
             };
             if json {
                 println!(
@@ -1689,6 +1725,7 @@ fn run() -> Result<(), String> {
             out,
             filter,
             redact,
+            redact_config,
             json,
         } => {
             if futilewire_core::extract::try_is_inside_capture_tree(&file, &out)
@@ -1699,36 +1736,45 @@ fn run() -> Result<(), String> {
                         .to_string(),
                 );
             }
-            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
-                .map_err(|e| e.to_string())?;
-            let diagnostics: Vec<String> = Vec::new();
-            let matched_packets = if let Some(ref expr) = filter {
-                match filter_packets(&index, expr) {
-                    Ok(idxs) => Some(idxs.len()),
-                    Err(FilterError::NeedsTshark(field)) => {
-                        let bridge = TsharkBridge::detect(custom_tshark.as_deref());
-                        if !bridge.is_available() {
-                            return Err(format!(
-                                "字段 `{field}` 需要本机 tshark 支持，但{}",
-                                bridge.summary_line()
-                            ));
-                        }
-                        let matched_count = bridge
-                            .filter_frame_numbers(&file, expr)
-                            .map_err(|e| e.to_string())?
-                            .into_iter()
-                            .filter(|&frame| frame != 0 && frame <= index.packets.len() as u32)
-                            .count();
-                        Some(matched_count)
-                    }
-                    Err(e) => return Err(e.to_string()),
-                }
+            let loaded_redaction_cfg = if let Some(ref cfg_path) = redact_config {
+                Some(load_redaction_config_file(cfg_path).map_err(|e| e.to_string())?)
             } else {
                 None
             };
+            let effective_redact = redact || loaded_redaction_cfg.is_some();
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let diagnostics: Vec<String> = Vec::new();
+            let matched_frames: Option<std::collections::HashSet<u32>> =
+                if let Some(ref expr) = filter {
+                    match filter_packets(&index, expr) {
+                        Ok(idxs) => Some(idxs.into_iter().map(|i| i.saturating_add(1)).collect()),
+                        Err(FilterError::NeedsTshark(field)) => {
+                            let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                            if !bridge.is_available() {
+                                return Err(format!(
+                                    "字段 `{field}` 需要本机 tshark 支持，但{}",
+                                    bridge.summary_line()
+                                ));
+                            }
+                            let frames = bridge
+                                .filter_frame_numbers(&file, expr)
+                                .map_err(|e| e.to_string())?
+                                .into_iter()
+                                .filter(|&frame| frame != 0 && frame <= index.packets.len() as u32)
+                                .collect();
+                            Some(frames)
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
+                } else {
+                    None
+                };
+            let matched_packets = matched_frames.as_ref().map(std::collections::HashSet::len);
             if filter.is_some() {
                 eprintln!(
-                    "[提示] --filter 仅在证据包元数据中记录 matched_packets 计数，不会过滤派生的告警、攻击线与摘要。"
+                    "[提示] --filter 已按派生作用域 derived_matched_frames_and_streams 过滤证据包告警/攻击线/Artifact/端点（matched_packets={}）。",
+                    matched_packets.unwrap_or(0)
                 );
             }
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
@@ -1784,6 +1830,7 @@ fn run() -> Result<(), String> {
                 index: &index,
                 filter_expr: filter.as_deref(),
                 matched_packets,
+                matched_frames: matched_frames.as_ref(),
                 storyline: &storyline,
                 intel: &intel,
                 web_findings: &web_findings,
@@ -1796,7 +1843,8 @@ fn run() -> Result<(), String> {
                 diagnostics: &diagnostics,
             };
             let opts = EvidenceBundleOptions {
-                redact,
+                redact: effective_redact,
+                redaction_config: loaded_redaction_cfg,
                 ..EvidenceBundleOptions::default()
             };
             let report = export_evidence_bundle(&input, &out, &opts).map_err(|e| e.to_string())?;
@@ -2068,6 +2116,9 @@ fn run() -> Result<(), String> {
                 &format,
                 out.as_deref(),
             )?;
+        }
+        Commands::Mcp => {
+            mcp::run_mcp_stdio()?;
         }
     }
 

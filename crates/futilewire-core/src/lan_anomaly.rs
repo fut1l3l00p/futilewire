@@ -1,11 +1,13 @@
 //! Pure-Rust L2–L3 LAN anomaly detection:
 //! - ARP spoofing / MAC flips / gratuitous ARP floods / gateway highlighting
 //! - Rogue DHCPv4 servers (BOOTP magic cookie + bounded TLV option loop)
-//! - ICMP Redirect (Type 5, Codes 0..=3)
+//! - Rogue DHCPv6 servers (UDP 546/547 Advertise/Reply + Server ID DUID opt 2)
+//! - ICMP Redirect (Type 5, Codes 0..=3) & ICMPv6 Redirect (Type 137, Code 0)
+//! - Linktypes: Ethernet (1), Linux SLL (113), Linux SLL2 (276)
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,8 @@ pub const MAX_ICMP_REDIRECTS: usize = 4_096;
 pub const GRATUITOUS_ARP_FLOOD_THRESHOLD: u64 = 10;
 
 const ETHERNET_LINKTYPE: u16 = 1;
+const LINUX_SLL_LINKTYPE: u16 = 113;
+const LINUX_SLL2_LINKTYPE: u16 = 276;
 const DHCP_MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +62,29 @@ pub struct IcmpRedirectEntry {
     pub last_frame: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dhcpv6ServerEntry {
+    pub server_ip: String,
+    pub server_mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_duid_hex: Option<String>,
+    pub advertise_count: u64,
+    pub reply_count: u64,
+    pub first_frame: u32,
+    pub last_frame: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Icmpv6RedirectEntry {
+    pub src_ip: String,
+    pub dst_ip: String,
+    pub target_ip: String,
+    pub redirect_dst_ip: String,
+    pub count: u64,
+    pub first_frame: u32,
+    pub last_frame: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LanAnomalyReport {
     pub arp_anomalies: Vec<ArpAnomalyEntry>,
@@ -65,12 +92,22 @@ pub struct LanAnomalyReport {
     pub arp_spoof_count: usize,
     pub dhcp_servers: Vec<DhcpServerEntry>,
     pub rogue_dhcp_suspected: bool,
+    #[serde(default)]
+    pub dhcpv6_servers: Vec<Dhcpv6ServerEntry>,
+    #[serde(default)]
+    pub rogue_dhcpv6_suspected: bool,
     pub observed_gateway_ips: Vec<String>,
     pub icmp_redirects: Vec<IcmpRedirectEntry>,
+    #[serde(default)]
+    pub icmpv6_redirects: Vec<Icmpv6RedirectEntry>,
     pub truncated: bool,
     pub arp_truncated: bool,
     pub dhcp_truncated: bool,
+    #[serde(default)]
+    pub dhcpv6_truncated: bool,
     pub icmp_truncated: bool,
+    #[serde(default)]
+    pub icmpv6_truncated: bool,
     pub read_errors: u64,
     pub notes: Vec<String>,
 }
@@ -86,13 +123,44 @@ fn is_ignored_mac(m: [u8; 6]) -> bool {
     m == [0, 0, 0, 0, 0, 0] || m == [0xff, 0xff, 0xff, 0xff, 0xff, 0xff] || (m[0] & 0x01) != 0
 }
 
-fn strip_ethernet_and_vlans(frame: &[u8]) -> Option<([u8; 6], u16, &[u8])> {
-    if frame.len() < 14 {
-        return None;
-    }
-    let src_mac: [u8; 6] = frame[6..12].try_into().ok()?;
-    let mut ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-    let mut offset = 14usize;
+fn strip_l2_and_vlans(frame: &[u8], link_type: u16) -> Option<([u8; 6], u16, &[u8])> {
+    let (src_mac, mut ethertype, mut offset) = match link_type {
+        ETHERNET_LINKTYPE => {
+            if frame.len() < 14 {
+                return None;
+            }
+            let mac: [u8; 6] = frame[6..12].try_into().ok()?;
+            let et = u16::from_be_bytes([frame[12], frame[13]]);
+            (mac, et, 14usize)
+        }
+        LINUX_SLL_LINKTYPE => {
+            if frame.len() < 16 {
+                return None;
+            }
+            let halen = u16::from_be_bytes([frame[4], frame[5]]);
+            let mac: [u8; 6] = if halen == 6 {
+                frame[6..12].try_into().ok()?
+            } else {
+                [0; 6]
+            };
+            let et = u16::from_be_bytes([frame[14], frame[15]]);
+            (mac, et, 16usize)
+        }
+        LINUX_SLL2_LINKTYPE => {
+            if frame.len() < 20 {
+                return None;
+            }
+            let et = u16::from_be_bytes([frame[0], frame[1]]);
+            let halen = frame[11];
+            let mac: [u8; 6] = if halen == 6 {
+                frame[12..18].try_into().ok()?
+            } else {
+                [0; 6]
+            };
+            (mac, et, 20usize)
+        }
+        _ => return None,
+    };
     // Strip at most 2 stacked 802.1Q / 802.1ad VLAN tags.
     for _ in 0..2 {
         if matches!(ethertype, 0x8100 | 0x88a8) {
@@ -106,6 +174,94 @@ fn strip_ethernet_and_vlans(frame: &[u8]) -> Option<([u8; 6], u16, &[u8])> {
         }
     }
     Some((src_mac, ethertype, &frame[offset..]))
+}
+
+#[cfg(test)]
+fn strip_ethernet_and_vlans(frame: &[u8]) -> Option<([u8; 6], u16, &[u8])> {
+    strip_l2_and_vlans(frame, ETHERNET_LINKTYPE)
+}
+
+fn is_supported_linktype(lt: u16) -> bool {
+    matches!(
+        lt,
+        ETHERNET_LINKTYPE | LINUX_SLL_LINKTYPE | LINUX_SLL2_LINKTYPE
+    )
+}
+
+fn parse_dhcpv6_server_duid(udp_payload: &[u8]) -> Option<(u8, Option<String>)> {
+    if udp_payload.len() < 4 {
+        return None;
+    }
+    let msg_type = udp_payload[0];
+    // 2 = Advertise, 7 = Reply
+    if !matches!(msg_type, 2 | 7) {
+        return None;
+    }
+    let mut pos = 4usize;
+    let mut server_duid = None;
+    let mut steps = 0usize;
+    while pos + 4 <= udp_payload.len() && steps < 64 {
+        steps += 1;
+        let code = u16::from_be_bytes([udp_payload[pos], udp_payload[pos + 1]]);
+        let len = u16::from_be_bytes([udp_payload[pos + 2], udp_payload[pos + 3]]) as usize;
+        let start = pos + 4;
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end > udp_payload.len() {
+            break;
+        }
+        if code == 2 && len > 0 {
+            let capped = len.min(128);
+            server_duid = Some(hex::encode(&udp_payload[start..start + capped]));
+            break;
+        }
+        pos = end;
+    }
+    Some((msg_type, server_duid))
+}
+
+fn parse_ipv6_l4(l3: &[u8]) -> Option<(Ipv6Addr, Ipv6Addr, u8, &[u8])> {
+    if l3.len() < 40 || (l3[0] >> 4) != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([l3[4], l3[5]]) as usize;
+    let end = 40usize.saturating_add(payload_len).min(l3.len());
+    let src_bytes: [u8; 16] = l3[8..24].try_into().ok()?;
+    let dst_bytes: [u8; 16] = l3[24..40].try_into().ok()?;
+    let src = Ipv6Addr::from(src_bytes);
+    let dst = Ipv6Addr::from(dst_bytes);
+    let mut nh = l3[6];
+    let mut off = 40usize;
+    for _ in 0..8 {
+        match nh {
+            0 | 43 | 60 => {
+                if off + 2 > end {
+                    return None;
+                }
+                let next_nh = l3[off];
+                let ext_len = (l3[off + 1] as usize + 1) * 8;
+                off = off.checked_add(ext_len)?;
+                if off > end {
+                    return None;
+                }
+                nh = next_nh;
+            }
+            44 => {
+                if off + 8 > end {
+                    return None;
+                }
+                let frag_off = u16::from_be_bytes([l3[off + 2], l3[off + 3]]) & 0xfff8;
+                if frag_off != 0 {
+                    return None;
+                }
+                nh = l3[off];
+                off += 8;
+            }
+            _ => break,
+        }
+    }
+    Some((src, dst, nh, &l3[off..end]))
 }
 
 struct ArpTrack {
@@ -122,6 +278,14 @@ struct DhcpServerTrack {
     ack_count: u64,
     routers: BTreeSet<Ipv4Addr>,
     dns: BTreeSet<Ipv4Addr>,
+    first_frame: u32,
+    last_frame: u32,
+}
+
+struct Dhcpv6ServerTrack {
+    duid_hex: Option<String>,
+    advertise_count: u64,
+    reply_count: u64,
     first_frame: u32,
     last_frame: u32,
 }
@@ -227,18 +391,23 @@ fn analyze_lan_anomalies_with_limits(
 ) -> LanAnomalyReport {
     let mut arp_map: HashMap<Ipv4Addr, ArpTrack> = HashMap::new();
     let mut dhcp_map: HashMap<(Ipv4Addr, [u8; 6]), DhcpServerTrack> = HashMap::new();
+    let mut dhcpv6_map: HashMap<(Ipv6Addr, [u8; 6]), Dhcpv6ServerTrack> = HashMap::new();
     let mut dhcp_routers: BTreeSet<Ipv4Addr> = BTreeSet::new();
     let mut icmp_map: HashMap<(Ipv4Addr, Ipv4Addr, Ipv4Addr, u8), IcmpRedirectEntry> =
+        HashMap::new();
+    let mut icmpv6_map: HashMap<(Ipv6Addr, Ipv6Addr, Ipv6Addr, Ipv6Addr), Icmpv6RedirectEntry> =
         HashMap::new();
 
     let mut arp_truncated = false;
     let mut dhcp_truncated = false;
+    let mut dhcpv6_truncated = false;
     let mut icmp_truncated = false;
+    let mut icmpv6_truncated = false;
     let mut read_errors = 0u64;
     let mut notes = Vec::new();
 
     let needs_scan = index.packets.iter().any(|r| {
-        r.link_type == ETHERNET_LINKTYPE
+        is_supported_linktype(r.link_type)
             && (r.proto_flags & (proto::ARP | proto::UDP | proto::ICMP) != 0)
     });
 
@@ -262,7 +431,7 @@ fn analyze_lan_anomalies_with_limits(
             notes.push("扫描已取消，返回部分结果。".to_string());
             break;
         }
-        if rec.link_type != ETHERNET_LINKTYPE {
+        if !is_supported_linktype(rec.link_type) {
             continue;
         }
         if rec.proto_flags & (proto::ARP | proto::UDP | proto::ICMP) == 0 {
@@ -275,7 +444,7 @@ fn analyze_lan_anomalies_with_limits(
                 continue;
             }
         };
-        let Some((eth_src_mac, ethertype, l3)) = strip_ethernet_and_vlans(&raw) else {
+        let Some((eth_src_mac, ethertype, l3)) = strip_l2_and_vlans(&raw, rec.link_type) else {
             continue;
         };
         let frame_1b = (idx as u32).saturating_add(1);
@@ -468,6 +637,104 @@ fn analyze_lan_anomalies_with_limits(
                     _ => {}
                 }
             }
+            // IPv6 (DHCPv6 + ICMPv6 Redirect)
+            0x86dd => {
+                let Some((src_ip, dst_ip, nh, l4)) = parse_ipv6_l4(l3) else {
+                    continue;
+                };
+                match nh {
+                    // UDP -> check DHCPv6 (546/547)
+                    17 => {
+                        if l4.len() < 8 {
+                            continue;
+                        }
+                        let sport = u16::from_be_bytes([l4[0], l4[1]]);
+                        let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                        if !matches!((sport, dport), (547, 546) | (546, 547) | (547, 547)) {
+                            continue;
+                        }
+                        let udp_len = (u16::from_be_bytes([l4[4], l4[5]]) as usize).min(l4.len());
+                        if udp_len < 12 {
+                            continue;
+                        }
+                        let Some((msg_type, server_duid)) =
+                            parse_dhcpv6_server_duid(&l4[8..udp_len])
+                        else {
+                            continue;
+                        };
+                        let key = (src_ip, eth_src_mac);
+                        if let Some(entry) = dhcpv6_map.get_mut(&key) {
+                            if msg_type == 2 {
+                                entry.advertise_count = entry.advertise_count.saturating_add(1);
+                            } else {
+                                entry.reply_count = entry.reply_count.saturating_add(1);
+                            }
+                            if entry.duid_hex.is_none() {
+                                entry.duid_hex = server_duid;
+                            }
+                            if frame_1b < entry.first_frame {
+                                entry.first_frame = frame_1b;
+                            }
+                            if frame_1b > entry.last_frame {
+                                entry.last_frame = frame_1b;
+                            }
+                        } else if dhcpv6_map.len() < max_dhcp_servers {
+                            dhcpv6_map.insert(
+                                key,
+                                Dhcpv6ServerTrack {
+                                    duid_hex: server_duid,
+                                    advertise_count: u64::from(msg_type == 2),
+                                    reply_count: u64::from(msg_type == 7),
+                                    first_frame: frame_1b,
+                                    last_frame: frame_1b,
+                                },
+                            );
+                        } else {
+                            dhcpv6_truncated = true;
+                        }
+                    }
+                    // ICMPv6 Redirect (Type 137, Code 0)
+                    58 => {
+                        if l4.len() < 40 || l4[0] != 137 || l4[1] != 0 {
+                            continue;
+                        }
+                        let Ok(target_bytes) = <[u8; 16]>::try_from(&l4[8..24]) else {
+                            continue;
+                        };
+                        let Ok(dst_bytes) = <[u8; 16]>::try_from(&l4[24..40]) else {
+                            continue;
+                        };
+                        let target_ip = Ipv6Addr::from(target_bytes);
+                        let redirect_dst_ip = Ipv6Addr::from(dst_bytes);
+                        let key = (src_ip, dst_ip, target_ip, redirect_dst_ip);
+                        if let Some(entry) = icmpv6_map.get_mut(&key) {
+                            entry.count = entry.count.saturating_add(1);
+                            if frame_1b < entry.first_frame {
+                                entry.first_frame = frame_1b;
+                            }
+                            if frame_1b > entry.last_frame {
+                                entry.last_frame = frame_1b;
+                            }
+                        } else if icmpv6_map.len() < max_icmp_redirects {
+                            icmpv6_map.insert(
+                                key,
+                                Icmpv6RedirectEntry {
+                                    src_ip: src_ip.to_string(),
+                                    dst_ip: dst_ip.to_string(),
+                                    target_ip: target_ip.to_string(),
+                                    redirect_dst_ip: redirect_dst_ip.to_string(),
+                                    count: 1,
+                                    first_frame: frame_1b,
+                                    last_frame: frame_1b,
+                                },
+                            );
+                        } else {
+                            icmpv6_truncated = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -520,6 +787,25 @@ fn analyze_lan_anomalies_with_limits(
     dhcp_servers.sort_by_key(|a| a.first_frame);
     let rogue_dhcp_suspected = dhcp_servers.len() >= 2;
 
+    let mut dhcpv6_servers: Vec<Dhcpv6ServerEntry> = dhcpv6_map
+        .into_iter()
+        .map(|((server_ip, mac), track)| Dhcpv6ServerEntry {
+            server_ip: server_ip.to_string(),
+            server_mac: format_mac(mac),
+            server_duid_hex: track.duid_hex,
+            advertise_count: track.advertise_count,
+            reply_count: track.reply_count,
+            first_frame: track.first_frame,
+            last_frame: track.last_frame,
+        })
+        .collect();
+    dhcpv6_servers.sort_by_key(|a| a.first_frame);
+    let distinct_v6_duids: BTreeSet<&str> = dhcpv6_servers
+        .iter()
+        .filter_map(|d| d.server_duid_hex.as_deref())
+        .collect();
+    let rogue_dhcpv6_suspected = dhcpv6_servers.len() >= 2 || distinct_v6_duids.len() >= 2;
+
     let mut icmp_redirects: Vec<IcmpRedirectEntry> = icmp_map.into_values().collect();
     icmp_redirects.sort_by(|a, b| {
         b.count
@@ -527,7 +813,15 @@ fn analyze_lan_anomalies_with_limits(
             .then_with(|| a.first_frame.cmp(&b.first_frame))
     });
 
-    let truncated = arp_truncated || dhcp_truncated || icmp_truncated;
+    let mut icmpv6_redirects: Vec<Icmpv6RedirectEntry> = icmpv6_map.into_values().collect();
+    icmpv6_redirects.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.first_frame.cmp(&b.first_frame))
+    });
+
+    let truncated =
+        arp_truncated || dhcp_truncated || dhcpv6_truncated || icmp_truncated || icmpv6_truncated;
     if arp_truncated {
         notes.push(format!(
             "ARP 跟踪 IP 达到上限 {MAX_ARP_IPS}，部分新 IP 已截断。"
@@ -538,9 +832,19 @@ fn analyze_lan_anomalies_with_limits(
             "DHCP 服务器条目达到上限 {MAX_DHCP_SERVERS}，部分服务器未纳入。"
         ));
     }
+    if dhcpv6_truncated {
+        notes.push(format!(
+            "DHCPv6 服务器条目达到上限 {MAX_DHCP_SERVERS}，部分服务器未纳入。"
+        ));
+    }
     if icmp_truncated {
         notes.push(format!(
             "ICMP Redirect 条目达到上限 {MAX_ICMP_REDIRECTS}，部分条目已截断。"
+        ));
+    }
+    if icmpv6_truncated {
+        notes.push(format!(
+            "ICMPv6 Redirect 条目达到上限 {MAX_ICMP_REDIRECTS}，部分条目已截断。"
         ));
     }
     if read_errors > 0 {
@@ -553,12 +857,17 @@ fn analyze_lan_anomalies_with_limits(
         arp_spoof_count,
         dhcp_servers,
         rogue_dhcp_suspected,
+        dhcpv6_servers,
+        rogue_dhcpv6_suspected,
         observed_gateway_ips: dhcp_routers.into_iter().map(|ip| ip.to_string()).collect(),
         icmp_redirects,
+        icmpv6_redirects,
         truncated,
         arp_truncated,
         dhcp_truncated,
+        dhcpv6_truncated,
         icmp_truncated,
+        icmpv6_truncated,
         read_errors,
         notes,
     }
@@ -924,5 +1233,173 @@ mod tests {
         assert_eq!(report.arp_ips_tracked, 1);
         assert_eq!(report.dhcp_servers.len(), 1);
         assert_eq!(report.icmp_redirects.len(), 1);
+    }
+
+    fn write_pcap_with_linktype(tag: &str, linktype: u32, frames: &[Vec<u8>]) -> TempPcap {
+        let dir = std::env::temp_dir().join(format!(
+            "futilewire_lan_lt_{tag}_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("lan.pcap");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&65535u32.to_le_bytes());
+        buf.extend_from_slice(&linktype.to_le_bytes());
+        for (i, f) in frames.iter().enumerate() {
+            buf.extend_from_slice(&(1_700_000_000u32 + i as u32).to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(f.len() as u32).to_le_bytes());
+            buf.extend_from_slice(f);
+        }
+        std::fs::write(&path, buf).expect("write pcap");
+        TempPcap(path)
+    }
+
+    fn wrap_sll(smac: [u8; 6], ethertype: u16, l3: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&0u16.to_be_bytes()); // pkttype
+        f.extend_from_slice(&1u16.to_be_bytes()); // ARPHRD_ETHER
+        f.extend_from_slice(&6u16.to_be_bytes()); // halen
+        f.extend_from_slice(&smac);
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(&ethertype.to_be_bytes());
+        f.extend_from_slice(l3);
+        f
+    }
+
+    fn wrap_sll2(smac: [u8; 6], ethertype: u16, l3: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&ethertype.to_be_bytes());
+        f.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        f.extend_from_slice(&1u32.to_be_bytes()); // ifindex
+        f.extend_from_slice(&1u16.to_be_bytes()); // ARPHRD_ETHER
+        f.push(0); // pkttype
+        f.push(6); // halen
+        f.extend_from_slice(&smac);
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(l3);
+        f
+    }
+
+    fn ipv6_udp_dhcpv6(src: Ipv6Addr, msg_type: u8, duid: &[u8]) -> Vec<u8> {
+        let mut dhcp = vec![msg_type, 0x01, 0x02, 0x03];
+        dhcp.extend_from_slice(&2u16.to_be_bytes()); // option 2: Server ID
+        dhcp.extend_from_slice(&(duid.len() as u16).to_be_bytes());
+        dhcp.extend_from_slice(duid);
+        let udp_len = (8 + dhcp.len()) as u16;
+        let mut ip6 = Vec::new();
+        ip6.extend_from_slice(&[0x60, 0, 0, 0]);
+        ip6.extend_from_slice(&udp_len.to_be_bytes());
+        ip6.push(17); // UDP
+        ip6.push(64);
+        ip6.extend_from_slice(&src.octets());
+        ip6.extend_from_slice(&Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2).octets());
+        ip6.extend_from_slice(&547u16.to_be_bytes());
+        ip6.extend_from_slice(&546u16.to_be_bytes());
+        ip6.extend_from_slice(&udp_len.to_be_bytes());
+        ip6.extend_from_slice(&[0, 0]);
+        ip6.extend_from_slice(&dhcp);
+        ip6
+    }
+
+    fn ipv6_icmpv6_redirect(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        target: Ipv6Addr,
+        redir_dst: Ipv6Addr,
+    ) -> Vec<u8> {
+        let mut icmp = vec![137u8, 0, 0, 0, 0, 0, 0, 0];
+        icmp.extend_from_slice(&target.octets());
+        icmp.extend_from_slice(&redir_dst.octets());
+        let mut ip6 = Vec::new();
+        ip6.extend_from_slice(&[0x60, 0, 0, 0]);
+        ip6.extend_from_slice(&(icmp.len() as u16).to_be_bytes());
+        ip6.push(58); // ICMPv6
+        ip6.push(255);
+        ip6.extend_from_slice(&src.octets());
+        ip6.extend_from_slice(&dst.octets());
+        ip6.extend_from_slice(&icmp);
+        ip6
+    }
+
+    #[test]
+    fn detects_sll_sll2_dhcpv6_and_icmpv6_redirect() {
+        let gw1: Ipv6Addr = "fe80::1".parse().unwrap();
+        let gw2: Ipv6Addr = "fe80::99".parse().unwrap();
+        let host: Ipv6Addr = "fe80::10".parse().unwrap();
+        let target: Ipv6Addr = "fe80::250".parse().unwrap();
+        let redir_dst: Ipv6Addr = "2001:db8::42".parse().unwrap();
+
+        // Linux SLL (113) with ARP spoof + Rogue DHCPv6 + ICMPv6 Redirect
+        let mut arp1 = Vec::new();
+        arp1.extend_from_slice(&1u16.to_be_bytes());
+        arp1.extend_from_slice(&0x0800u16.to_be_bytes());
+        arp1.push(6);
+        arp1.push(4);
+        arp1.extend_from_slice(&2u16.to_be_bytes());
+        arp1.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        arp1.extend_from_slice(&[10, 0, 0, 1]);
+        arp1.extend_from_slice(&[0; 6]);
+        arp1.extend_from_slice(&[10, 0, 0, 2]);
+        let mut arp2 = arp1.clone();
+        arp2[8..14].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x99]);
+
+        let sll_frames = vec![
+            wrap_sll([0x02, 0, 0, 0, 0, 1], 0x0806, &arp1),
+            wrap_sll([0x02, 0, 0, 0, 0, 0x99], 0x0806, &arp2),
+            wrap_sll(
+                [0x02, 0, 0, 0, 0, 1],
+                0x86dd,
+                &ipv6_udp_dhcpv6(gw1, 2, &[0x00, 0x03, 0xaa]),
+            ),
+            wrap_sll(
+                [0x02, 0, 0, 0, 0, 0x66],
+                0x86dd,
+                &ipv6_udp_dhcpv6(gw2, 7, &[0x00, 0x03, 0xbb]),
+            ),
+            wrap_sll(
+                [0x02, 0, 0, 0, 0, 1],
+                0x86dd,
+                &ipv6_icmpv6_redirect(gw1, host, target, redir_dst),
+            ),
+        ];
+        let pcap_sll = write_pcap_with_linktype("sll", LINUX_SLL_LINKTYPE as u32, &sll_frames);
+        let idx_sll = index_capture(&pcap_sll.0, &ReassemblyConfig::default(), |_| {}).unwrap();
+        let rep_sll = analyze_lan_anomalies(&idx_sll, None);
+        assert_eq!(rep_sll.arp_spoof_count, 1);
+        assert!(rep_sll.rogue_dhcpv6_suspected);
+        assert_eq!(rep_sll.dhcpv6_servers.len(), 2);
+        assert_eq!(rep_sll.dhcpv6_servers[0].advertise_count, 1);
+        assert_eq!(
+            rep_sll.dhcpv6_servers[0].server_duid_hex.as_deref(),
+            Some("0003aa")
+        );
+        assert_eq!(rep_sll.dhcpv6_servers[1].reply_count, 1);
+        assert_eq!(rep_sll.icmpv6_redirects.len(), 1);
+        assert_eq!(rep_sll.icmpv6_redirects[0].target_ip, "fe80::250");
+        assert_eq!(rep_sll.icmpv6_redirects[0].redirect_dst_ip, "2001:db8::42");
+
+        // Linux SLL2 (276) with ARP spoof + ICMPv6 Redirect
+        let sll2_frames = vec![
+            wrap_sll2([0x02, 0, 0, 0, 0, 1], 0x0806, &arp1),
+            wrap_sll2([0x02, 0, 0, 0, 0, 0x99], 0x0806, &arp2),
+            wrap_sll2(
+                [0x02, 0, 0, 0, 0, 1],
+                0x86dd,
+                &ipv6_icmpv6_redirect(gw1, host, target, redir_dst),
+            ),
+        ];
+        let pcap_sll2 = write_pcap_with_linktype("sll2", LINUX_SLL2_LINKTYPE as u32, &sll2_frames);
+        let idx_sll2 = index_capture(&pcap_sll2.0, &ReassemblyConfig::default(), |_| {}).unwrap();
+        let rep_sll2 = analyze_lan_anomalies(&idx_sll2, None);
+        assert_eq!(rep_sll2.arp_spoof_count, 1);
+        assert_eq!(rep_sll2.icmpv6_redirects.len(), 1);
     }
 }

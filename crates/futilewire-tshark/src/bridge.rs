@@ -551,6 +551,11 @@ fn create_private_temp_dir_from_candidates(
             db.mode(0o700);
         }
         if db.create(&candidate).is_ok() {
+            #[cfg(windows)]
+            if let Err(err) = win_security::apply_private_dacl_to_dir(&candidate) {
+                let _ = std::fs::remove_dir_all(&candidate);
+                return Err(err);
+            }
             return Ok(PrivateTempDir(candidate));
         }
     }
@@ -559,10 +564,510 @@ fn create_private_temp_dir_from_candidates(
     ))
 }
 
+#[cfg(windows)]
+mod win_security {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+
+    use crate::TsharkError;
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const READ_CONTROL: u32 = 0x0002_0000;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_info_class: u32,
+            token_info: *mut c_void,
+            token_info_len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            revision: u32,
+            sd: *mut *mut c_void,
+            sd_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            sd: *mut c_void,
+            dacl_present: *mut i32,
+            dacl: *mut *mut c_void,
+            dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+        #[cfg(test)]
+        fn GetSecurityInfo(
+            handle: *mut c_void,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut *mut c_void,
+            psid_group: *mut *mut c_void,
+            p_dacl: *mut *mut c_void,
+            p_sacl: *mut *mut c_void,
+            p_sd: *mut *mut c_void,
+        ) -> u32;
+        #[cfg(test)]
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd: *mut c_void,
+            requested_sddl_revision: u32,
+            security_info: u32,
+            string_sd: *mut *mut u16,
+            string_sd_len: *mut u32,
+        ) -> i32;
+    }
+
+    struct RawHandleGuard(*mut c_void);
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
+                // SAFETY: Handle is exclusively owned by this guard.
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct LocalAllocGuard(*mut c_void);
+
+    impl Drop for LocalAllocGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Pointer was allocated by Win32 LocalAlloc-family APIs.
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WinFileId {
+        pub(super) volume_serial_number: u32,
+        pub(super) file_index: u64,
+        pub(super) attributes: u32,
+        pub(super) size: u64,
+    }
+
+    impl WinFileId {
+        pub(super) fn same_object(&self, other: &Self) -> bool {
+            self.volume_serial_number == other.volume_serial_number
+                && self.file_index == other.file_index
+        }
+    }
+
+    fn to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn str_to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        let mut len = 0usize;
+        while unsafe { *ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        String::from_utf16_lossy(slice)
+    }
+
+    pub(super) fn file_id_from_handle(file: &File) -> Result<WinFileId, TsharkError> {
+        let raw = file.as_raw_handle();
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `raw` is a valid open File handle and `info` is properly initialized.
+        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
+        if ok == 0 {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法读取 Windows 文件句柄标识（{}）",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let file_index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        let size = ((info.file_size_high as u64) << 32) | (info.file_size_low as u64);
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index,
+            attributes: info.file_attributes,
+            size,
+        })
+    }
+
+    pub(super) fn file_id_from_path_no_reparse(path: &Path) -> Result<WinFileId, TsharkError> {
+        let wide = to_wide_null(path);
+        // SAFETY: `wide` is NUL-terminated UTF-16. Opens handle without following reparse points.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法查询 keylog 文件句柄标识（{}）：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _guard = RawHandleGuard(h);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `h` is a valid handle owned by `_guard`.
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+        if ok == 0 {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法读取 keylog 文件标识（{}）：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let file_index = ((info.file_index_high as u64) << 32) | (info.file_index_low as u64);
+        let size = ((info.file_size_high as u64) << 32) | (info.file_size_low as u64);
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index,
+            attributes: info.file_attributes,
+            size,
+        })
+    }
+
+    pub(super) fn validate_non_reparse_regular_id(id: &WinFileId) -> Result<(), TsharkError> {
+        if (id.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(TsharkError::ExecutionFailed(
+                "安全拒绝：keylog 文件不得为符号链接或重解析点".to_string(),
+            ));
+        }
+        if (id.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(TsharkError::ExecutionFailed(
+                "安全拒绝：keylog 路径不得为目录".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn current_user_sid_string() -> Result<String, TsharkError> {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `token` receives an owned token handle.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法打开当前进程令牌以设置私有 DACL：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _token_guard = RawHandleGuard(token);
+
+        let mut needed: u32 = 0;
+        // SAFETY: Querying required buffer size with null pointer.
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed == 0 {
+            return Err(TsharkError::ExecutionFailed(
+                "无法获取当前用户 SID 长度以设置私有 DACL".to_string(),
+            ));
+        }
+        // Allocate u64-aligned buffer to satisfy TokenUser pointer alignment.
+        let words = (needed as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        // SAFETY: `buf` is at least `needed` bytes and 8-byte aligned.
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法读取当前用户 SID 以设置私有 DACL：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        // SAFETY: Win32 filled `buf` with a valid TOKEN_USER structure.
+        let token_user = unsafe { &*(buf.as_ptr().cast::<TokenUser>()) };
+        let mut sid_str_ptr: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `token_user.user.sid` points into `buf`, which stays alive for this call.
+        let ok = unsafe { ConvertSidToStringSidW(token_user.user.sid, &mut sid_str_ptr) };
+        if ok == 0 || sid_str_ptr.is_null() {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法格式化当前用户 SID：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _sid_guard = LocalAllocGuard(sid_str_ptr.cast::<c_void>());
+        // SAFETY: `ConvertSidToStringSidW` returns a NUL-terminated UTF-16 string.
+        Ok(unsafe { wide_ptr_to_string(sid_str_ptr) })
+    }
+
+    fn apply_private_dacl_raw(handle: *mut c_void, is_dir: bool) -> Result<(), TsharkError> {
+        let user_sid = current_user_sid_string()?;
+        // Protected DACL (`D:P`): blocks inherited ACEs and grants Full Access solely to current user.
+        let sddl = if is_dir {
+            format!("D:P(A;OICI;FA;;;{user_sid})")
+        } else {
+            format!("D:P(A;;FA;;;{user_sid})")
+        };
+        let sddl_w = str_to_wide_null(&sddl);
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `sddl_w` is NUL-terminated UTF-16.
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_w.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "安全拒绝：无法构造私有 DACL（{}）",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _sd_guard = LocalAllocGuard(sd);
+
+        let mut dacl_present: i32 = 0;
+        let mut p_dacl: *mut c_void = std::ptr::null_mut();
+        let mut dacl_defaulted: i32 = 0;
+        // SAFETY: `sd` is a valid self-relative security descriptor owned by `_sd_guard`.
+        let ok = unsafe {
+            GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted)
+        };
+        if ok == 0 || dacl_present == 0 || p_dacl.is_null() {
+            return Err(TsharkError::ExecutionFailed(
+                "安全拒绝：无法提取构造的私有 DACL".to_string(),
+            ));
+        }
+
+        // SAFETY: `handle` is open with WRITE_DAC and `p_dacl` stays valid until `_sd_guard` drops.
+        let rc = unsafe {
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                p_dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "安全拒绝：无法对 keylog 暂存路径应用私有 DACL（Win32 错误码 {rc}）"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_private_dacl_to_dir(dir: &Path) -> Result<(), TsharkError> {
+        let wide = to_wide_null(dir);
+        // SAFETY: `wide` is NUL-terminated UTF-16; backup semantics required to open a directory handle.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "安全拒绝：无法打开 keylog 暂存目录以设置私有 DACL（{}）：{}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _guard = RawHandleGuard(h);
+        apply_private_dacl_raw(h, true)
+    }
+
+    pub(super) fn apply_private_dacl_to_file_handle(file: &File) -> Result<(), TsharkError> {
+        apply_private_dacl_raw(file.as_raw_handle(), false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_dacl_sddl(path: &Path, is_dir: bool) -> Result<String, TsharkError> {
+        let wide = to_wide_null(path);
+        let flags = if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        };
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "无法读取 DACL 句柄：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _guard = RawHandleGuard(h);
+        let mut p_sd: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut p_sd,
+            )
+        };
+        if rc != 0 || p_sd.is_null() {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "GetSecurityInfo 失败（{rc}）"
+            )));
+        }
+        let _sd_guard = LocalAllocGuard(p_sd);
+        let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                p_sd,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sddl_ptr.is_null() {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "ConvertSecurityDescriptorToStringSecurityDescriptorW 失败：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _sddl_guard = LocalAllocGuard(sddl_ptr.cast::<c_void>());
+        Ok(unsafe { wide_ptr_to_string(sddl_ptr) })
+    }
+}
+
+struct ValidatedKeylogMeta {
+    meta: std::fs::Metadata,
+    #[cfg(windows)]
+    win_id: win_security::WinFileId,
+}
+
 fn validate_keylog_file(
     captures: &[&Path],
     keylog_path: &Path,
-) -> Result<std::fs::Metadata, TsharkError> {
+) -> Result<ValidatedKeylogMeta, TsharkError> {
     let meta = std::fs::symlink_metadata(keylog_path).map_err(|e| {
         TsharkError::ExecutionFailed(format!(
             "无法读取 keylog 文件元数据（{}）：{e}",
@@ -591,40 +1096,74 @@ fn validate_keylog_file(
         keylog_path,
         "安全拒绝：keylog 文件不得位于原始抓包目录或其子目录内",
     )?;
-    Ok(meta)
+    #[cfg(windows)]
+    let win_id = {
+        let id = win_security::file_id_from_path_no_reparse(keylog_path)?;
+        win_security::validate_non_reparse_regular_id(&id)?;
+        if id.size > MAX_KEYLOG_BYTES {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "安全拒绝：keylog 文件大小超过上限 {} MiB",
+                MAX_KEYLOG_BYTES / (1024 * 1024)
+            )));
+        }
+        id
+    };
+    Ok(ValidatedKeylogMeta {
+        meta,
+        #[cfg(windows)]
+        win_id,
+    })
 }
 
 fn open_and_stage_keylog_with_candidates(
     captures: &[&Path],
     keylog_path: &Path,
-    meta: &std::fs::Metadata,
+    validated: &ValidatedKeylogMeta,
     candidates: &[std::path::PathBuf],
 ) -> Result<(PrivateTempDir, std::path::PathBuf), TsharkError> {
     // Open via a single file handle and verify identity did not change after metadata check.
-    let src_file = std::fs::File::open(keylog_path)
+    let mut src_opts = std::fs::OpenOptions::new();
+    src_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
+        src_opts.custom_flags(0x0020_0000);
+    }
+    let src_file = src_opts
+        .open(keylog_path)
         .map_err(|e| TsharkError::ExecutionFailed(format!("无法打开 keylog 文件：{e}")))?;
     let open_meta = src_file.metadata()?;
-    if !open_meta.file_type().is_file() || open_meta.len() > MAX_KEYLOG_BYTES {
+    if open_meta.file_type().is_symlink()
+        || !open_meta.file_type().is_file()
+        || open_meta.len() > MAX_KEYLOG_BYTES
+    {
         return Err(TsharkError::ExecutionFailed(
             "安全拒绝：keylog 文件在打开后不再符合常规文件或大小上限要求".to_string(),
         ));
     }
-    // On Unix, compare (dev, ino) to detect path-swap TOCTOU between symlink_metadata()
-    // and File::open(). On Windows, safe handle-based volume/file-index verification
-    // would require unsafe Win32 API calls (GetFileInformationByHandle), so this check
-    // is intentionally Unix-only; non-symlink, regular-file, and bounded-read checks
-    // still run on all platforms.
+    // Verify file identity against TOCTOU swaps between validation and opening:
+    // Unix compares `(dev, ino)`; Windows compares `(volume_serial_number, file_index)`.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+        if open_meta.dev() != validated.meta.dev() || open_meta.ino() != validated.meta.ino() {
             return Err(TsharkError::ExecutionFailed(
                 "安全拒绝：keylog 文件在校验后发生替换".to_string(),
             ));
         }
     }
-    #[cfg(not(unix))]
-    let _ = meta;
+    #[cfg(windows)]
+    {
+        let open_id = win_security::file_id_from_handle(&src_file)?;
+        win_security::validate_non_reparse_regular_id(&open_id)?;
+        if !open_id.same_object(&validated.win_id) {
+            return Err(TsharkError::ExecutionFailed(
+                "安全拒绝：keylog 文件在校验后发生替换".to_string(),
+            ));
+        }
+    }
+    let _ = &validated.meta;
 
     let priv_dir =
         create_private_temp_dir_from_candidates(captures, candidates, "futilewire_tls_keylog")?;
@@ -636,6 +1175,15 @@ fn open_and_stage_keylog_with_candidates(
     }
     let mut out_opts = std::fs::OpenOptions::new();
     out_opts.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // GENERIC_WRITE (0x4000_0000) | WRITE_DAC (0x0004_0000) | READ_CONTROL (0x0002_0000)
+        // so SetSecurityInfo can apply an explicit owner-only protected DACL on the same handle.
+        out_opts.access_mode(0x4000_0000 | 0x0004_0000 | 0x0002_0000);
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000)
+        out_opts.custom_flags(0x0020_0000);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -644,6 +1192,8 @@ fn open_and_stage_keylog_with_candidates(
     let mut dst_file = out_opts
         .open(&staged_path)
         .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建临时 keylog 副本：{e}")))?;
+    #[cfg(windows)]
+    win_security::apply_private_dacl_to_file_handle(&dst_file)?;
     use std::io::{Read as _, Write as _};
     let copied = std::io::copy(&mut src_file.take(MAX_KEYLOG_BYTES + 1), &mut dst_file)
         .and_then(|n| {
@@ -3022,5 +3572,41 @@ mod tests {
             report.warnings
         );
         assert_eq!(report.warnings.len(), 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keylog_staging_verifies_file_id_and_applies_private_dacl() {
+        let (_root, capture, out_dir) = setup_capture();
+        let kl = out_dir.join("win_secret.log");
+        let other = out_dir.join("win_other.log");
+        std::fs::write(&kl, b"CLIENT_RANDOM 0011 2233\n").unwrap();
+        std::fs::write(&other, b"CLIENT_RANDOM 4455 6677\n").unwrap();
+
+        let id1 = win_security::file_id_from_path_no_reparse(&kl).expect("id1");
+        let id2 = win_security::file_id_from_path_no_reparse(&other).expect("id2");
+        assert!(id1.same_object(&id1));
+        assert!(!id1.same_object(&id2));
+
+        let (priv_dir, staged) = stage_keylog_file(&capture, &kl).expect("stage on windows");
+        assert!(staged.is_file());
+
+        let user_sid = win_security::current_user_sid_string().expect("current user sid");
+        let dir_sddl = win_security::read_dacl_sddl(&priv_dir.0, true).expect("dir sddl");
+        let file_sddl = win_security::read_dacl_sddl(&staged, false).expect("file sddl");
+        for (label, sddl) in [("dir", &dir_sddl), ("file", &file_sddl)] {
+            assert!(
+                sddl.starts_with("D:P"),
+                "{label} DACL must be protected (D:P): {sddl}"
+            );
+            assert!(
+                sddl.contains(&user_sid),
+                "{label} DACL must grant current user SID {user_sid}: {sddl}"
+            );
+            assert!(
+                !sddl.contains(";;;WD)") && !sddl.contains(";;;AU)") && !sddl.contains(";;;BU)"),
+                "{label} DACL must not grant broad groups: {sddl}"
+            );
+        }
     }
 }

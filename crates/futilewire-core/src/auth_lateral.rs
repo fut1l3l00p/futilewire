@@ -18,6 +18,7 @@ use serde_json::Value;
 use crate::http::HttpTransaction;
 use crate::model::{CaptureIndex, NO_STREAM, TransportProto, sanitize_terminal_inline};
 use crate::protocols;
+use crate::reassembly::seq_before;
 
 pub const MAX_AUTH_EVENTS: usize = 16_384;
 pub const MAX_AUTH_GROUPS: usize = 4_096;
@@ -27,6 +28,7 @@ pub const MAX_CLAIM_STR_LEN: usize = 128;
 pub const MAX_JWT_PART_BYTES: usize = 8 * 1024;
 pub const MAX_AUTH_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_STREAM_SCAN_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_OOO_STREAM_SEGMENTS: usize = 4_096;
 pub const MAX_LATERAL_PORTS_PER_HINT: usize = 32;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 
@@ -567,6 +569,121 @@ enum TelnetState {
     AwaitResult,
 }
 
+struct RawAuthSeg {
+    arrival_idx: usize,
+    seq: Option<u32>,
+    frame_1b: u32,
+    ts_us: i64,
+    payload: Vec<u8>,
+}
+
+struct OrderedAuthSeg {
+    run_order: usize,
+    seq_order: usize,
+    is_c2s: bool,
+    frame_1b: u32,
+    ts_us: i64,
+    payload: Vec<u8>,
+}
+
+/// Reorder one direction's TCP segments in wrapping sequence order while trimming
+/// duplicate/overlapping retransmissions and preserving bounded memory.
+fn reorder_direction_segments(mut segs: Vec<RawAuthSeg>, is_c2s: bool) -> Vec<OrderedAuthSeg> {
+    if segs.is_empty() {
+        return Vec::new();
+    }
+    let all_have_seq = segs.iter().all(|s| s.seq.is_some());
+    if !all_have_seq {
+        return segs
+            .into_iter()
+            .enumerate()
+            .map(|(seq_order, s)| OrderedAuthSeg {
+                run_order: s.arrival_idx,
+                seq_order,
+                is_c2s,
+                frame_1b: s.frame_1b,
+                ts_us: s.ts_us,
+                payload: s.payload,
+            })
+            .collect();
+    }
+
+    let base = segs[0].seq.unwrap_or(0);
+    segs.sort_by(|a, b| {
+        let da = a.seq.unwrap_or(0).wrapping_sub(base) as i32;
+        let db = b.seq.unwrap_or(0).wrapping_sub(base) as i32;
+        da.cmp(&db)
+            .then_with(|| b.payload.len().cmp(&a.payload.len()))
+            .then_with(|| a.arrival_idx.cmp(&b.arrival_idx))
+    });
+
+    let mut trimmed: Vec<(usize, u32, u32, u32, i64, Vec<u8>)> = Vec::with_capacity(segs.len());
+    let mut next_expected: Option<u32> = None;
+    for seg in segs {
+        let seq = seg.seq.unwrap_or(0);
+        if let Some(exp) = next_expected {
+            let end = seq.wrapping_add(seg.payload.len() as u32);
+            if !seq_before(exp, end) {
+                // Entire segment is a duplicate or already covered retransmission.
+                continue;
+            }
+            if seq_before(seq, exp) {
+                let skip = exp.wrapping_sub(seq) as usize;
+                if skip >= seg.payload.len() {
+                    continue;
+                }
+                let sliced = seg.payload[skip..].to_vec();
+                next_expected = Some(exp.wrapping_add(sliced.len() as u32));
+                trimmed.push((seg.arrival_idx, exp, seg.frame_1b, 0, seg.ts_us, sliced));
+                continue;
+            }
+        }
+        next_expected = Some(seq.wrapping_add(seg.payload.len() as u32));
+        trimmed.push((
+            seg.arrival_idx,
+            seq,
+            seg.frame_1b,
+            0,
+            seg.ts_us,
+            seg.payload,
+        ));
+    }
+
+    // Propagate minimum arrival_idx backwards across contiguous byte runs so an
+    // out-of-order prefix segment (`USER `) stays ordered before a later reply (`530`).
+    if !trimmed.is_empty() {
+        let last_idx = trimmed.len() - 1;
+        let mut run_min = trimmed[last_idx].0;
+        let mut next_run_seq = trimmed[last_idx].1;
+        trimmed[last_idx].3 = run_min as u32;
+        for idx in (0..last_idx).rev() {
+            let end = trimmed[idx].1.wrapping_add(trimmed[idx].5.len() as u32);
+            if end == next_run_seq {
+                run_min = run_min.min(trimmed[idx].0);
+            } else {
+                run_min = trimmed[idx].0;
+            }
+            trimmed[idx].3 = run_min as u32;
+            next_run_seq = trimmed[idx].1;
+        }
+    }
+
+    trimmed
+        .into_iter()
+        .enumerate()
+        .map(
+            |(seq_order, (_, _, frame_1b, run_ord, ts_us, payload))| OrderedAuthSeg {
+                run_order: run_ord as usize,
+                seq_order,
+                is_c2s,
+                frame_1b,
+                ts_us,
+                payload,
+            },
+        )
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_auth_tcp_stream(
     index: &CaptureIndex,
@@ -597,28 +714,17 @@ fn scan_auth_tcp_stream(
         _ => return,
     };
 
-    let mut c2s_buf: Vec<u8> = Vec::new();
-    let mut s2c_buf: Vec<u8> = Vec::new();
+    let mut c2s_raw: Vec<RawAuthSeg> = Vec::new();
+    let mut s2c_raw: Vec<RawAuthSeg> = Vec::new();
     let mut total_bytes: usize = 0;
-
-    let mut pending_user: Option<(String, String, u32, i64)> = None;
-    let mut imap_pending: BTreeMap<String, (String, u32, i64)> = BTreeMap::new();
-    let mut telnet_state = TelnetState::Idle;
-    let mut telnet_user = String::new();
-    let mut telnet_frame = stream.first_pkt.saturating_add(1);
-    let mut telnet_ts = ts_for_frame_1b(index, telnet_frame);
-    let mut pop3_saw_pass = false;
-    let mut smtp_scheme: Option<(String, u32, i64)> = None;
-    let mut redis_pending: Option<(String, u32, i64)> = None;
-    let mut mysql_user: Option<(String, u32, i64)> = None;
-    let mut mysql_emitted = false;
-    let mut last_c2s_seq: Option<u32> = None;
-    let mut last_s2c_seq: Option<u32> = None;
 
     let pkt_list = index.packets_for_stream(sid);
     for (i, &pkt_idx_u32) in pkt_list.iter().enumerate() {
         if (i & 0x3f) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return;
+        }
+        if c2s_raw.len().saturating_add(s2c_raw.len()) >= MAX_OOO_STREAM_SEGMENTS {
+            break;
         }
         let pkt_idx = pkt_idx_u32 as usize;
         let Some(rec) = index.packets.get(pkt_idx) else {
@@ -659,18 +765,52 @@ fn scan_auth_tcp_stream(
         let frame_1b = pkt_idx_u32.saturating_add(1);
         let ts_us = index.base_ts_us.saturating_add(rec.ts_rel_us);
 
-        // Skip exact duplicate TCP retransmissions so attempts aren't double-counted.
-        if let Some(seq) = parsed.tcp_seq {
-            let slot = if is_c2s {
-                &mut last_c2s_seq
-            } else {
-                &mut last_s2c_seq
-            };
-            if *slot == Some(seq) {
-                continue;
-            }
-            *slot = Some(seq);
+        let seg = RawAuthSeg {
+            arrival_idx: i,
+            seq: parsed.tcp_seq,
+            frame_1b,
+            ts_us,
+            payload: payload.to_vec(),
+        };
+        if is_c2s {
+            c2s_raw.push(seg);
+        } else {
+            s2c_raw.push(seg);
         }
+    }
+
+    let c2s_ord = reorder_direction_segments(c2s_raw, true);
+    let s2c_ord = reorder_direction_segments(s2c_raw, false);
+    let mut merged: Vec<OrderedAuthSeg> = Vec::with_capacity(c2s_ord.len() + s2c_ord.len());
+    merged.extend(c2s_ord);
+    merged.extend(s2c_ord);
+    merged.sort_by(|a, b| {
+        a.run_order
+            .cmp(&b.run_order)
+            .then_with(|| b.is_c2s.cmp(&a.is_c2s))
+            .then_with(|| a.seq_order.cmp(&b.seq_order))
+    });
+
+    let mut c2s_buf: Vec<u8> = Vec::new();
+    let mut s2c_buf: Vec<u8> = Vec::new();
+
+    let mut pending_user: Option<(String, String, u32, i64)> = None;
+    let mut imap_pending: BTreeMap<String, (String, u32, i64)> = BTreeMap::new();
+    let mut telnet_state = TelnetState::Idle;
+    let mut telnet_user = String::new();
+    let mut telnet_frame = stream.first_pkt.saturating_add(1);
+    let mut telnet_ts = ts_for_frame_1b(index, telnet_frame);
+    let mut pop3_saw_pass = false;
+    let mut smtp_scheme: Option<(String, u32, i64)> = None;
+    let mut redis_pending: Option<(String, u32, i64)> = None;
+    let mut mysql_user: Option<(String, u32, i64)> = None;
+    let mut mysql_emitted = false;
+
+    for seg in merged {
+        let is_c2s = seg.is_c2s;
+        let frame_1b = seg.frame_1b;
+        let ts_us = seg.ts_us;
+        let payload = seg.payload.as_slice();
 
         match service_port {
             21 => {
@@ -2190,5 +2330,77 @@ mod tests {
         assert!(strip_prefix_ascii_ci("a中文", "PASS").is_none());
         assert!(strip_prefix_ascii_ci("ab中文", "LOGIN ").is_none());
         assert_eq!(strip_prefix_ascii_ci("user alice", "USER "), Some("alice"));
+    }
+
+    #[test]
+    fn reassembles_out_of_order_tcp_auth_without_leaking_secrets() {
+        let client = [10, 8, 0, 1];
+        let server = [10, 8, 0, 2];
+        let secret = "SuperSecretPass_DoNotStore";
+        // Out-of-order split FTP USER command: second half arrives BEFORE first half,
+        // plus duplicate retransmission and interleaved 530 failure before the missing prefix.
+        let frames = vec![
+            eth_ip_tcp(client, server, 51000, 21, 1005, b"alice\r\n"),
+            eth_ip_tcp(server, client, 21, 51000, 2000, b"530 Login incorrect\r\n"),
+            eth_ip_tcp(client, server, 51000, 21, 1000, b"USER "),
+            // Duplicate retransmission of USER prefix
+            eth_ip_tcp(client, server, 51000, 21, 1000, b"USER "),
+            // PASS line arrives out-of-order before reply — secret must NEVER appear in output
+            eth_ip_tcp(
+                client,
+                server,
+                51000,
+                21,
+                1012,
+                format!("PASS {secret}\r\n").as_bytes(),
+            ),
+            // Second attempt succeeding out-of-order
+            eth_ip_tcp(client, server, 51000, 21, 1055, b"alice\r\n"),
+            eth_ip_tcp(client, server, 51000, 21, 1050, b"USER "),
+            eth_ip_tcp(server, client, 21, 51000, 2021, b"230 Login successful\r\n"),
+        ];
+
+        let pcap = TempPcap::write_frames("ooo_ftp_auth", &frames);
+        let index = index_capture(&pcap.0, &ReassemblyConfig::default(), |_| {}).expect("index");
+        let report = analyze_auth_lateral(&index, &[], None);
+        assert_eq!(report.read_errors, 0);
+        assert_eq!(report.events.len(), 2);
+        assert_eq!(report.events[0].protocol, "FTP");
+        assert_eq!(report.events[0].username, "alice");
+        assert_eq!(report.events[0].outcome, AuthOutcome::Failure);
+        assert_eq!(report.events[1].username, "alice");
+        assert_eq!(report.events[1].outcome, AuthOutcome::Success);
+
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(!json.contains(secret), "secret leaked in report: {json}");
+    }
+
+    #[test]
+    fn reorder_direction_segments_never_panics_on_wide_seq_span() {
+        let segs = vec![
+            RawAuthSeg {
+                arrival_idx: 0,
+                seq: Some(0),
+                frame_1b: 1,
+                ts_us: 0,
+                payload: b"a".to_vec(),
+            },
+            RawAuthSeg {
+                arrival_idx: 1,
+                seq: Some(0x6000_0000),
+                frame_1b: 2,
+                ts_us: 1,
+                payload: b"b".to_vec(),
+            },
+            RawAuthSeg {
+                arrival_idx: 2,
+                seq: Some(0xC000_0000),
+                frame_1b: 3,
+                ts_us: 2,
+                payload: b"c".to_vec(),
+            },
+        ];
+        let ordered = reorder_direction_segments(segs, true);
+        assert_eq!(ordered.len(), 3);
     }
 }

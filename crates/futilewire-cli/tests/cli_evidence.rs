@@ -464,6 +464,10 @@ fn evidence_filter_warns_stderr_and_fails_closed_without_tshark() {
         serde_json::from_slice(&std::fs::read(bundle_dir.join("report.json")).unwrap()).unwrap();
     assert_eq!(report_json["matched_packets"], 1);
     assert_eq!(report_json["filter_expr"], "tcp.port == 80");
+    assert_eq!(
+        report_json["filter_scope"],
+        "derived_matched_frames_and_streams"
+    );
 
     // 2. tshark-only filter fails closed when tshark is unavailable.
     let missing_tshark = out_parent.0.join("no_such_tshark_bin");

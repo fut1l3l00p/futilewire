@@ -76,8 +76,10 @@ pub use dns_deep::{
 };
 pub use error::{CoreError, FilterError};
 pub use evidence::{
-    EVIDENCE_BUNDLE_VERSION, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, Redactor,
-    csv_field, escape_html, export_evidence_bundle,
+    EVIDENCE_BUNDLE_VERSION, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput,
+    MAX_REDACTION_CONFIG_BYTES, MAX_REDACTION_LITERALS, MAX_REDACTION_REGEX_SIZE,
+    MAX_REDACTION_REGEXES, RedactionConfig, Redactor, csv_field, escape_html,
+    export_evidence_bundle, load_redaction_config_file, redact_storyline_report,
 };
 pub use extract::{
     ArtifactRisk, ArtifactSource, ExtractDiagnostics, ExtractedArtifact, MAX_CARVED_GLOBAL_BYTES,
@@ -125,9 +127,9 @@ pub use ioc::{
     parse_ioc_str,
 };
 pub use lan_anomaly::{
-    ArpAnomalyEntry, DhcpServerEntry, GRATUITOUS_ARP_FLOOD_THRESHOLD, IcmpRedirectEntry,
-    LanAnomalyReport, MAX_ARP_IPS, MAX_DHCP_SERVERS, MAX_ICMP_REDIRECTS, MAX_MACS_PER_IP,
-    analyze_lan_anomalies,
+    ArpAnomalyEntry, DhcpServerEntry, Dhcpv6ServerEntry, GRATUITOUS_ARP_FLOOD_THRESHOLD,
+    IcmpRedirectEntry, Icmpv6RedirectEntry, LanAnomalyReport, MAX_ARP_IPS, MAX_DHCP_SERVERS,
+    MAX_ICMP_REDIRECTS, MAX_MACS_PER_IP, analyze_lan_anomalies,
 };
 pub use mail::{
     MAX_MAIL_ATTACHMENTS, MAX_MAIL_BODY_PREVIEW_BYTES, MAX_MAIL_MESSAGES, MAX_MAIL_MIME_DEPTH,
@@ -166,8 +168,9 @@ pub use search::{
 };
 pub use subpcap::{
     DEFAULT_MAX_SUBPCAP_PACKETS, MAX_FRAME_NUMBER, MAX_FRAME_RANGE_SEGMENTS, MAX_FRAME_SPEC_LEN,
-    MAX_SUBPCAP_PACKET_BYTES, SubPcapExportReport, export_subpcap_by_filter,
-    export_subpcap_by_indices, export_subpcap_by_ranges, parse_frame_ranges,
+    MAX_SUBPCAP_PACKET_BYTES, SubPcapExportReport, SubPcapSelector, export_subpcap,
+    export_subpcap_all, export_subpcap_by_filter, export_subpcap_by_indices,
+    export_subpcap_by_ranges, parse_frame_ranges,
 };
 pub use timeline::{
     MAX_TIMELINE_BUCKETS, MIN_TIMELINE_BUCKETS, TimeWindow, TimelineBucket, TimelineHistogram,
@@ -210,8 +213,9 @@ pub use wifi::{
     parse_radiotap_meta, render_hc22000,
 };
 pub use yara_scan::{
-    CompiledYaraRules, DEFAULT_YARA_RULES, MAX_YARA_RULE_BYTES, YaraMatch, compile_yara_rules,
-    is_yara_enabled, load_yara_rules_file, scan_bytes_with_compiled, scan_bytes_with_yara,
+    CompiledYaraRules, DEFAULT_YARA_RULES, MAX_YARA_DISK_READ_BYTES, MAX_YARA_RULE_BYTES,
+    YaraMatch, compile_yara_rules, is_yara_enabled, load_yara_rules_file,
+    read_quarantined_artifact_bytes, scan_bytes_with_compiled, scan_bytes_with_yara,
 };
 
 #[cfg(test)]

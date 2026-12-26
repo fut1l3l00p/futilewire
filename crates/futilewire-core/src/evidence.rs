@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -26,13 +26,377 @@ use crate::error::CoreError;
 use crate::extract::{ExtractedArtifact, try_is_inside_capture_tree};
 use crate::intel::{AttackMapping, IntelReport, StorylineReport};
 use crate::lan_anomaly::LanAnomalyReport;
-use crate::model::{CaptureIndex, CaptureStats, sanitize_terminal_inline, sanitize_terminal_text};
+use crate::model::{
+    CaptureIndex, CaptureStats, NO_STREAM, sanitize_terminal_inline, sanitize_terminal_text,
+};
 use crate::tls::TlsSummary;
 use crate::web_audit::WebFinding;
 use crate::webshell::{TunnelFinding, WebshellFinding};
 
 /// Current evidence bundle schema version.
 pub const EVIDENCE_BUNDLE_VERSION: &str = "1.0";
+/// Maximum allowed byte size of a custom redaction config JSON file (256 KiB).
+pub const MAX_REDACTION_CONFIG_BYTES: usize = 256 * 1024;
+/// Maximum literal entries per list in [`RedactionConfig`].
+pub const MAX_REDACTION_LITERALS: usize = 64;
+/// Maximum extra regex patterns in [`RedactionConfig`].
+pub const MAX_REDACTION_REGEXES: usize = 16;
+/// Compiled regex NFA size limit to guard against ReDoS / memory blowup.
+pub const MAX_REDACTION_REGEX_SIZE: usize = 256 * 1024;
+
+/// Optional user-supplied redaction customization loaded from JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedactionConfig {
+    #[serde(default)]
+    pub preserve_domains: Vec<String>,
+    #[serde(default)]
+    pub preserve_ips: Vec<String>,
+    #[serde(default)]
+    pub extra_literal_secrets: Vec<String>,
+    #[serde(default)]
+    pub extra_regex_patterns: Vec<String>,
+}
+
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win_file_id {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+
+    use crate::error::CoreError;
+
+    pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    struct RawHandleGuard(*mut c_void);
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned valid handle opened by `CreateFileW`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WinFileId {
+        pub(super) volume_serial_number: u32,
+        pub(super) file_index_high: u32,
+        pub(super) file_index_low: u32,
+        pub(super) attributes: u32,
+    }
+
+    impl WinFileId {
+        pub(super) fn identity_tuple(self) -> (u32, u32, u32) {
+            (
+                self.volume_serial_number,
+                self.file_index_high,
+                self.file_index_low,
+            )
+        }
+    }
+
+    fn to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn file_id_from_handle(file: &File) -> Result<WinFileId, CoreError> {
+        let raw = file.as_raw_handle();
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `raw` is a valid open File handle and `info` is properly initialized.
+        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
+        if ok == 0 {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法读取脱敏配置 Windows 文件句柄标识：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index_high: info.file_index_high,
+            file_index_low: info.file_index_low,
+            attributes: info.file_attributes,
+        })
+    }
+
+    pub(super) fn file_id_from_path_no_reparse(path: &Path) -> Result<WinFileId, CoreError> {
+        let wide = to_wide_null(path);
+        // SAFETY: `wide` is NUL-terminated UTF-16. Opens handle without following reparse points.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法查询脱敏配置文件句柄标识 {}：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _guard = RawHandleGuard(h);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `h` is a valid handle owned by `_guard`.
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+        if ok == 0 {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法读取脱敏配置文件标识 {}：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index_high: info.file_index_high,
+            file_index_low: info.file_index_low,
+            attributes: info.file_attributes,
+        })
+    }
+
+    pub(super) fn verify_same_regular_file(
+        pre: WinFileId,
+        open: WinFileId,
+        path: &Path,
+    ) -> Result<(), CoreError> {
+        if (pre.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (open.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (pre.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (open.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "安全拒绝：脱敏配置必须是常规非符号链接/重解析点文件：{}",
+                path.display()
+            )));
+        }
+        if pre.identity_tuple() != open.identity_tuple() {
+            return Err(CoreError::InvalidArgument(format!(
+                "安全拒绝：脱敏配置文件在校验后发生替换：{}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_config_ancestors_are_real_dirs(path: &Path) -> Result<(), CoreError> {
+    let check_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CoreError::InvalidArgument(format!("无法获取当前工作目录：{e}")))?
+            .join(path)
+    };
+    for ancestor in check_path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "安全拒绝：脱敏配置路径祖先是符号链接、重解析点或非目录：{}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "无法校验脱敏配置路径祖先 {}：{err}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Load and validate a [`RedactionConfig`] from a non-symlink regular JSON file (`<= 256 KiB`).
+pub fn load_redaction_config_file(path: &Path) -> Result<RedactionConfig, CoreError> {
+    validate_config_ancestors_are_real_dirs(path)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        CoreError::InvalidArgument(format!("无法读取脱敏配置元数据 {}：{e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink()
+        || is_windows_reparse_point(&meta)
+        || !meta.file_type().is_file()
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "安全拒绝：脱敏配置必须是常规非符号链接文件：{}",
+            path.display()
+        )));
+    }
+    #[cfg(windows)]
+    let pre_id = win_file_id::file_id_from_path_no_reparse(path)?;
+    #[cfg(windows)]
+    if (pre_id.attributes & win_file_id::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (pre_id.attributes & win_file_id::FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "安全拒绝：脱敏配置必须是常规非符号链接/重解析点文件：{}",
+            path.display()
+        )));
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
+        open_opts.custom_flags(0x0020_0000);
+    }
+    let file = open_opts.open(path).map_err(|e| {
+        CoreError::InvalidArgument(format!("无法打开脱敏配置 {}：{e}", path.display()))
+    })?;
+    let open_meta = file.metadata()?;
+    if open_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&open_meta)
+        || !open_meta.file_type().is_file()
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "安全拒绝：脱敏配置打开后不是常规文件：{}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if open_meta.dev() != meta.dev() || open_meta.ino() != meta.ino() {
+            return Err(CoreError::InvalidArgument(format!(
+                "安全拒绝：脱敏配置文件在校验后发生替换：{}",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let open_id = win_file_id::file_id_from_handle(&file)?;
+        win_file_id::verify_same_regular_file(pre_id, open_id, path)?;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_REDACTION_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            CoreError::InvalidArgument(format!("读取脱敏配置失败 {}：{e}", path.display()))
+        })?;
+    if buf.len() > MAX_REDACTION_CONFIG_BYTES {
+        return Err(CoreError::InvalidArgument(format!(
+            "脱敏配置文件过大（>{MAX_REDACTION_CONFIG_BYTES} B 上限）：{}",
+            path.display()
+        )));
+    }
+    let cfg: RedactionConfig = serde_json::from_slice(&buf).map_err(|e| {
+        CoreError::InvalidArgument(format!("解析脱敏配置 JSON 失败 {}：{e}", path.display()))
+    })?;
+    validate_redaction_config(&cfg)?;
+    Ok(cfg)
+}
+
+fn validate_redaction_config(cfg: &RedactionConfig) -> Result<(), CoreError> {
+    if cfg.preserve_domains.len() > MAX_REDACTION_LITERALS {
+        return Err(CoreError::InvalidArgument(format!(
+            "preserve_domains 数量超过上限 {MAX_REDACTION_LITERALS}"
+        )));
+    }
+    if cfg.preserve_ips.len() > MAX_REDACTION_LITERALS {
+        return Err(CoreError::InvalidArgument(format!(
+            "preserve_ips 数量超过上限 {MAX_REDACTION_LITERALS}"
+        )));
+    }
+    if cfg.extra_literal_secrets.len() > MAX_REDACTION_LITERALS {
+        return Err(CoreError::InvalidArgument(format!(
+            "extra_literal_secrets 数量超过上限 {MAX_REDACTION_LITERALS}"
+        )));
+    }
+    if cfg.extra_regex_patterns.len() > MAX_REDACTION_REGEXES {
+        return Err(CoreError::InvalidArgument(format!(
+            "extra_regex_patterns 数量超过上限 {MAX_REDACTION_REGEXES}"
+        )));
+    }
+    for pat in &cfg.extra_regex_patterns {
+        RegexBuilder::new(pat)
+            .size_limit(MAX_REDACTION_REGEX_SIZE)
+            .build()
+            .map_err(|e| {
+                CoreError::InvalidArgument(format!("extra_regex_patterns 正则无效：{e}"))
+            })?;
+    }
+    Ok(())
+}
 
 static EVIDENCE_TMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -42,6 +406,9 @@ pub struct EvidenceInput<'a> {
     pub index: &'a CaptureIndex,
     pub filter_expr: Option<&'a str>,
     pub matched_packets: Option<usize>,
+    /// Optional 1-based matched frame numbers for genuine derived filtering of
+    /// storyline events, alerts, artifacts, endpoints, beacons, auth/LAN entries.
+    pub matched_frames: Option<&'a HashSet<u32>>,
     pub storyline: &'a StorylineReport,
     pub intel: &'a IntelReport,
     pub web_findings: &'a [WebFinding],
@@ -58,6 +425,7 @@ pub struct EvidenceInput<'a> {
 #[derive(Clone, Debug)]
 pub struct EvidenceBundleOptions {
     pub redact: bool,
+    pub redaction_config: Option<RedactionConfig>,
     pub bundle_version: String,
     /// Optional explicit timestamp (useful for deterministic builds/tests).
     /// When `None`, the current UTC ISO-8601 time is emitted.
@@ -68,6 +436,7 @@ impl Default for EvidenceBundleOptions {
     fn default() -> Self {
         Self {
             redact: false,
+            redaction_config: None,
             bundle_version: EVIDENCE_BUNDLE_VERSION.to_string(),
             generated_at: None,
         }
@@ -165,6 +534,12 @@ fn is_indexed_placeholder(s: &str, prefix: &str) -> bool {
     rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn starts_with_indexed_placeholder_ws(s: &str, prefix: &str) -> bool {
+    s.split([' ', '\t'])
+        .next()
+        .is_some_and(|first| first.len() < s.len() && is_indexed_placeholder(first, prefix))
+}
+
 fn md_cell(raw: &str) -> String {
     sanitize_terminal_inline(raw).replace('|', "\\|")
 }
@@ -208,6 +583,9 @@ struct RedactRegexes {
     json_secret_double: Regex,
     json_secret_single: Regex,
     kv_secret: Regex,
+    quoted_user_double: Regex,
+    quoted_user_single: Regex,
+    kv_user_spaced: Regex,
     user_home_win: Regex,
     user_home_posix: Regex,
     email: Regex,
@@ -250,6 +628,18 @@ fn redact_regexes() -> &'static RedactRegexes {
             r"(?i)((?:\b(?:password|passwd|pwd|access_token|refresh_token|id_token|token|api_key|apikey|client_secret|secret|auth|key)|密钥|口令|密码|令牌|凭据))=([^&\s;\x22'<>]+)",
         )
         .expect("valid kv secret regex"),
+        quoted_user_double: Regex::new(
+            r#"(?i)(\b(?:username|user_name|user|account|login)\s*=\s*")([^"\r\n]{1,128})(")"#,
+        )
+        .expect("valid double-quoted user regex"),
+        quoted_user_single: Regex::new(
+            r"(?i)(\b(?:username|user_name|user|account|login)\s*=\s*')([^'\r\n]{1,128})(')",
+        )
+        .expect("valid single-quoted user regex"),
+        kv_user_spaced: Regex::new(
+            r"(?i)(\b(?:username|user_name|user|account|login)\s*=\s*)([A-Za-z0-9._@-]{1,64}(?:[ \t]+[A-Za-z][A-Za-z'-]{0,31}){0,2})",
+        )
+        .expect("valid spaced kv user regex"),
         user_home_win: Regex::new(r#"(?i)\b([A-Za-z]:[\\/]Users[\\/])([^\\/\s\x22'<>:;,|*?]+)"#)
             .expect("valid windows user home regex"),
         user_home_posix: Regex::new(r#"(/Users/|/home/)([^\\/\s\x22'<>:;,|*?]+)"#)
@@ -331,12 +721,63 @@ pub struct Redactor {
     secret_map: HashMap<String, String>,
     token_map: HashMap<String, String>,
     capture_literals: Vec<String>,
+    preserve_domains: Vec<String>,
+    preserve_ips: HashSet<String>,
+    extra_literals: Vec<String>,
+    extra_regexes: Vec<Regex>,
     total_replacements: usize,
 }
 
 impl Redactor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a redactor with validated [`RedactionConfig`] customizations.
+    pub fn with_config(cfg: &RedactionConfig) -> Result<Self, CoreError> {
+        validate_redaction_config(cfg)?;
+        let mut r = Self::new();
+        for d in &cfg.preserve_domains {
+            let clean = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !clean.is_empty() {
+                r.preserve_domains.push(clean);
+            }
+        }
+        for ip in &cfg.preserve_ips {
+            let trimmed = ip.trim();
+            if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+                r.preserve_ips.insert(v4.to_string());
+            } else if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+                r.preserve_ips.insert(v6.to_string());
+            }
+        }
+        for lit in &cfg.extra_literal_secrets {
+            let trimmed = lit.trim();
+            if !trimmed.is_empty() {
+                r.extra_literals.push(trimmed.to_string());
+            }
+        }
+        r.extra_literals.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for pat in &cfg.extra_regex_patterns {
+            let compiled = RegexBuilder::new(pat)
+                .size_limit(MAX_REDACTION_REGEX_SIZE)
+                .build()
+                .map_err(|e| {
+                    CoreError::InvalidArgument(format!("extra_regex_patterns 正则无效：{e}"))
+                })?;
+            r.extra_regexes.push(compiled);
+        }
+        Ok(r)
+    }
+
+    fn is_domain_preserved(&self, host: &str) -> bool {
+        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        self.preserve_domains.iter().any(|p| {
+            lower == *p
+                || lower
+                    .strip_suffix(p.as_str())
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
     }
 
     pub fn redaction_count(&self) -> usize {
@@ -365,6 +806,9 @@ impl Redactor {
     }
 
     pub fn redact_ipv4(&mut self, ip: &str) -> String {
+        if self.preserve_ips.contains(ip) {
+            return ip.to_string();
+        }
         Self::map_or_insert(
             &mut self.ipv4_map,
             ip.to_string(),
@@ -379,6 +823,9 @@ impl Redactor {
             .parse::<Ipv6Addr>()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| ip.to_ascii_lowercase());
+        if self.preserve_ips.contains(&canonical) {
+            return ip.to_string();
+        }
         Self::map_or_insert(
             &mut self.ipv6_map,
             canonical,
@@ -416,6 +863,9 @@ impl Redactor {
             || trimmed.starts_with("IPv4-")
             || trimmed.starts_with("IPv6-")
         {
+            return trimmed.to_string();
+        }
+        if self.is_domain_preserved(trimmed) {
             return trimmed.to_string();
         }
         Self::map_or_insert(
@@ -657,6 +1107,106 @@ impl Redactor {
             })
             .into_owned();
 
+        // 6.1 Extra user-configured literal secrets & regexes
+        let s = if !self.extra_literals.is_empty() {
+            let mut cur = s;
+            for lit in self.extra_literals.clone() {
+                if lit.is_empty() {
+                    continue;
+                }
+                let needle = lit.as_bytes();
+                let found = cur
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle));
+                if found {
+                    let ph = self.redact_secret_exact(&lit);
+                    self.total_replacements = self.total_replacements.saturating_sub(1);
+                    if let Some((rep, n)) =
+                        replace_literals_ascii_case_insensitive(&cur, &[lit], &ph)
+                    {
+                        self.total_replacements = self.total_replacements.saturating_add(n);
+                        cur = rep;
+                    }
+                }
+            }
+            cur
+        } else {
+            s
+        };
+        let s = if !self.extra_regexes.is_empty() {
+            let extra = self.extra_regexes.clone();
+            let mut cur = s;
+            for pat in &extra {
+                cur = pat
+                    .replace_all(&cur, |caps: &regex::Captures<'_>| {
+                        let m = &caps[0];
+                        if m.starts_with("[REDACTED-") {
+                            return m.to_string();
+                        }
+                        self.redact_secret_exact(m)
+                    })
+                    .into_owned();
+            }
+            cur
+        } else {
+            s
+        };
+
+        // 6.2 Quoted and space-containing usernames (e.g. username="John Doe" or user=John Doe)
+        let s = re
+            .quoted_user_double
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let val = caps[2].trim();
+                let suffix = &caps[3];
+                if val.is_empty() || is_indexed_placeholder(val, "USER-") {
+                    return caps[0].to_string();
+                }
+                format!("{prefix}{}{suffix}", self.redact_user_exact(val))
+            })
+            .into_owned();
+        let s = re
+            .quoted_user_single
+            .replace_all(&s, |caps: &regex::Captures<'_>| {
+                let prefix = &caps[1];
+                let val = caps[2].trim();
+                let suffix = &caps[3];
+                if val.is_empty() || is_indexed_placeholder(val, "USER-") {
+                    return caps[0].to_string();
+                }
+                format!("{prefix}{}{suffix}", self.redact_user_exact(val))
+            })
+            .into_owned();
+        let s = {
+            let mut out = String::with_capacity(s.len());
+            let mut last = 0usize;
+            for caps in re.kv_user_spaced.captures_iter(&s) {
+                let whole = caps.get(0).expect("full match");
+                let prefix = &caps[1];
+                let raw_val = &caps[2];
+                let after = s[whole.end()..].chars().next();
+                let (val, tail) = trim_kv_user_candidate(raw_val, after);
+                out.push_str(&s[last..whole.start()]);
+                if val.is_empty()
+                    || val.starts_with('"')
+                    || val.starts_with('\'')
+                    || is_indexed_placeholder(val, "USER-")
+                    || starts_with_indexed_placeholder_ws(val, "USER-")
+                    || (val.eq_ignore_ascii_case("http") && after == Some('/'))
+                {
+                    out.push_str(whole.as_str());
+                } else {
+                    out.push_str(prefix);
+                    out.push_str(&self.redact_user_exact(val));
+                    out.push_str(tail);
+                }
+                last = whole.end();
+            }
+            out.push_str(&s[last..]);
+            out
+        };
+
         // 6.5 OS user home directory usernames
         let s = re
             .user_home_win
@@ -809,6 +1359,82 @@ impl Redactor {
         self.total_replacements = self.total_replacements.saturating_add(1);
         "[CAPTURE_FILE]".to_string()
     }
+}
+
+fn is_non_name_kv_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "http"
+            | "https"
+            | "rtsp"
+            | "sip"
+            | "ftp"
+            | "smtp"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "pass"
+            | "token"
+            | "secret"
+            | "key"
+            | "role"
+            | "host"
+            | "from"
+            | "to"
+            | "with"
+            | "and"
+            | "or"
+            | "in"
+            | "at"
+            | "for"
+            | "via"
+    )
+}
+
+fn trim_kv_user_candidate(candidate: &str, after: Option<char>) -> (&str, &str) {
+    let mut end = candidate.len();
+    let mut next_char = after;
+    while let Some(ws_pos) = candidate[..end].rfind([' ', '\t']) {
+        let word = &candidate[ws_pos + 1..end];
+        let followed_by_delim = matches!(next_char, Some('=' | '/' | '?' | '(' | '['));
+        if followed_by_delim || is_non_name_kv_word(word) {
+            end = ws_pos;
+            while end > 0 && matches!(candidate.as_bytes()[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+            next_char = candidate[end..].chars().next();
+            continue;
+        }
+        break;
+    }
+    // Scan remaining tokens left-to-right (from index 1) and stop at the first connector word
+    // so e.g. `"alice via proxy"` trims to `"alice"` and preserves `" via proxy"`.
+    let bytes = candidate.as_bytes();
+    let mut pos = 0usize;
+    let mut token_idx = 0usize;
+    while pos < end {
+        while pos < end && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= end {
+            break;
+        }
+        let tok_start = pos;
+        while pos < end && !matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        let word = &candidate[tok_start..pos];
+        if token_idx >= 1 && is_non_name_kv_word(word) {
+            let mut cut = tok_start;
+            while cut > 0 && matches!(bytes[cut - 1], b' ' | b'\t') {
+                cut -= 1;
+            }
+            end = cut;
+            break;
+        }
+        token_idx += 1;
+    }
+    (&candidate[..end], &candidate[end..])
 }
 
 /// Replace registered literals using ASCII case-insensitive longest-first single-pass matching.
@@ -1049,12 +1675,39 @@ struct BundleIcmpRedirect {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleDhcpv6Server {
+    server_ip: String,
+    server_mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server_duid_hex: Option<String>,
+    advertise_count: u64,
+    reply_count: u64,
+    first_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BundleIcmpv6Redirect {
+    src_ip: String,
+    dst_ip: String,
+    target_ip: String,
+    redirect_dst_ip: String,
+    count: u64,
+    first_frame: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct BundleLanAnomaly {
     arp_spoof_count: usize,
     arp_anomalies: Vec<BundleArpAnomaly>,
     rogue_dhcp_suspected: bool,
     dhcp_servers: Vec<BundleDhcpServer>,
+    #[serde(default)]
+    rogue_dhcpv6_suspected: bool,
+    #[serde(default)]
+    dhcpv6_servers: Vec<BundleDhcpv6Server>,
     icmp_redirects: Vec<BundleIcmpRedirect>,
+    #[serde(default)]
+    icmpv6_redirects: Vec<BundleIcmpv6Redirect>,
     truncated: bool,
 }
 
@@ -1067,6 +1720,8 @@ struct BundleReportJson {
     capture_file: String,
     capture_format: String,
     filter_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter_scope: Option<String>,
     matched_packets: Option<usize>,
     stats: CaptureStats,
     summary: String,
@@ -1172,6 +1827,15 @@ fn redact_auth_lateral_text(r: &mut Redactor, text: &str, users: &[String]) -> S
                 s = out;
             }
         }
+        // Multi-word usernames (containing whitespace) can appear unbracketed in text.
+        if user.contains(' ') && s.contains(user.as_str()) {
+            let ph = r.redact_user_exact(user);
+            let count = s.matches(user.as_str()).count();
+            if count > 1 {
+                r.total_replacements = r.total_replacements.saturating_add(count - 1);
+            }
+            s = s.replace(user.as_str(), &ph);
+        }
     }
     r.redact_text(&s)
 }
@@ -1185,6 +1849,100 @@ fn opt_redact_with_auth_users(
         (Some(r), Some(users)) => redact_auth_lateral_text(r, s, users),
         (Some(r), None) => r.redact_text(s),
         (None, _) => s.to_string(),
+    }
+}
+
+/// Deterministically redact sensitive fields of a [`StorylineReport`] in place.
+///
+/// Pre-registers `capture_path`, optional `auth_report` usernames, and optional
+/// `lan_report` MACs (including DHCPv6 server MACs) so placeholders remain
+/// consistent across summary, endpoints, beacons, scans, events, and ATT&CK evidence.
+pub fn redact_storyline_report(
+    report: &mut StorylineReport,
+    capture_path: &Path,
+    auth_report: Option<&AuthLateralReport>,
+    lan_report: Option<&LanAnomalyReport>,
+    redactor: &mut Redactor,
+) {
+    redactor.redact_capture_path(capture_path);
+
+    let mut auth_users: Vec<String> = Vec::new();
+    if let Some(al) = auth_report {
+        let mut seen = HashSet::new();
+        for g in &al.groups {
+            if !g.username.is_empty() && seen.insert(g.username.clone()) {
+                redactor.register_user_exact(&g.username);
+                auth_users.push(g.username.clone());
+            }
+        }
+        for ev in &al.events {
+            if !ev.username.is_empty() && seen.insert(ev.username.clone()) {
+                redactor.register_user_exact(&ev.username);
+                auth_users.push(ev.username.clone());
+            }
+        }
+        auth_users.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    }
+
+    if let Some(lan) = lan_report {
+        for a in &lan.arp_anomalies {
+            for m in &a.macs {
+                redactor.register_mac_exact(m);
+            }
+        }
+        for d in &lan.dhcp_servers {
+            redactor.register_mac_exact(&d.server_mac);
+        }
+        for d6 in &lan.dhcpv6_servers {
+            redactor.register_mac_exact(&d6.server_mac);
+        }
+    }
+
+    report.file = redactor.redact_text(&report.file);
+    report.summary = if auth_users.is_empty() {
+        redactor.redact_text(&report.summary)
+    } else {
+        redact_auth_lateral_text(redactor, &report.summary, &auth_users)
+    };
+    for ep in &mut report.top_endpoints {
+        ep.ip = redactor.redact_host_exact(&ep.ip);
+        for reason in &mut ep.reasons {
+            *reason = redactor.redact_text(reason);
+        }
+    }
+    for b in &mut report.beacons {
+        b.src_ip = redactor.redact_host_exact(&b.src_ip);
+        b.dst_ip = redactor.redact_host_exact(&b.dst_ip);
+        if let Some(note) = b.note.take() {
+            b.note = Some(redactor.redact_text(&note));
+        }
+    }
+    for sc in &mut report.scans {
+        sc.src_ip = redactor.redact_host_exact(&sc.src_ip);
+        if !sc.target.starts_with("*:") && sc.target != "*" {
+            sc.target = redactor.redact_host_exact(&sc.target);
+        }
+    }
+    for ev in &mut report.events {
+        let ev_users = (ev.source_module == "auth_lateral" && !auth_users.is_empty())
+            .then_some(auth_users.as_slice());
+        ev.title = match ev_users {
+            Some(users) => redact_auth_lateral_text(redactor, &ev.title, users),
+            None => redactor.redact_text(&ev.title),
+        };
+        ev.detail = match ev_users {
+            Some(users) => redact_auth_lateral_text(redactor, &ev.detail, users),
+            None => redactor.redact_text(&ev.detail),
+        };
+        ev.src_ip = ev.src_ip.take().map(|ip| redactor.redact_host_exact(&ip));
+        ev.dst_ip = ev.dst_ip.take().map(|ip| redactor.redact_host_exact(&ip));
+        for m in &mut ev.attack_mappings {
+            m.evidence = if auth_users.is_empty() {
+                redactor.redact_text(&m.evidence)
+            } else {
+                redact_auth_lateral_text(redactor, &m.evidence, &auth_users)
+            };
+        }
     }
 }
 
@@ -1208,8 +1966,61 @@ fn build_attack_mappings(
 fn build_snapshot(
     input: &EvidenceInput<'_>,
     opts: &EvidenceBundleOptions,
-) -> (BundleReportJson, usize) {
-    let mut redactor: Option<Redactor> = opts.redact.then(Redactor::new);
+) -> Result<(BundleReportJson, usize), CoreError> {
+    let mut redactor: Option<Redactor> = if opts.redact {
+        Some(match opts.redaction_config.as_ref() {
+            Some(cfg) => Redactor::with_config(cfg)?,
+            None => Redactor::new(),
+        })
+    } else {
+        None
+    };
+
+    // Derive matched stream IDs & endpoint IPs when frame-level filtering is supplied.
+    let filter_ctx: Option<(&HashSet<u32>, HashSet<u32>, HashSet<String>)> =
+        input.matched_frames.map(|frames| {
+            let mut streams = HashSet::new();
+            let mut ips = HashSet::new();
+            for &f1 in frames {
+                let idx = f1.saturating_sub(1) as usize;
+                if let Some(rec) = input.index.packets.get(idx) {
+                    if rec.stream_id != NO_STREAM {
+                        streams.insert(rec.stream_id);
+                        if let Some(st) = input.index.streams.get(rec.stream_id as usize) {
+                            ips.insert(st.src_ip.to_string());
+                            ips.insert(st.dst_ip.to_string());
+                        }
+                    } else if let Some((src, dst)) =
+                        input.index.non_stream_endpoints.get(&(idx as u32))
+                    {
+                        ips.insert(src.to_string());
+                        ips.insert(dst.to_string());
+                    }
+                }
+            }
+            (frames, streams, ips)
+        });
+    let filter_scope = filter_ctx
+        .as_ref()
+        .map(|_| "derived_matched_frames_and_streams".to_string());
+    let keep_frame_or_stream = |frame: Option<u32>, stream: Option<u32>| -> bool {
+        let Some((frames, streams, _)) = filter_ctx.as_ref() else {
+            return true;
+        };
+        frame.is_some_and(|f| frames.contains(&f)) || stream.is_some_and(|s| streams.contains(&s))
+    };
+    let keep_range = |first: u32, last: u32| -> bool {
+        let Some((frames, _, _)) = filter_ctx.as_ref() else {
+            return true;
+        };
+        frames.iter().any(|&f| f >= first && f <= last)
+    };
+    let keep_ip = |ip: &str| -> bool {
+        let Some((_, _, ips)) = filter_ctx.as_ref() else {
+            return true;
+        };
+        ips.contains(ip)
+    };
     let mut auth_users: Vec<String> = Vec::new();
     if opts.redact
         && let Some(al) = input.auth_lateral
@@ -1231,7 +2042,11 @@ fn build_snapshot(
         Some(r) => {
             // Pre-register all webshell matched keys so `storyline` (`密钥=...`) and
             // `alerts` share the exact same `[REDACTED-SECRET-NNN]` placeholder.
-            for ws in input.webshell_findings {
+            for ws in input
+                .webshell_findings
+                .iter()
+                .filter(|w| keep_frame_or_stream(w.frame_number, Some(w.stream_id)))
+            {
                 if let Some(ref k) = ws.matched_key {
                     r.register_secret_exact(k);
                 }
@@ -1250,6 +2065,9 @@ fn build_snapshot(
                 for d in &lan.dhcp_servers {
                     r.register_mac_exact(&d.server_mac);
                 }
+                for d6 in &lan.dhcpv6_servers {
+                    r.register_mac_exact(&d6.server_mac);
+                }
             }
             r.redact_capture_path(input.capture_path)
         }
@@ -1259,12 +2077,15 @@ fn build_snapshot(
     auth_users.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     let generated_at = opts.generated_at.clone().unwrap_or_else(utc_iso8601_now);
     let filter_expr = input.filter_expr.map(|f| opt_redact(&mut redactor, f));
-    let summary = opt_redact(&mut redactor, &input.storyline.summary);
+    let all_auth_users = (!auth_users.is_empty()).then_some(auth_users.as_slice());
+    let summary =
+        opt_redact_with_auth_users(&mut redactor, &input.storyline.summary, all_auth_users);
 
     let top_endpoints: Vec<BundleEndpoint> = input
         .intel
         .endpoints
         .iter()
+        .filter(|e| keep_ip(&e.ip))
         .take(50)
         .map(|e| BundleEndpoint {
             ip: opt_redact_host(&mut redactor, &e.ip),
@@ -1285,6 +2106,10 @@ fn build_snapshot(
         .intel
         .beacons
         .iter()
+        .filter(|b| {
+            keep_frame_or_stream(Some(b.first_frame), Some(b.sample_stream_id))
+                || (keep_ip(&b.src_ip) && keep_ip(&b.dst_ip))
+        })
         .take(50)
         .map(|b| BundleBeacon {
             src_ip: opt_redact_host(&mut redactor, &b.src_ip),
@@ -1303,6 +2128,7 @@ fn build_snapshot(
         .storyline
         .events
         .iter()
+        .filter(|ev| keep_frame_or_stream(ev.frame_number, ev.stream_id))
         .map(|ev| {
             let ev_auth_users = (ev.source_module == "auth_lateral" && !auth_users.is_empty())
                 .then_some(auth_users.as_slice());
@@ -1321,14 +2147,18 @@ fn build_snapshot(
                 attack_mappings: build_attack_mappings(
                     &ev.attack_mappings,
                     &mut redactor,
-                    ev_auth_users,
+                    all_auth_users,
                 ),
             }
         })
         .collect();
 
     let mut alerts = Vec::new();
-    for wf in input.web_findings {
+    for wf in input
+        .web_findings
+        .iter()
+        .filter(|w| keep_frame_or_stream(w.frame_number, Some(w.stream_id)))
+    {
         let attack_tag = match wf.category {
             crate::web_audit::WebVulnCategory::FileUpload => "TA0003/T1505.003",
             crate::web_audit::WebVulnCategory::InfoLeak => "TA0006/T1552",
@@ -1349,7 +2179,11 @@ fn build_snapshot(
             attack_tags: vec![attack_tag.to_string()],
         });
     }
-    for ws in input.webshell_findings {
+    for ws in input
+        .webshell_findings
+        .iter()
+        .filter(|w| keep_frame_or_stream(w.frame_number, Some(w.stream_id)))
+    {
         let mut detail = format!("加密={} | 置信度={}", ws.cipher, ws.confidence.label());
         if let Some(ref k) = ws.matched_key {
             let masked_key = opt_redact_secret(&mut redactor, k);
@@ -1378,7 +2212,11 @@ fn build_snapshot(
             attack_tags: vec!["TA0003/T1505.003".to_string()],
         });
     }
-    for tn in input.tunnel_findings {
+    for tn in input
+        .tunnel_findings
+        .iter()
+        .filter(|t| keep_frame_or_stream(t.frame_number, Some(t.stream_id)))
+    {
         let tech = match tn.kind {
             crate::webshell::TunnelKind::Suo5
             | crate::webshell::TunnelKind::ReGeorg
@@ -1406,6 +2244,7 @@ fn build_snapshot(
     let artifacts: Vec<BundleArtifactMeta> = input
         .artifacts
         .iter()
+        .filter(|a| keep_frame_or_stream(None, Some(a.stream_id)))
         .map(|a| BundleArtifactMeta {
             id: a.id,
             stream_id: a.stream_id,
@@ -1485,52 +2324,67 @@ fn build_snapshot(
             .collect(),
     };
 
-    let auth_lateral = input.auth_lateral.map(|a| BundleAuthLateral {
-        total_events: a.total_events,
-        groups: a
+    let auth_lateral = input.auth_lateral.map(|a| {
+        let filtered_groups: Vec<_> = a
             .groups
             .iter()
+            .filter(|g| keep_range(g.first_frame, g.last_frame))
             .take(100)
-            .map(|g| BundleAuthGroup {
-                src_ip: opt_redact_host(&mut redactor, &g.src_ip),
-                dst_ip: opt_redact_host(&mut redactor, &g.dst_ip),
-                dst_port: g.dst_port,
-                protocol: g.protocol.clone(),
-                username: opt_redact_user(&mut redactor, &g.username),
-                attempts: g.attempts,
-                successes: g.successes,
-                failures: g.failures,
-                is_bruteforce: g.is_bruteforce,
-                compromised_suspected: g.compromised_suspected,
-                first_frame: g.first_frame,
-                last_frame: g.last_frame,
-            })
-            .collect(),
-        lateral_hints: a
-            .lateral_hints
-            .iter()
-            .take(50)
-            .map(|h| BundleLateralHint {
-                src_ip: opt_redact_host(&mut redactor, &h.src_ip),
-                distinct_target_count: h.distinct_target_count,
-                targets: h
-                    .targets
-                    .iter()
-                    .map(|ip| opt_redact_host(&mut redactor, ip))
-                    .collect(),
-                ports: h.ports.clone(),
-                first_frame: h.first_frame,
-                last_frame: h.last_frame,
-            })
-            .collect(),
-        truncated: a.events_truncated || a.groups_truncated || a.lateral_truncated,
+            .collect();
+        let filtered_events = if filter_ctx.is_some() {
+            a.events
+                .iter()
+                .filter(|ev| keep_frame_or_stream(Some(ev.frame_number), ev.stream_id))
+                .count()
+        } else {
+            a.total_events
+        };
+        BundleAuthLateral {
+            total_events: filtered_events,
+            groups: filtered_groups
+                .into_iter()
+                .map(|g| BundleAuthGroup {
+                    src_ip: opt_redact_host(&mut redactor, &g.src_ip),
+                    dst_ip: opt_redact_host(&mut redactor, &g.dst_ip),
+                    dst_port: g.dst_port,
+                    protocol: g.protocol.clone(),
+                    username: opt_redact_user(&mut redactor, &g.username),
+                    attempts: g.attempts,
+                    successes: g.successes,
+                    failures: g.failures,
+                    is_bruteforce: g.is_bruteforce,
+                    compromised_suspected: g.compromised_suspected,
+                    first_frame: g.first_frame,
+                    last_frame: g.last_frame,
+                })
+                .collect(),
+            lateral_hints: a
+                .lateral_hints
+                .iter()
+                .filter(|h| keep_range(h.first_frame, h.last_frame))
+                .take(50)
+                .map(|h| BundleLateralHint {
+                    src_ip: opt_redact_host(&mut redactor, &h.src_ip),
+                    distinct_target_count: h.distinct_target_count,
+                    targets: h
+                        .targets
+                        .iter()
+                        .map(|ip| opt_redact_host(&mut redactor, ip))
+                        .collect(),
+                    ports: h.ports.clone(),
+                    first_frame: h.first_frame,
+                    last_frame: h.last_frame,
+                })
+                .collect(),
+            truncated: a.events_truncated || a.groups_truncated || a.lateral_truncated,
+        }
     });
 
-    let lan_anomaly = input.lan_anomaly.map(|l| BundleLanAnomaly {
-        arp_spoof_count: l.arp_spoof_count,
-        arp_anomalies: l
+    let lan_anomaly = input.lan_anomaly.map(|l| {
+        let arp_anomalies: Vec<_> = l
             .arp_anomalies
             .iter()
+            .filter(|e| keep_range(e.first_frame, e.last_frame))
             .take(100)
             .map(|e| BundleArpAnomaly {
                 ip: opt_redact_host(&mut redactor, &e.ip),
@@ -1545,11 +2399,11 @@ fn build_snapshot(
                 first_frame: e.first_frame,
                 last_frame: e.last_frame,
             })
-            .collect(),
-        rogue_dhcp_suspected: l.rogue_dhcp_suspected,
-        dhcp_servers: l
+            .collect();
+        let dhcp_servers: Vec<_> = l
             .dhcp_servers
             .iter()
+            .filter(|d| keep_range(d.first_frame, d.last_frame))
             .map(|d| BundleDhcpServer {
                 server_ip: opt_redact_host(&mut redactor, &d.server_ip),
                 server_mac: opt_redact_mac(&mut redactor, &d.server_mac),
@@ -1567,10 +2421,27 @@ fn build_snapshot(
                     .collect(),
                 first_frame: d.first_frame,
             })
-            .collect(),
-        icmp_redirects: l
+            .collect();
+        let dhcpv6_servers: Vec<_> = l
+            .dhcpv6_servers
+            .iter()
+            .filter(|d| keep_range(d.first_frame, d.last_frame))
+            .map(|d| BundleDhcpv6Server {
+                server_ip: opt_redact_host(&mut redactor, &d.server_ip),
+                server_mac: opt_redact_mac(&mut redactor, &d.server_mac),
+                server_duid_hex: d
+                    .server_duid_hex
+                    .as_deref()
+                    .map(|v| opt_redact_secret(&mut redactor, v)),
+                advertise_count: d.advertise_count,
+                reply_count: d.reply_count,
+                first_frame: d.first_frame,
+            })
+            .collect();
+        let icmp_redirects: Vec<_> = l
             .icmp_redirects
             .iter()
+            .filter(|r| keep_range(r.first_frame, r.last_frame))
             .take(100)
             .map(|r| BundleIcmpRedirect {
                 src_ip: opt_redact_host(&mut redactor, &r.src_ip),
@@ -1584,8 +2455,32 @@ fn build_snapshot(
                 count: r.count,
                 first_frame: r.first_frame,
             })
-            .collect(),
-        truncated: l.truncated,
+            .collect();
+        let icmpv6_redirects: Vec<_> = l
+            .icmpv6_redirects
+            .iter()
+            .filter(|r| keep_range(r.first_frame, r.last_frame))
+            .take(100)
+            .map(|r| BundleIcmpv6Redirect {
+                src_ip: opt_redact_host(&mut redactor, &r.src_ip),
+                dst_ip: opt_redact_host(&mut redactor, &r.dst_ip),
+                target_ip: opt_redact_host(&mut redactor, &r.target_ip),
+                redirect_dst_ip: opt_redact_host(&mut redactor, &r.redirect_dst_ip),
+                count: r.count,
+                first_frame: r.first_frame,
+            })
+            .collect();
+        BundleLanAnomaly {
+            arp_spoof_count: arp_anomalies.len(),
+            arp_anomalies,
+            rogue_dhcp_suspected: dhcp_servers.len() >= 2,
+            dhcp_servers,
+            rogue_dhcpv6_suspected: dhcpv6_servers.len() >= 2,
+            dhcpv6_servers,
+            icmp_redirects,
+            icmpv6_redirects,
+            truncated: l.truncated,
+        }
     });
 
     let mut diagnostics: Vec<String> = input
@@ -1607,6 +2502,7 @@ fn build_snapshot(
         capture_file,
         capture_format: format!("{:?}", input.index.format),
         filter_expr,
+        filter_scope,
         matched_packets: input.matched_packets,
         stats: input.index.stats.clone(),
         summary,
@@ -1621,7 +2517,7 @@ fn build_snapshot(
         diagnostics,
     };
 
-    (report, redaction_count)
+    Ok((report, redaction_count))
 }
 
 // ---------------------------------------------------------------------------
@@ -1732,7 +2628,12 @@ fn render_markdown(report: &BundleReportJson) -> String {
             Some(n) => format!("命中 {n} 包"),
             None => "未统计".to_string(),
         };
-        out.push_str(&format!("- 过滤表达式：`{}`（{hit}）\n", md_cell(f)));
+        let scope = report
+            .filter_scope
+            .as_deref()
+            .map(|sc| format!("，作用域：`{}`", md_cell(sc)))
+            .unwrap_or_default();
+        out.push_str(&format!("- 过滤表达式：`{}`（{hit}{scope}）\n", md_cell(f)));
     }
     out.push_str(&format!(
         "- 摘要：{}\n\n",
@@ -1913,13 +2814,18 @@ fn render_markdown(report: &BundleReportJson) -> String {
         && (lan.arp_spoof_count > 0
             || lan.rogue_dhcp_suspected
             || !lan.dhcp_servers.is_empty()
-            || !lan.icmp_redirects.is_empty())
+            || lan.rogue_dhcpv6_suspected
+            || !lan.dhcpv6_servers.is_empty()
+            || !lan.icmp_redirects.is_empty()
+            || !lan.icmpv6_redirects.is_empty())
     {
         out.push_str(&format!(
-            "## 内网 L2–L3 异常（ARP {}，DHCP 服务器 {}，ICMP Redirect {}）\n\n",
+            "## 内网 L2–L3 异常（ARP {}，DHCPv4 {}，DHCPv6 {}，ICMP Redirect {}，ICMPv6 Redirect {}）\n\n",
             lan.arp_spoof_count,
             lan.dhcp_servers.len(),
-            lan.icmp_redirects.len()
+            lan.dhcpv6_servers.len(),
+            lan.icmp_redirects.len(),
+            lan.icmpv6_redirects.len()
         ));
         for a in lan.arp_anomalies.iter().take(20) {
             out.push_str(&format!(
@@ -1974,6 +2880,38 @@ fn render_markdown(report: &BundleReportJson) -> String {
                 md_cell(&r.dst_ip),
                 md_cell(&r.gateway_ip),
                 r.count
+            ));
+        }
+        if lan.rogue_dhcpv6_suspected {
+            out.push_str("- **伪造 DHCPv6 预警**：检测到多台 DHCPv6 服务器响应 Advertise/Reply\n");
+        }
+        if !lan.dhcpv6_servers.is_empty() {
+            out.push_str(
+                "\n| DHCPv6 服务器 IP | MAC | DUID | Advertise/Reply | 首帧 |\n|---|---|---|---|---|\n",
+            );
+            for d in lan.dhcpv6_servers.iter().take(30) {
+                let duid = d.server_duid_hex.as_deref().unwrap_or("-");
+                out.push_str(&format!(
+                    "| `{}` | `{}` | `{}` | {}/{} | #{} |\n",
+                    md_cell(&d.server_ip),
+                    md_cell(&d.server_mac),
+                    md_cell(duid),
+                    d.advertise_count,
+                    d.reply_count,
+                    d.first_frame
+                ));
+            }
+            out.push('\n');
+        }
+        for r in lan.icmpv6_redirects.iter().take(20) {
+            out.push_str(&format!(
+                "- ICMPv6 Redirect `{}` -> `{}` 目标 `{}` 重定向目的 `{}`（{} 次，首帧 #{}）\n",
+                md_cell(&r.src_ip),
+                md_cell(&r.dst_ip),
+                md_cell(&r.target_ip),
+                md_cell(&r.redirect_dst_ip),
+                r.count,
+                r.first_frame
             ));
         }
         out.push('\n');
@@ -2073,10 +3011,16 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f1f5
             Some(n) => format!("命中 {n} 包"),
             None => "未统计".to_string(),
         };
+        let scope = report
+            .filter_scope
+            .as_deref()
+            .map(|sc| format!(" · 作用域：{}", escape_html(sc)))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "<div class=\"card\"><div class=\"k\">过滤表达式</div><div class=\"v\"><code>{}</code>（{}）</div></div>",
+            "<div class=\"card\"><div class=\"k\">过滤表达式</div><div class=\"v\"><code>{}</code>（{}{}）</div></div>",
             escape_html(f),
-            escape_html(&hit)
+            escape_html(&hit),
+            scope
         ));
     }
     out.push_str("</div>\n");
@@ -2244,14 +3188,20 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f1f5
         && (lan.arp_spoof_count > 0
             || lan.rogue_dhcp_suspected
             || !lan.dhcp_servers.is_empty()
-            || !lan.icmp_redirects.is_empty())
+            || lan.rogue_dhcpv6_suspected
+            || !lan.dhcpv6_servers.is_empty()
+            || !lan.icmp_redirects.is_empty()
+            || !lan.icmpv6_redirects.is_empty())
     {
         out.push_str(&format!(
-            "<h2>内网 L2–L3 异常</h2>\n<p>ARP 异常：{} | DHCP 服务器：{}（伪造预警={}） | ICMP Redirect：{}</p>\n",
+            "<h2>内网 L2–L3 异常</h2>\n<p>ARP 异常：{} | DHCPv4 服务器：{}（伪造预警={}） | DHCPv6 服务器：{}（伪造预警={}） | ICMP Redirect：{} | ICMPv6 Redirect：{}</p>\n",
             lan.arp_spoof_count,
             lan.dhcp_servers.len(),
             lan.rogue_dhcp_suspected,
-            lan.icmp_redirects.len()
+            lan.dhcpv6_servers.len(),
+            lan.rogue_dhcpv6_suspected,
+            lan.icmp_redirects.len(),
+            lan.icmpv6_redirects.len()
         ));
         if !lan.arp_anomalies.is_empty() {
             out.push_str("<table><thead><tr><th>IP</th><th>网关</th><th>MAC 列表</th><th>变更/无故</th></tr></thead><tbody>\n");
@@ -2304,6 +3254,37 @@ code{font-family:ui-monospace,Consolas,monospace;font-size:12px;background:#f1f5
                     escape_html(&r.gateway_ip),
                     escape_html(r.inner_dst_ip.as_deref().unwrap_or("-")),
                     r.count
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+        if !lan.dhcpv6_servers.is_empty() {
+            out.push_str("<table><thead><tr><th>DHCPv6 服务器 IP</th><th>MAC</th><th>DUID</th><th>Advertise/Reply</th><th>首帧</th></tr></thead><tbody>\n");
+            for d in lan.dhcpv6_servers.iter().take(30) {
+                let duid = d.server_duid_hex.as_deref().unwrap_or("-");
+                out.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}/{}</td><td>#{}</td></tr>\n",
+                    escape_html(&d.server_ip),
+                    escape_html(&d.server_mac),
+                    escape_html(duid),
+                    d.advertise_count,
+                    d.reply_count,
+                    d.first_frame
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        }
+        if !lan.icmpv6_redirects.is_empty() {
+            out.push_str("<table><thead><tr><th>源 IPv6</th><th>目标 IPv6</th><th>目标路由 (Target)</th><th>重定向目的</th><th>次数</th><th>首帧</th></tr></thead><tbody>\n");
+            for r in lan.icmpv6_redirects.iter().take(20) {
+                out.push_str(&format!(
+                    "<tr><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>#{}</td></tr>\n",
+                    escape_html(&r.src_ip),
+                    escape_html(&r.dst_ip),
+                    escape_html(&r.target_ip),
+                    escape_html(&r.redirect_dst_ip),
+                    r.count,
+                    r.first_frame
                 ));
             }
             out.push_str("</tbody></table>\n");
@@ -2497,7 +3478,7 @@ pub fn export_evidence_bundle(
         committed: false,
     };
 
-    let (snapshot, redaction_count) = build_snapshot(input, opts);
+    let (snapshot, redaction_count) = build_snapshot(input, opts)?;
 
     let json_bytes = serde_json::to_vec_pretty(&snapshot)
         .map_err(|e| CoreError::Malformed(format!("序列化 report.json 失败：{e}")))?;
@@ -2780,6 +3761,7 @@ mod tests {
             index: &idx,
             filter_expr: Some("ip.addr == 198.51.100.7"),
             matched_packets: Some(1),
+            matched_frames: None,
             storyline: &storyline,
             intel: &intel,
             web_findings: &web_findings,
@@ -2794,6 +3776,7 @@ mod tests {
         let out_dir = parent_out.0.join("bundle");
         let opts = EvidenceBundleOptions {
             redact: true,
+            redaction_config: None,
             bundle_version: "1.0".to_string(),
             generated_at: Some("2026-12-26T00:00:00Z".to_string()),
         };
@@ -2923,6 +3906,7 @@ mod tests {
             index: &idx,
             filter_expr: None,
             matched_packets: None,
+            matched_frames: None,
             storyline: &storyline,
             intel: &intel,
             web_findings: &[],
@@ -3093,6 +4077,7 @@ mod tests {
             index: &idx,
             filter_expr: None,
             matched_packets: None,
+            matched_frames: None,
             storyline: &storyline,
             intel: &IntelReport::default(),
             web_findings: &[],
@@ -3181,6 +4166,7 @@ mod tests {
             index: &idx,
             filter_expr: Some("tcp.port == 80"),
             matched_packets: None,
+            matched_frames: None,
             storyline: &storyline,
             intel: &IntelReport::default(),
             web_findings: &[],
@@ -3235,6 +4221,7 @@ mod tests {
             index: &idx,
             filter_expr: None,
             matched_packets: None,
+            matched_frames: None,
             storyline: &storyline,
             intel: &IntelReport::default(),
             web_findings: &[],
@@ -3396,6 +4383,7 @@ mod tests {
             index: &idx,
             filter_expr: None,
             matched_packets: None,
+            matched_frames: None,
             storyline: &storyline,
             intel: &IntelReport::default(),
             web_findings: &[],
@@ -3475,5 +4463,778 @@ mod tests {
         );
         // Verify ATT&CK ID preserved cleanly
         assert!(md.contains("TA0001/T1078"));
+    }
+
+    #[test]
+    fn redactor_handles_spaced_usernames_and_custom_config() {
+        let dir = TestDir::new("redact_cfg");
+        let cfg_path = dir.0.join("redact.json");
+        let cfg_json = serde_json::json!({
+            "preserve_domains": ["corp.safe"],
+            "preserve_ips": ["10.0.0.1"],
+            "extra_literal_secrets": ["InternalProjCode"],
+            "extra_regex_patterns": ["TOK-[0-9]{6}"]
+        });
+        std::fs::write(&cfg_path, serde_json::to_string(&cfg_json).unwrap()).unwrap();
+        let cfg = load_redaction_config_file(&cfg_path).expect("load redaction config");
+        let mut r = Redactor::with_config(&cfg).expect("build redactor");
+        let input = r#"username="John Doe" user=Jane Smith, role=admin host=api.corp.safe other=evil.test ip=10.0.0.1 ip2=198.51.100.9 code=InternalProjCode ref=TOK-123456"#;
+        let out = r.redact_text(input);
+        assert!(
+            !out.contains("John Doe"),
+            "spaced quoted user leaked: {out}"
+        );
+        assert!(!out.contains("Jane Smith"), "spaced kv user leaked: {out}");
+        assert!(
+            !out.contains("InternalProjCode"),
+            "literal secret leaked: {out}"
+        );
+        assert!(!out.contains("TOK-123456"), "regex secret leaked: {out}");
+        assert!(
+            !out.contains("evil.test"),
+            "non-preserved domain leaked: {out}"
+        );
+        assert!(
+            !out.contains("198.51.100.9"),
+            "non-preserved ip leaked: {out}"
+        );
+        assert!(
+            out.contains("api.corp.safe"),
+            "preserved domain dropped: {out}"
+        );
+        assert!(out.contains("10.0.0.1"), "preserved ip dropped: {out}");
+        assert!(out.contains("USER-001"), "missing USER-001: {out}");
+        assert!(out.contains("USER-002"), "missing USER-002: {out}");
+        assert!(
+            out.contains("role=admin"),
+            "trailing kv field mangled: {out}"
+        );
+
+        // Reject invalid regex pattern
+        let bad_cfg = RedactionConfig {
+            extra_regex_patterns: vec!["[unclosed".to_string()],
+            ..Default::default()
+        };
+        assert!(Redactor::with_config(&bad_cfg).is_err());
+
+        // Reject oversized literal list
+        let too_many = RedactionConfig {
+            extra_literal_secrets: (0..=MAX_REDACTION_LITERALS)
+                .map(|i| format!("s{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        assert!(Redactor::with_config(&too_many).is_err());
+    }
+
+    #[test]
+    fn evidence_filter_performs_genuine_derived_filtering() {
+        let cap_dir = TestDir::new("filt_cap");
+        let out_dir_root = TestDir::new("filt_out");
+        let cap_path = cap_dir.0.join("sample.pcap");
+        std::fs::write(&cap_path, b"dummy").unwrap();
+        let mut idx = dummy_index(cap_path.clone());
+        idx.packets.push(crate::model::PacketRecord {
+            file_offset: 0,
+            ts_rel_us: 0,
+            caplen: 10,
+            origlen: 10,
+            stream_id: 1,
+            proto_flags: 0,
+            link_type: 1,
+        });
+        idx.packets.push(crate::model::PacketRecord {
+            file_offset: 10,
+            ts_rel_us: 1000,
+            caplen: 10,
+            origlen: 10,
+            stream_id: 2,
+            proto_flags: 0,
+            link_type: 1,
+        });
+        let mk_stream = |id: u32, src: &str, dst: &str| crate::model::StreamSummary {
+            id,
+            proto_stream_ord: id,
+            proto: crate::model::TransportProto::Tcp,
+            src_ip: src.parse().unwrap(),
+            src_port: 1234,
+            dst_ip: dst.parse().unwrap(),
+            dst_port: 80,
+            packet_count: 1,
+            bytes_a2b: 10,
+            bytes_b2a: 0,
+            first_pkt: id.saturating_sub(1),
+            last_pkt: id.saturating_sub(1),
+            truncated: false,
+            app_proto: Some("HTTP".to_string()),
+        };
+        idx.streams.push(mk_stream(0, "10.0.0.99", "10.0.0.98"));
+        idx.streams.push(mk_stream(1, "10.0.0.1", "10.0.0.2"));
+        idx.streams.push(mk_stream(2, "10.0.0.3", "10.0.0.4"));
+
+        let web_findings = vec![
+            WebFinding {
+                stream_id: 1,
+                frame_number: Some(1),
+                method: "GET".to_string(),
+                path: "/keep".to_string(),
+                status: Some(200),
+                location: "query".to_string(),
+                category: WebVulnCategory::Sqli,
+                severity: Severity::High,
+                rule: "rule-keep".to_string(),
+                raw_excerpt: "keep".to_string(),
+                decoded_excerpt: "keep".to_string(),
+                decode_chain: Vec::new(),
+            },
+            WebFinding {
+                stream_id: 2,
+                frame_number: Some(2),
+                method: "GET".to_string(),
+                path: "/drop".to_string(),
+                status: Some(200),
+                location: "query".to_string(),
+                category: WebVulnCategory::Xss,
+                severity: Severity::Medium,
+                rule: "rule-drop".to_string(),
+                raw_excerpt: "drop".to_string(),
+                decoded_excerpt: "drop".to_string(),
+                decode_chain: Vec::new(),
+            },
+        ];
+        let artifacts = vec![
+            ExtractedArtifact {
+                id: 1,
+                parent_id: None,
+                stream_id: 1,
+                source: ArtifactSource::HttpResponse,
+                filename: "keep.bin".to_string(),
+                declared_mime: "application/octet-stream".to_string(),
+                detected_mime: "application/octet-stream".to_string(),
+                detected_ext: "bin".to_string(),
+                size: 4,
+                sha256: "11".repeat(32),
+                md5: "22".repeat(16),
+                entropy: 1.0,
+                risks: Vec::new(),
+                notes: Vec::new(),
+                tail_offset: None,
+                truncated: false,
+                content_retained: false,
+                data: Vec::new(),
+            },
+            ExtractedArtifact {
+                id: 2,
+                parent_id: None,
+                stream_id: 2,
+                source: ArtifactSource::HttpResponse,
+                filename: "drop.bin".to_string(),
+                declared_mime: "application/octet-stream".to_string(),
+                detected_mime: "application/octet-stream".to_string(),
+                detected_ext: "bin".to_string(),
+                size: 4,
+                sha256: "33".repeat(32),
+                md5: "44".repeat(16),
+                entropy: 1.0,
+                risks: Vec::new(),
+                notes: Vec::new(),
+                tail_offset: None,
+                truncated: false,
+                content_retained: false,
+                data: Vec::new(),
+            },
+        ];
+        let storyline = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: idx.stats.clone(),
+            summary: "s".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: vec![
+                StorylineEvent {
+                    id: 1,
+                    stage: StorylineStage::InitialAccess,
+                    severity: Severity::High,
+                    title: "EVENT_KEEP".to_string(),
+                    detail: "keep".to_string(),
+                    src_ip: Some("10.0.0.1".to_string()),
+                    dst_ip: Some("10.0.0.2".to_string()),
+                    stream_id: Some(1),
+                    frame_number: Some(1),
+                    ts_rel_ms: Some(0),
+                    source_module: "web_audit".to_string(),
+                    attack_mappings: Vec::new(),
+                },
+                StorylineEvent {
+                    id: 2,
+                    stage: StorylineStage::Execution,
+                    severity: Severity::High,
+                    title: "EVENT_DROP".to_string(),
+                    detail: "drop".to_string(),
+                    src_ip: Some("10.0.0.3".to_string()),
+                    dst_ip: Some("10.0.0.4".to_string()),
+                    stream_id: Some(2),
+                    frame_number: Some(2),
+                    ts_rel_ms: Some(1),
+                    source_module: "web_audit".to_string(),
+                    attack_mappings: Vec::new(),
+                },
+            ],
+            total_events: 2,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let mut matched_frames = HashSet::new();
+        matched_frames.insert(1u32);
+        let input = EvidenceInput {
+            capture_path: &cap_path,
+            index: &idx,
+            filter_expr: Some("ip.addr == 10.0.0.1"),
+            matched_packets: Some(1),
+            matched_frames: Some(&matched_frames),
+            storyline: &storyline,
+            intel: &IntelReport::default(),
+            web_findings: &web_findings,
+            webshell_findings: &[],
+            tunnel_findings: &[],
+            artifacts: &artifacts,
+            tls_summary: &TlsSummary::default(),
+            auth_lateral: None,
+            lan_anomaly: None,
+            diagnostics: &[],
+        };
+        let out_dir = out_dir_root.0.join("bundle");
+        export_evidence_bundle(&input, &out_dir, &EvidenceBundleOptions::default()).unwrap();
+        let json_txt = std::fs::read_to_string(out_dir.join("report.json")).unwrap();
+        assert!(json_txt.contains("derived_matched_frames_and_streams"));
+        assert!(json_txt.contains("EVENT_KEEP"));
+        assert!(!json_txt.contains("EVENT_DROP"));
+        assert!(json_txt.contains("/keep"));
+        assert!(!json_txt.contains("/drop"));
+        assert!(json_txt.contains("keep.bin"));
+        assert!(!json_txt.contains("drop.bin"));
+    }
+
+    #[test]
+    fn kv_user_spaced_avoids_overgreedy_swallowing() {
+        let mut r = Redactor::new();
+        let req = r.redact_text("GET /login?user=alice HTTP/1.1");
+        assert_eq!(req, "GET /login?user=USER-001 HTTP/1.1");
+
+        let mut r2 = Redactor::new();
+        let pair = r2.redact_text("user=alice password=secret123");
+        assert!(!pair.contains("alice"), "leaked alice: {pair}");
+        assert!(!pair.contains("secret123"), "leaked secret: {pair}");
+        assert!(pair.contains("user=USER-001"), "missing USER-001: {pair}");
+        assert!(
+            pair.contains("password=[REDACTED-SECRET-001]"),
+            "password collapsed: {pair}"
+        );
+
+        let mut r3 = Redactor::new();
+        let zh = r3.redact_text("user=admin 目标 10.0.0.1");
+        assert_eq!(zh, "user=USER-001 目标 IPv4-001");
+
+        let mut r4 = Redactor::new();
+        let q = r4.redact_text(r#"username="John Doe" user=Jane Doe, role=ops"#);
+        assert!(!q.contains("John Doe"), "leaked quoted user: {q}");
+        assert!(!q.contains("Jane Doe"), "leaked unquoted user: {q}");
+        assert!(q.contains(", role=ops"), "trailing role mangled: {q}");
+        assert!(q.contains("USER-001"), "missing USER-001: {q}");
+        assert!(q.contains("USER-002"), "missing USER-002: {q}");
+
+        // R2-03: do not double-redact already-indexed placeholder prefixes followed by text
+        let mut r5 = Redactor::new();
+        assert_eq!(r5.redact_text("user=USER-001 ok"), "user=USER-001 ok");
+        assert_eq!(r5.redaction_count(), 0);
+
+        // R2-03: left-to-right connector trimming preserves trailing phrase starting at connector
+        let mut r6 = Redactor::new();
+        assert_eq!(
+            r6.redact_text("user=alice via proxy"),
+            "user=USER-001 via proxy"
+        );
+    }
+
+    #[test]
+    fn build_snapshot_redacts_m4_users_in_summary_and_non_auth_attack_evidence() {
+        use crate::auth_lateral::{AuthGroup, AuthLateralReport};
+
+        let cap_dir = TestDir::new("snap_m4_user_cap");
+        let cap_path = cap_dir.0.join("case.pcap");
+        std::fs::write(&cap_path, b"dummy").unwrap();
+        let idx = dummy_index(cap_path.clone());
+        let auth = AuthLateralReport {
+            groups: vec![
+                AuthGroup {
+                    src_ip: "10.0.0.1".to_string(),
+                    dst_ip: "10.0.0.2".to_string(),
+                    dst_port: 21,
+                    protocol: "FTP".to_string(),
+                    username: "alice".to_string(),
+                    attempts: 3,
+                    successes: 1,
+                    failures: 2,
+                    is_bruteforce: false,
+                    compromised_suspected: true,
+                    first_frame: 1,
+                    last_frame: 3,
+                },
+                AuthGroup {
+                    src_ip: "10.0.0.1".to_string(),
+                    dst_ip: "10.0.0.3".to_string(),
+                    dst_port: 22,
+                    protocol: "SSH".to_string(),
+                    username: "Bob Builder".to_string(),
+                    attempts: 2,
+                    successes: 1,
+                    failures: 1,
+                    is_bruteforce: false,
+                    compromised_suspected: false,
+                    first_frame: 4,
+                    last_frame: 5,
+                },
+            ],
+            ..Default::default()
+        };
+        let storyline = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: idx.stats.clone(),
+            summary: "异常登录账号：alice 以及 Bob Builder 关联活动".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: vec![StorylineEvent {
+                id: 1,
+                stage: StorylineStage::Execution,
+                severity: Severity::High,
+                title: "WebShell 执行".to_string(),
+                detail: "触发关联告警".to_string(),
+                src_ip: Some("10.0.0.1".to_string()),
+                dst_ip: Some("10.0.0.2".to_string()),
+                stream_id: Some(0),
+                frame_number: Some(1),
+                ts_rel_ms: Some(0),
+                source_module: "webshell".to_string(),
+                attack_mappings: vec![AttackMapping {
+                    tactic: "横向移动".to_string(),
+                    tactic_id: "TA0008".to_string(),
+                    technique_id: "T1021".to_string(),
+                    technique_name: "远程服务".to_string(),
+                    confidence: "高".to_string(),
+                    evidence: "用户：alice 与 Bob Builder 共用跳板".to_string(),
+                }],
+            }],
+            total_events: 1,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let input = EvidenceInput {
+            capture_path: &cap_path,
+            index: &idx,
+            filter_expr: None,
+            matched_packets: None,
+            matched_frames: None,
+            storyline: &storyline,
+            intel: &IntelReport::default(),
+            web_findings: &[],
+            webshell_findings: &[],
+            tunnel_findings: &[],
+            artifacts: &[],
+            tls_summary: &TlsSummary::default(),
+            auth_lateral: Some(&auth),
+            lan_anomaly: None,
+            diagnostics: &[],
+        };
+        let opts = EvidenceBundleOptions {
+            redact: true,
+            generated_at: Some("2026-12-26T00:00:00Z".to_string()),
+            ..EvidenceBundleOptions::default()
+        };
+        let (snap, _) = build_snapshot(&input, &opts).expect("build redacted snapshot");
+        assert!(
+            !snap.summary.contains("alice") && !snap.summary.contains("Bob Builder"),
+            "leaked M4 username in summary: {}",
+            snap.summary
+        );
+        assert!(
+            snap.summary.contains("USER-001") && snap.summary.contains("USER-002"),
+            "missing placeholders in summary: {}",
+            snap.summary
+        );
+        let ev_txt = &snap.storyline[0].attack_mappings[0].evidence;
+        assert!(
+            !ev_txt.contains("alice") && !ev_txt.contains("Bob Builder"),
+            "leaked M4 username in non-auth_lateral attack_mappings.evidence: {ev_txt}"
+        );
+        assert!(
+            ev_txt.contains("USER-001") && ev_txt.contains("USER-002"),
+            "missing placeholders in non-auth_lateral attack_mappings.evidence: {ev_txt}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn load_redaction_config_verifies_windows_file_identity_and_ancestors() {
+        let dir = TestDir::new("win_cfg_id");
+        let cfg_a = dir.0.join("a.json");
+        let cfg_b = dir.0.join("b.json");
+        std::fs::write(&cfg_a, r#"{"preserve_ips":["10.0.0.1"]}"#).unwrap();
+        std::fs::write(&cfg_b, r#"{"preserve_ips":["10.0.0.2"]}"#).unwrap();
+
+        let id_pre_a = win_file_id::file_id_from_path_no_reparse(&cfg_a).expect("pre id a");
+        let file_a = File::open(&cfg_a).expect("open a");
+        let id_open_a = win_file_id::file_id_from_handle(&file_a).expect("open id a");
+        assert!(win_file_id::verify_same_regular_file(id_pre_a, id_open_a, &cfg_a).is_ok());
+
+        let id_pre_b = win_file_id::file_id_from_path_no_reparse(&cfg_b).expect("pre id b");
+        assert_ne!(id_pre_a.identity_tuple(), id_pre_b.identity_tuple());
+        assert!(
+            win_file_id::verify_same_regular_file(id_pre_a, id_pre_b, &cfg_a).is_err(),
+            "identity mismatch must be rejected"
+        );
+
+        let reparse_id = win_file_id::WinFileId {
+            attributes: id_open_a.attributes | win_file_id::FILE_ATTRIBUTE_REPARSE_POINT,
+            ..id_open_a
+        };
+        assert!(
+            win_file_id::verify_same_regular_file(id_pre_a, reparse_id, &cfg_a).is_err(),
+            "reparse attribute must be rejected"
+        );
+
+        let cfg = load_redaction_config_file(&cfg_a).expect("load valid config");
+        assert_eq!(cfg.preserve_ips, vec!["10.0.0.1"]);
+
+        // Junction ancestor must be rejected before opening.
+        let junc = dir.0.join("junc");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junc.to_str().unwrap(),
+                dir.0.to_str().unwrap(),
+            ])
+            .status()
+            .expect("spawn mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+        let via_junc = junc.join("a.json");
+        let res = load_redaction_config_file(&via_junc);
+        let _ = std::fs::remove_dir(&junc);
+        assert!(res.is_err(), "junction ancestor must be rejected");
+    }
+
+    #[test]
+    fn redact_storyline_report_scrubs_all_nested_fields() {
+        use crate::auth_lateral::{AuthGroup, AuthLateralReport};
+        use crate::intel::{
+            AlertBreakdown, BeaconBucket, BeaconCandidate, EndpointRisk, ScanFinding,
+        };
+        use crate::lan_anomaly::{Dhcpv6ServerEntry, LanAnomalyReport};
+
+        let cap_path = PathBuf::from("/tmp/secret_case/traffic_alice.pcap");
+        let mut report = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: CaptureStats::default(),
+            summary: "涉及 198.51.100.10 与用户：alice".to_string(),
+            top_endpoints: vec![EndpointRisk {
+                ip: "198.51.100.10".to_string(),
+                risk_score: 90,
+                risk_level: Severity::High,
+                bytes_sent: 100,
+                bytes_recv: 200,
+                upload_download_ratio: 0.5,
+                stream_count: 1,
+                unique_peers: 1,
+                unique_dst_ports: 1,
+                http_total: 1,
+                http_4xx: 0,
+                http_5xx: 0,
+                err_rate: 0.0,
+                long_conn_count: 0,
+                alerts: AlertBreakdown::default(),
+                reasons: vec!["外联 c2.evil.test (198.51.100.20)".to_string()],
+                sample_stream_id: Some(0),
+                first_frame: Some(1),
+            }],
+            beacons: vec![BeaconCandidate {
+                src_ip: "198.51.100.10".to_string(),
+                dst_ip: "198.51.100.20".to_string(),
+                dst_port: 443,
+                proto: "TCP".to_string(),
+                sample_count: 10,
+                span_ms: 10_000,
+                median_interval_ms: 1000.0,
+                mean_interval_ms: 1000.0,
+                madm_ms: 10.0,
+                jitter_ratio: 0.01,
+                size_cv: 0.0,
+                bucket: BeaconBucket::Fast,
+                score: 0.9,
+                severity: Severity::High,
+                source: "stream".to_string(),
+                sample_stream_id: 0,
+                first_frame: 1,
+                note: Some("beacon to c2.evil.test".to_string()),
+                pulses: Vec::new(),
+            }],
+            scans: vec![
+                ScanFinding {
+                    src_ip: "198.51.100.10".to_string(),
+                    kind: "垂直端口扫描".to_string(),
+                    target: "198.51.100.30".to_string(),
+                    distinct_count: 30,
+                    sample_stream_id: 0,
+                    first_frame: 1,
+                    severity: Severity::High,
+                },
+                ScanFinding {
+                    src_ip: "198.51.100.10".to_string(),
+                    kind: "水平主机扫描".to_string(),
+                    target: "*:445".to_string(),
+                    distinct_count: 10,
+                    sample_stream_id: 0,
+                    first_frame: 2,
+                    severity: Severity::High,
+                },
+            ],
+            events: vec![StorylineEvent {
+                id: 1,
+                stage: StorylineStage::InitialAccess,
+                severity: Severity::High,
+                title: "FTP 暴力破解 (alice)".to_string(),
+                detail: "目标 198.51.100.20 用户：alice MAC=aa:bb:cc:dd:ee:66".to_string(),
+                src_ip: Some("198.51.100.10".to_string()),
+                dst_ip: Some("198.51.100.20".to_string()),
+                stream_id: Some(0),
+                frame_number: Some(1),
+                ts_rel_ms: Some(0),
+                source_module: "auth_lateral".to_string(),
+                attack_mappings: vec![AttackMapping {
+                    tactic: "凭证访问".to_string(),
+                    tactic_id: "TA0006".to_string(),
+                    technique_id: "T1110".to_string(),
+                    technique_name: "暴力破解".to_string(),
+                    confidence: "高".to_string(),
+                    evidence: "FTP (alice) -> 198.51.100.20 用户：alice".to_string(),
+                }],
+            }],
+            total_events: 1,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let auth = AuthLateralReport {
+            groups: vec![AuthGroup {
+                src_ip: "198.51.100.10".to_string(),
+                dst_ip: "198.51.100.20".to_string(),
+                dst_port: 21,
+                protocol: "FTP".to_string(),
+                username: "alice".to_string(),
+                attempts: 5,
+                successes: 1,
+                failures: 4,
+                is_bruteforce: true,
+                compromised_suspected: true,
+                first_frame: 1,
+                last_frame: 5,
+            }],
+            ..Default::default()
+        };
+        let lan = LanAnomalyReport {
+            dhcpv6_servers: vec![Dhcpv6ServerEntry {
+                server_ip: "fe80::1".to_string(),
+                server_mac: "aa:bb:cc:dd:ee:66".to_string(),
+                server_duid_hex: Some("00030001aabbccddee66".to_string()),
+                advertise_count: 1,
+                reply_count: 0,
+                first_frame: 1,
+                last_frame: 1,
+            }],
+            ..Default::default()
+        };
+        let mut r = Redactor::new();
+        redact_storyline_report(&mut report, &cap_path, Some(&auth), Some(&lan), &mut r);
+
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in [
+            "traffic_alice.pcap",
+            "198.51.100.10",
+            "198.51.100.20",
+            "198.51.100.30",
+            "c2.evil.test",
+            "alice",
+            "aa:bb:cc:dd:ee:66",
+        ] {
+            assert!(!json.contains(leaked), "leaked `{leaked}` in {json}");
+        }
+        assert!(json.contains("USER-001"), "missing USER-001: {json}");
+        assert!(json.contains("MAC-001"), "missing MAC-001: {json}");
+        assert!(
+            json.contains("*:445"),
+            "wildcard horizontal scan target mangled: {json}"
+        );
+        assert!(json.contains("TA0006") && json.contains("T1110"));
+    }
+
+    #[test]
+    fn evidence_bundle_includes_and_redacts_dhcpv6_and_icmpv6_redirect() {
+        use crate::lan_anomaly::{Dhcpv6ServerEntry, Icmpv6RedirectEntry, LanAnomalyReport};
+
+        let cap_dir = TestDir::new("v6lan_cap");
+        let out_root = TestDir::new("v6lan_out");
+        let cap_path = cap_dir.0.join("v6lan.pcap");
+        std::fs::write(&cap_path, b"dummy").unwrap();
+        let idx = dummy_index(cap_path.clone());
+        let storyline = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: idx.stats.clone(),
+            summary: "ok".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: Vec::new(),
+            total_events: 0,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let lan = LanAnomalyReport {
+            rogue_dhcpv6_suspected: true,
+            dhcpv6_servers: vec![
+                Dhcpv6ServerEntry {
+                    server_ip: "fe80::1".to_string(),
+                    server_mac: "aa:bb:cc:dd:ee:11".to_string(),
+                    server_duid_hex: Some("00030001aabbccddee11".to_string()),
+                    advertise_count: 2,
+                    reply_count: 1,
+                    first_frame: 1,
+                    last_frame: 3,
+                },
+                Dhcpv6ServerEntry {
+                    server_ip: "fe80::2".to_string(),
+                    server_mac: "aa:bb:cc:dd:ee:22".to_string(),
+                    server_duid_hex: Some("00030001aabbccddee22".to_string()),
+                    advertise_count: 3,
+                    reply_count: 2,
+                    first_frame: 2,
+                    last_frame: 4,
+                },
+            ],
+            icmpv6_redirects: vec![Icmpv6RedirectEntry {
+                src_ip: "fe80::9".to_string(),
+                dst_ip: "fe80::10".to_string(),
+                target_ip: "fe80::66".to_string(),
+                redirect_dst_ip: "2001:db8::99".to_string(),
+                count: 4,
+                first_frame: 5,
+                last_frame: 8,
+            }],
+            ..Default::default()
+        };
+        let input = EvidenceInput {
+            capture_path: &cap_path,
+            index: &idx,
+            filter_expr: None,
+            matched_packets: None,
+            matched_frames: None,
+            storyline: &storyline,
+            intel: &IntelReport::default(),
+            web_findings: &[],
+            webshell_findings: &[],
+            tunnel_findings: &[],
+            artifacts: &[],
+            tls_summary: &TlsSummary::default(),
+            auth_lateral: None,
+            lan_anomaly: Some(&lan),
+            diagnostics: &[],
+        };
+
+        // Unredacted bundle
+        let raw_dir = out_root.0.join("raw");
+        export_evidence_bundle(&input, &raw_dir, &EvidenceBundleOptions::default()).unwrap();
+        let raw_json = std::fs::read_to_string(raw_dir.join("report.json")).unwrap();
+        let raw_md = std::fs::read_to_string(raw_dir.join("report.md")).unwrap();
+        let raw_html = std::fs::read_to_string(raw_dir.join("report.html")).unwrap();
+        for (name, content) in [("json", &raw_json), ("md", &raw_md), ("html", &raw_html)] {
+            for expected in [
+                "fe80::1",
+                "fe80::2",
+                "aa:bb:cc:dd:ee:11",
+                "fe80::66",
+                "2001:db8::99",
+            ] {
+                assert!(
+                    content.contains(expected),
+                    "unredacted {name} missing {expected}"
+                );
+            }
+        }
+        assert!(raw_json.contains("\"rogue_dhcpv6_suspected\": true"));
+        assert!(raw_md.contains("伪造 DHCPv6 预警"));
+        assert!(raw_html.contains("<th>DHCPv6 服务器 IP</th>"));
+        assert!(raw_html.contains("<th>重定向目的</th>"));
+
+        // Redacted bundle
+        let red_dir = out_root.0.join("redacted");
+        let opts = EvidenceBundleOptions {
+            redact: true,
+            generated_at: Some("2026-12-26T00:00:00Z".to_string()),
+            ..EvidenceBundleOptions::default()
+        };
+        export_evidence_bundle(&input, &red_dir, &opts).unwrap();
+        for name in ["report.json", "report.md", "report.html"] {
+            let txt = std::fs::read_to_string(red_dir.join(name)).unwrap();
+            let lower = txt.to_ascii_lowercase();
+            for leaked in [
+                "fe80::1",
+                "fe80::2",
+                "fe80::9",
+                "fe80::10",
+                "fe80::66",
+                "2001:db8::99",
+                "aa:bb:cc:dd:ee:11",
+                "aa:bb:cc:dd:ee:22",
+                "00030001aabbccddee11",
+            ] {
+                assert!(!lower.contains(leaked), "redacted {name} leaked {leaked}");
+            }
+            assert!(
+                txt.contains("MAC-001") && txt.contains("MAC-002"),
+                "redacted {name} missing MAC placeholders"
+            );
+            assert!(
+                txt.contains("IPv6-001"),
+                "redacted {name} missing IPv6 placeholder"
+            );
+        }
     }
 }
