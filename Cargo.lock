@@ -1847,8 +1847,10 @@ dependencies = [
  "clap",
  "futilewire-core",
  "futilewire-tshark",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

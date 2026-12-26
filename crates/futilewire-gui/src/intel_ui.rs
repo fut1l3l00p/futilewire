@@ -16,6 +16,7 @@ pub enum IntelAction {
     Rescan,
     ExportStorylineMd,
     ExportStorylineJson,
+    ExportEvidenceBundle { redact: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct IntelUiState {
     pub stage_filter: Option<StorylineStage>,
     pub storyline_search: String,
     pub export_status: Option<(String, bool)>,
+    pub evidence_redact: bool,
+    pub evidence_exporting: bool,
 }
 
 impl Default for IntelUiState {
@@ -43,7 +46,19 @@ impl Default for IntelUiState {
             stage_filter: None,
             storyline_search: String::new(),
             export_status: None,
+            evidence_redact: false,
+            evidence_exporting: false,
         }
+    }
+}
+
+impl IntelUiState {
+    pub fn reset_for_new_capture(&mut self) {
+        self.selected_beacon_idx = Some(0);
+        self.stage_filter = None;
+        self.storyline_search.clear();
+        self.export_status = None;
+        self.evidence_exporting = false;
     }
 }
 
@@ -869,6 +884,20 @@ pub fn show_storyline_view(
                     .color(t.text_secondary),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let busy = state.evidence_exporting;
+                if ui
+                    .add_enabled(!busy, egui::Button::new("导出证据包").small())
+                    .on_hover_text("一键生成离线证据包（HTML/JSON/CSV/MD/SHA256SUMS.txt）")
+                    .clicked()
+                {
+                    action = Some(IntelAction::ExportEvidenceBundle {
+                        redact: state.evidence_redact,
+                    });
+                }
+                ui.checkbox(&mut state.evidence_redact, "脱敏导出 (--redact)");
+                if busy {
+                    ui.spinner();
+                }
                 if ui.small_button("导出 JSON").clicked() {
                     action = Some(IntelAction::ExportStorylineJson);
                 }
@@ -936,6 +965,11 @@ pub fn show_storyline_view(
                 || e.src_ip
                     .as_deref()
                     .is_some_and(|ip| ip.to_ascii_lowercase().contains(&q))
+                || e.attack_mappings.iter().any(|m| {
+                    m.tactic_id.to_ascii_lowercase().contains(&q)
+                        || m.technique_id.to_ascii_lowercase().contains(&q)
+                        || m.technique_name.to_ascii_lowercase().contains(&q)
+                })
         })
         .collect();
     let visible_total = all_visible.len();
@@ -1014,6 +1048,33 @@ pub fn show_storyline_view(
                                     .size(11.0)
                                     .color(sev_color(t, ev.severity)),
                             );
+                            for m in &ev.attack_mappings {
+                                Frame::new()
+                                    .fill(t.bg_elevated)
+                                    .stroke(Stroke::new(1.0, t.border))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} / {}",
+                                                m.tactic_id, m.technique_id
+                                            ))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(t.primary),
+                                        )
+                                        .on_hover_text(
+                                            format!(
+                                                "{} — {} (置信度: {})\n依据: {}",
+                                                m.tactic,
+                                                m.technique_name,
+                                                m.confidence,
+                                                m.evidence
+                                            ),
+                                        );
+                                    });
+                            }
                             ui.label(
                                 RichText::new(&ev.title)
                                     .strong()

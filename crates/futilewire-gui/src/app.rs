@@ -9,18 +9,20 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
-    BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, ExtractedArtifact,
-    FilterError, HttpPathNode, HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport,
-    NO_STREAM, PacketDetail, ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload,
+    BtReport, CaptureIndex, ClueHit, DecodeResult, DnsCovertChannel, EvidenceBundleOptions,
+    EvidenceBundleReport, EvidenceInput, ExtractedArtifact, FilterError, HttpPathNode,
+    HttpTransaction, IcmpCovertResult, IndexProgress, IntelReport, NO_STREAM, PacketDetail,
+    ReassemblyConfig, SqlBlindResult, StorylineReport, StreamPayload, SubPcapExportReport,
     TlsSummary, TunnelFinding, UsbHidResult, WebFinding, WebshellFinding, WebshellKeyConfig,
     WifiReport, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
     analyze_icmp_covert_cancellable, analyze_intel_cancellable, analyze_proxy_tunnels_cancellable,
     analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
     analyze_webshells_cancellable, analyze_wifi_cancellable, audit_http_transactions_cancellable,
     auto_decode_cancellable, build_http_path_tree, build_storyline,
-    decode_stream_segments_cancellable, default_quarantine_dir, filter_packets,
-    find_default_clues_cancellable, index_capture_cancellable, proto, render_storyline_markdown,
-    run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
+    decode_stream_segments_cancellable, default_quarantine_dir, export_evidence_bundle,
+    export_subpcap_by_indices, filter_packets, find_default_clues_cancellable,
+    index_capture_cancellable, proto, render_storyline_markdown, run_decode_chain_cancellable,
+    search_clues_cancellable, write_quarantined_artifact,
 };
 use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError, TsharkStatus};
 
@@ -236,6 +238,16 @@ enum WorkerEvent {
         stream_id: u32,
         results: Vec<(bool, DecodeResult)>,
     },
+    SubPcapExportDone {
+        capture_gen: u64,
+        export_gen: u64,
+        result: Result<SubPcapExportReport, String>,
+    },
+    EvidenceBundleDone {
+        capture_gen: u64,
+        export_gen: u64,
+        result: Result<EvidenceBundleReport, String>,
+    },
     TsharkDetected(TsharkBridge),
 }
 
@@ -326,6 +338,11 @@ pub struct FutilewireApp {
     decrypt_gen: u64,
     bt_enrich_gen: u64,
     pending_bt_enrich: Option<(u64, BtEnrichOutcome)>,
+    subpcap_export_gen: u64,
+    subpcap_exporting: bool,
+    subpcap_export_cancel: Option<Arc<AtomicBool>>,
+    subpcap_status: Option<(String, bool)>,
+    evidence_export_gen: u64,
     temp_decrypt_files: Vec<PathBuf>,
     index_cancel: Option<Arc<AtomicBool>>,
     decode_ui: DecodeUiState,
@@ -434,6 +451,11 @@ impl FutilewireApp {
             decrypt_gen: 0,
             bt_enrich_gen: 0,
             pending_bt_enrich: None,
+            subpcap_export_gen: 0,
+            subpcap_exporting: false,
+            subpcap_export_cancel: None,
+            subpcap_status: None,
+            evidence_export_gen: 0,
             temp_decrypt_files: Vec::new(),
             index_cancel: None,
             decode_ui: DecodeUiState::default(),
@@ -502,6 +524,13 @@ impl FutilewireApp {
         self.tls_decrypt_gen = self.tls_decrypt_gen.wrapping_add(1);
         self.bt_enrich_gen = self.bt_enrich_gen.wrapping_add(1);
         self.pending_bt_enrich = None;
+        if let Some(flag) = self.subpcap_export_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.subpcap_export_gen = self.subpcap_export_gen.wrapping_add(1);
+        self.subpcap_exporting = false;
+        self.evidence_export_gen = self.evidence_export_gen.wrapping_add(1);
+        self.intel_ui.evidence_exporting = false;
         self.tls_ui.decrypting = false;
         self.wireless_ui.decrypting = false;
         self.wireless_ui.enriching_bt = false;
@@ -1094,7 +1123,154 @@ impl FutilewireApp {
                     }
                 }
             }
+            IntelAction::ExportEvidenceBundle { redact } => {
+                if self.intel_ui.evidence_exporting {
+                    return;
+                }
+                let Some(ref sl) = self.storyline_report else {
+                    self.intel_ui.export_status =
+                        Some(("暂无扫描结果可导出，请先完成后台扫描".to_string(), true));
+                    return;
+                };
+                let Some(parent_dir) = rfd::FileDialog::new().pick_folder() else {
+                    return;
+                };
+                let evidence_path = self.evidence_capture_path(cap).clone();
+                if futilewire_core::extract::try_is_inside_capture_tree(&evidence_path, &parent_dir)
+                    .unwrap_or(true)
+                {
+                    self.intel_ui.export_status =
+                        Some(("禁止将证据包导出到原抓包文件所在目录树内".to_string(), true));
+                    return;
+                }
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let out_dir = parent_dir.join(format!(
+                    "futilewire-evidence-{ts}-{}",
+                    self.evidence_export_gen.wrapping_add(1)
+                ));
+                let Some(index) = self.capture.clone() else {
+                    return;
+                };
+                let capture_gen = self.capture_gen;
+                self.evidence_export_gen = self.evidence_export_gen.wrapping_add(1);
+                let export_gen = self.evidence_export_gen;
+                self.intel_ui.evidence_exporting = true;
+                self.intel_ui.export_status = Some(("正在生成离线证据包...".to_string(), false));
+
+                let filter_expr =
+                    (!self.applied_filter.is_empty()).then(|| self.applied_filter.clone());
+                let matched_packets = (!self.applied_filter.is_empty() && !self.filter_running)
+                    .then_some(self.visible_indices.len());
+                let storyline = sl.clone();
+                let intel = self.intel_report.clone();
+                let web_findings = self.web_findings.clone();
+                let webshell_findings = self.webshell_findings.clone();
+                let tunnel_findings = self.tunnel_findings.clone();
+                let artifacts = self.artifacts.clone();
+                let tls_summary = self.tls_summary.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let input = EvidenceInput {
+                        capture_path: &evidence_path,
+                        index: &index,
+                        filter_expr: filter_expr.as_deref(),
+                        matched_packets,
+                        storyline: &storyline,
+                        intel: &intel,
+                        web_findings: &web_findings,
+                        webshell_findings: &webshell_findings,
+                        tunnel_findings: &tunnel_findings,
+                        artifacts: &artifacts,
+                        tls_summary: &tls_summary,
+                        diagnostics: &[],
+                    };
+                    let opts = EvidenceBundleOptions {
+                        redact,
+                        ..EvidenceBundleOptions::default()
+                    };
+                    let result =
+                        export_evidence_bundle(&input, &out_dir, &opts).map_err(|e| e.to_string());
+                    let _ = tx.send(WorkerEvent::EvidenceBundleDone {
+                        capture_gen,
+                        export_gen,
+                        result,
+                    });
+                });
+            }
         }
+    }
+
+    fn spawn_subpcap_export(&mut self) {
+        if self.subpcap_exporting {
+            return;
+        }
+        let Some(cap) = self.capture.clone() else {
+            return;
+        };
+        if self.visible_indices.is_empty() {
+            self.subpcap_status = Some(("当前没有匹配的包可导出".to_string(), true));
+            return;
+        }
+        let default_ext = match cap.format {
+            futilewire_core::CaptureFormat::Pcap => "pcap",
+            futilewire_core::CaptureFormat::PcapNg => "pcapng",
+            futilewire_core::CaptureFormat::Btsnoop => "log",
+        };
+        let default_name = format!("futilewire-sub.{default_ext}");
+        let Some(dest) = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("Capture", &[default_ext])
+            .save_file()
+        else {
+            return;
+        };
+        let evidence_path = self.evidence_capture_path(&cap).clone();
+        let dest_dir = dest
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if futilewire_core::extract::try_is_inside_capture_tree(&evidence_path, dest_dir)
+            .unwrap_or(true)
+        {
+            self.subpcap_status =
+                Some(("禁止将子抓包导出到原抓包文件所在目录树内".to_string(), true));
+            return;
+        }
+        if std::fs::symlink_metadata(&dest).is_ok() {
+            self.subpcap_status = Some((
+                "安全拒绝：目标文件已存在或为符号链接，请指定新文件名".to_string(),
+                true,
+            ));
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.subpcap_export_cancel = Some(cancel.clone());
+        let capture_gen = self.capture_gen;
+        self.subpcap_export_gen = self.subpcap_export_gen.wrapping_add(1);
+        let export_gen = self.subpcap_export_gen;
+        self.subpcap_exporting = true;
+        self.subpcap_status = Some(("正在流式导出子抓包...".to_string(), false));
+        let selected = self.visible_indices.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = export_subpcap_by_indices(
+                &cap,
+                &evidence_path,
+                &selected,
+                &dest,
+                None,
+                Some(&cancel),
+            )
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerEvent::SubPcapExportDone {
+                capture_gen,
+                export_gen,
+                result,
+            });
+        });
     }
 
     fn apply_filter(&mut self) {
@@ -1300,7 +1476,8 @@ impl FutilewireApp {
                             if let Some(msg) = prev_wireless_msg {
                                 self.wireless_ui.status_msg = Some(msg);
                             }
-                            self.intel_ui.export_status = None;
+                            self.intel_ui.reset_for_new_capture();
+                            self.subpcap_status = None;
                             self.analysis_ui.reset_caches();
                             self.analysis_ui.selected_finding_idx = None;
                             self.analysis_ui.selected_webshell_idx = None;
@@ -1728,6 +1905,74 @@ impl FutilewireApp {
                         continue;
                     }
                     self.decode_ui.set_stream_results(stream_id, results);
+                    ctx.request_repaint();
+                }
+                WorkerEvent::SubPcapExportDone {
+                    capture_gen,
+                    export_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || export_gen != self.subpcap_export_gen {
+                        if export_gen == self.subpcap_export_gen {
+                            self.subpcap_exporting = false;
+                            self.subpcap_export_cancel = None;
+                        }
+                        continue;
+                    }
+                    self.subpcap_exporting = false;
+                    self.subpcap_export_cancel = None;
+                    match result {
+                        Ok(rep) => {
+                            let dsb_note = if rep.dsb_omitted {
+                                "，已剔除 DSB 密钥块"
+                            } else {
+                                ""
+                            };
+                            self.subpcap_status = Some((
+                                format!(
+                                    "已导出 {} 包（跳过 {} 包{dsb_note}）：{}",
+                                    rep.written_packets,
+                                    rep.skipped_packets,
+                                    rep.output_path.display()
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.subpcap_status = Some((format!("子抓包导出失败：{e}"), true));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                WorkerEvent::EvidenceBundleDone {
+                    capture_gen,
+                    export_gen,
+                    result,
+                } => {
+                    if capture_gen != self.capture_gen || export_gen != self.evidence_export_gen {
+                        if export_gen == self.evidence_export_gen {
+                            self.intel_ui.evidence_exporting = false;
+                        }
+                        continue;
+                    }
+                    self.intel_ui.evidence_exporting = false;
+                    match result {
+                        Ok(rep) => {
+                            self.intel_ui.export_status = Some((
+                                format!(
+                                    "证据包已导出（{} 个文件，脱敏={}）：{}",
+                                    rep.files.len(),
+                                    rep.redacted,
+                                    rep.out_dir.display()
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.intel_ui.export_status =
+                                Some((format!("证据包导出失败：{e}"), true));
+                        }
+                    }
                     ctx.request_repaint();
                 }
                 WorkerEvent::TsharkDetected(bridge) => {
@@ -2852,6 +3097,26 @@ impl FutilewireApp {
                     if let Some(err) = &self.filter_error {
                         ui.label(RichText::new(err).size(11.5).color(t.err));
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let busy = self.subpcap_exporting;
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("导出子 PCAP").small())
+                            .on_hover_text("将当前筛选命中的包流式导出为新文件（剔除 PCAPNG DSB 密钥块）")
+                            .clicked()
+                        {
+                            self.spawn_subpcap_export();
+                        }
+                        if busy {
+                            ui.spinner();
+                        }
+                        if let Some((ref msg, is_err)) = self.subpcap_status {
+                            ui.label(
+                                RichText::new(msg)
+                                    .size(11.0)
+                                    .color(if is_err { t.err } else { t.ok }),
+                            );
+                        }
+                    });
                 });
             });
     }
@@ -4404,5 +4669,18 @@ mod tests {
         let mut ov = OverviewUiState::default();
         ov.reset_caches();
         assert!(ov.search.is_empty());
+
+        let mut intel_ui = IntelUiState {
+            stage_filter: Some(futilewire_core::StorylineStage::C2),
+            storyline_search: "beacon".to_string(),
+            export_status: Some(("exported".to_string(), false)),
+            evidence_exporting: true,
+            ..Default::default()
+        };
+        intel_ui.reset_for_new_capture();
+        assert!(intel_ui.stage_filter.is_none());
+        assert!(intel_ui.storyline_search.is_empty());
+        assert!(intel_ui.export_status.is_none());
+        assert!(!intel_ui.evidence_exporting);
     }
 }

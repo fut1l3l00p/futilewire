@@ -4,6 +4,7 @@ pub mod bluetooth;
 pub mod ctf;
 pub mod decode;
 pub mod error;
+pub mod evidence;
 pub mod extract;
 pub mod filter;
 pub mod http;
@@ -13,6 +14,7 @@ pub mod protocols;
 pub mod reader;
 pub mod reassembly;
 pub mod search;
+pub mod subpcap;
 pub mod tls;
 pub mod web_audit;
 pub mod webshell;
@@ -42,6 +44,10 @@ pub use decode::{
     run_decode_chain, run_decode_chain_cancellable,
 };
 pub use error::{CoreError, FilterError};
+pub use evidence::{
+    EVIDENCE_BUNDLE_VERSION, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput, Redactor,
+    csv_field, escape_html, export_evidence_bundle,
+};
 pub use extract::{
     ArtifactRisk, ArtifactSource, ExtractDiagnostics, ExtractedArtifact, MAX_CARVED_GLOBAL_BYTES,
     MAX_EXTRACTED_ARTIFACTS, build_obex_artifact, carve_polyglot_children,
@@ -57,14 +63,15 @@ pub use http::{
     extract_http_transactions_budgeted_cancellable,
 };
 pub use intel::{
-    AlertBreakdown, BEACON_FILTER_LEN, BEACON_PACKET_MIN_SAMPLES, BEACON_STREAM_MIN_SAMPLES,
-    BeaconBucket, BeaconCandidate, BeaconPulse, EndpointRisk, IntelReport, LongConnFinding,
-    MAX_BEACON_CANDIDATES, MAX_BEACON_PULSE_POINTS, MAX_BEACON_SAMPLES_PER_KEY,
-    MAX_BEACON_STREAM_KEYS, MAX_ENDPOINT_ROWS, MAX_LONG_CONNS, MAX_PACKET_FALLBACK_PACKETS,
-    MAX_PORT_MISMATCHES, MAX_RARE_SNIS, MAX_SCAN_FINDINGS, MAX_STORYLINE_CLUES,
-    MAX_STORYLINE_EVENTS, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS, PortMismatchFinding,
-    RareSniFinding, ScanFinding, StorylineEvent, StorylineReport, StorylineStage, analyze_intel,
-    analyze_intel_cancellable, build_storyline, render_storyline_markdown,
+    AlertBreakdown, AttackMapping, BEACON_FILTER_LEN, BEACON_PACKET_MIN_SAMPLES,
+    BEACON_STREAM_MIN_SAMPLES, BeaconBucket, BeaconCandidate, BeaconPulse, EndpointRisk,
+    IntelReport, LongConnFinding, MAX_BEACON_CANDIDATES, MAX_BEACON_PULSE_POINTS,
+    MAX_BEACON_SAMPLES_PER_KEY, MAX_BEACON_STREAM_KEYS, MAX_ENDPOINT_ROWS, MAX_LONG_CONNS,
+    MAX_PACKET_FALLBACK_PACKETS, MAX_PORT_MISMATCHES, MAX_RARE_SNIS, MAX_SCAN_FINDINGS,
+    MAX_STORYLINE_CLUES, MAX_STORYLINE_EVENTS, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS,
+    PortMismatchFinding, RareSniFinding, ScanFinding, StorylineEvent, StorylineReport,
+    StorylineStage, analyze_intel, analyze_intel_cancellable, build_storyline,
+    render_storyline_markdown,
 };
 pub use model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
@@ -78,6 +85,11 @@ pub use reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler, TcpStr
 pub use search::{
     ClueHit, ClueKind, find_default_clues, find_default_clues_cancellable, search_clues,
     search_clues_cancellable, search_clues_decoded, search_clues_decoded_cancellable,
+};
+pub use subpcap::{
+    DEFAULT_MAX_SUBPCAP_PACKETS, MAX_FRAME_NUMBER, MAX_FRAME_RANGE_SEGMENTS, MAX_FRAME_SPEC_LEN,
+    MAX_SUBPCAP_PACKET_BYTES, SubPcapExportReport, export_subpcap_by_filter,
+    export_subpcap_by_indices, export_subpcap_by_ranges, parse_frame_ranges,
 };
 pub use tls::{
     Ja3Fingerprint, MAX_JA3_ENTRIES, MAX_JA3_RAW_LEN, MAX_JA3S_ENTRIES, MAX_TLS_ALPN_ENTRIES,

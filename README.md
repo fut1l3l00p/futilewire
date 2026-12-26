@@ -55,6 +55,8 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe intel <path-to-capture.pcap> [--beacons-only] [--limit 50] [--json]
 .\target\release\futilewire-cli.exe wireless <path-to-capture.pcap> [--mode wifi|bt|all] [--export-hc22000 <out>] [--extract-obex <dir>] [--preserve-name] [--wpa-pwd <pass[:ssid]>]... [--decrypted-out <pcap>] [--tshark-enrich] [--json]
 .\target\release\futilewire-cli.exe tls <path-to-capture.pcapng> [--keylog <path>] [--tshark-decrypt] [--follow-stream <id>] [--limit 100] [--json]
+.\target\release\futilewire-cli.exe export-pcap <path-to-capture.pcapng> -o <out-file> [--filter <expr> | --frames 1,3-5] [--limit <N>] [--json]
+.\target\release\futilewire-cli.exe evidence <path-to-capture.pcapng> -o <out-dir> [--filter <expr>] [--redact] [--json]
 ```
 
 ## 安全默认值

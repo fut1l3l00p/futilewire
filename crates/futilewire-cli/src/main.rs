@@ -3,16 +3,17 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use futilewire_core::{
-    BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, ExtractedArtifact,
-    FilterError, IntelReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
-    MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary, WebshellKeyConfig, WifiReport, YaraMatch,
-    analyze_bluetooth, analyze_dns_covert, analyze_icmp_covert, analyze_intel,
-    analyze_proxy_tunnels, analyze_sql_blind, analyze_tls_summary, analyze_usb_hid,
-    analyze_webshells, analyze_wifi, audit_http_transactions, auto_decode, build_storyline,
-    compile_yara_rules, export_artifact, extract_artifacts, extract_http_transactions,
-    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_yara_rules_file,
-    render_hc22000, render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled,
-    search_clues,
+    BtReport, CaptureStats, DEFAULT_YARA_RULES, DecodeLimits, DecodeOp, EvidenceBundleOptions,
+    EvidenceInput, ExtractedArtifact, FilterError, IntelReport, MAX_TUNNEL_FINDINGS,
+    MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, ReassemblyConfig, TlsSummary,
+    WebshellKeyConfig, WifiReport, YaraMatch, analyze_bluetooth, analyze_dns_covert,
+    analyze_icmp_covert, analyze_intel, analyze_proxy_tunnels, analyze_sql_blind,
+    analyze_tls_summary, analyze_usb_hid, analyze_webshells, analyze_wifi, audit_http_transactions,
+    auto_decode, build_storyline, compile_yara_rules, export_artifact, export_evidence_bundle,
+    export_subpcap_by_indices, export_subpcap_by_ranges, extract_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    load_yara_rules_file, parse_frame_ranges, render_hc22000, render_storyline_markdown,
+    run_decode_chain, scan_bytes_with_compiled, search_clues,
 };
 use futilewire_tshark::{TlsDecryptReport, TsharkBridge, TsharkError};
 use serde::Serialize;
@@ -246,6 +247,43 @@ enum Commands {
         #[arg(long, default_value_t = 100)]
         limit: usize,
         /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 按过滤表达式或 1-based 帧号范围流式导出子 PCAP / PCAPNG / btsnoop（默认剔除 DSB 密钥块）
+    ExportPcap {
+        /// 原始 PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 输出新文件路径（禁止覆盖既有文件或写入抓包目录树）
+        #[arg(short, long)]
+        out: PathBuf,
+        /// Wireshark 风格显示过滤表达式（与 --frames 互斥）
+        #[arg(long, conflicts_with = "frames")]
+        filter: Option<String>,
+        /// 1-based 帧号或范围（如 1,3-5,10；与 --filter 互斥）
+        #[arg(long, conflicts_with = "filter")]
+        frames: Option<String>,
+        /// 最多导出包数上限
+        #[arg(long)]
+        limit: Option<usize>,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 一键生成离线证据包（HTML/JSON/CSV/Markdown + SHA256SUMS.txt），支持确定性 --redact 脱敏
+    Evidence {
+        /// 原始 PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 证据包输出新目录（禁止已存在目录或位于抓包目录树）
+        #[arg(short, long)]
+        out: PathBuf,
+        /// 可选显示过滤表达式（仅记录 matched_packets 计数元数据，不过滤派生的告警与攻击线）
+        #[arg(long)]
+        filter: Option<String>,
+        /// 启用确定性脱敏导出（IP/域名/邮箱/Auth/Cookie/JWT/密钥/抓包路径）
+        #[arg(long)]
+        redact: bool,
+        /// 以 JSON 格式输出导出摘要
         #[arg(long)]
         json: bool,
     },
@@ -2165,6 +2203,203 @@ fn run() -> Result<(), String> {
                 }
                 for w in &warnings {
                     println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
+                }
+            }
+        }
+        Commands::ExportPcap {
+            file,
+            out,
+            filter,
+            frames,
+            limit,
+            json,
+        } => {
+            ensure_output_outside_capture_tree(&file, &out)?;
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let report = if let Some(ref spec) = frames {
+                let ranges = parse_frame_ranges(spec).map_err(|e| e.to_string())?;
+                export_subpcap_by_ranges(&index, &file, &ranges, &out, limit, None)
+                    .map_err(|e| e.to_string())?
+            } else if let Some(ref expr) = filter {
+                match filter_packets(&index, expr) {
+                    Ok(idxs) => export_subpcap_by_indices(&index, &file, &idxs, &out, limit, None)
+                        .map_err(|e| e.to_string())?,
+                    Err(FilterError::NeedsTshark(field)) => {
+                        let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                        if !bridge.is_available() {
+                            return Err(format!(
+                                "字段 `{field}` 需要本机 tshark 支持，但{}",
+                                bridge.summary_line()
+                            ));
+                        }
+                        let idxs: Vec<u32> = bridge
+                            .filter_frame_numbers(&file, expr)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .filter_map(|f| f.checked_sub(1))
+                            .filter(|&idx| (idx as usize) < index.packets.len())
+                            .collect();
+                        export_subpcap_by_indices(&index, &file, &idxs, &out, limit, None)
+                            .map_err(|e| e.to_string())?
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                let all: Vec<u32> = (0..index.packets.len() as u32).collect();
+                export_subpcap_by_indices(&index, &file, &all, &out, limit, None)
+                    .map_err(|e| e.to_string())?
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "已导出子抓包：{}（格式={:?}，写入 {} 包，跳过 {} 包{}）",
+                    futilewire_core::sanitize_terminal_inline(
+                        &report.output_path.display().to_string()
+                    ),
+                    report.source_format,
+                    report.written_packets,
+                    report.skipped_packets,
+                    if report.dsb_omitted {
+                        "，已剔除 DSB 密钥块"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+        Commands::Evidence {
+            file,
+            out,
+            filter,
+            redact,
+            json,
+        } => {
+            if futilewire_core::extract::try_is_inside_capture_tree(&file, &out)
+                .map_err(|e| format!("无法校验输出目录边界（安全拒绝）：{e}"))?
+            {
+                return Err(
+                    "证据包目录不能位于原抓包文件所在目录或其子目录内（禁止向抓包目录树写入文件）"
+                        .to_string(),
+                );
+            }
+            let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
+                .map_err(|e| e.to_string())?;
+            let diagnostics: Vec<String> = Vec::new();
+            let matched_packets = if let Some(ref expr) = filter {
+                match filter_packets(&index, expr) {
+                    Ok(idxs) => Some(idxs.len()),
+                    Err(FilterError::NeedsTshark(field)) => {
+                        let bridge = TsharkBridge::detect(custom_tshark.as_deref());
+                        if !bridge.is_available() {
+                            return Err(format!(
+                                "字段 `{field}` 需要本机 tshark 支持，但{}",
+                                bridge.summary_line()
+                            ));
+                        }
+                        let matched_count = bridge
+                            .filter_frame_numbers(&file, expr)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .filter(|&frame| frame != 0 && frame <= index.packets.len() as u32)
+                            .count();
+                        Some(matched_count)
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                None
+            };
+            if filter.is_some() {
+                eprintln!(
+                    "[提示] --filter 仅在证据包元数据中记录 matched_packets 计数，不会过滤派生的告警、攻击线与摘要。"
+                );
+            }
+            let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
+            let artifacts = extract_artifacts(&index, &txns, 32 * 1024 * 1024);
+            let clues = find_default_clues(&index, &txns, 300);
+            let web_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                audit_http_transactions(&txns, 500)
+            };
+            let webshell_findings = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_webshells(&txns, &WebshellKeyConfig::default())
+            };
+            let tunnel_findings = analyze_proxy_tunnels(&index, &txns);
+            let sql_blinds = if txns.is_empty() {
+                Vec::new()
+            } else {
+                analyze_sql_blind(&index, &txns)
+            };
+            let dns_coverts = analyze_dns_covert(&index);
+            let icmp_coverts = analyze_icmp_covert(&index);
+            let intel = analyze_intel(
+                &index,
+                &txns,
+                &web_findings,
+                &webshell_findings,
+                &tunnel_findings,
+                &sql_blinds,
+                &dns_coverts,
+                &icmp_coverts,
+            );
+            let tls_summary = analyze_tls_summary(&index);
+            let storyline = build_storyline(
+                file.display().to_string(),
+                &index,
+                &intel,
+                &web_findings,
+                &webshell_findings,
+                &tunnel_findings,
+                &sql_blinds,
+                &dns_coverts,
+                &icmp_coverts,
+                &artifacts,
+                &clues,
+            );
+            let input = EvidenceInput {
+                capture_path: &file,
+                index: &index,
+                filter_expr: filter.as_deref(),
+                matched_packets,
+                storyline: &storyline,
+                intel: &intel,
+                web_findings: &web_findings,
+                webshell_findings: &webshell_findings,
+                tunnel_findings: &tunnel_findings,
+                artifacts: &artifacts,
+                tls_summary: &tls_summary,
+                diagnostics: &diagnostics,
+            };
+            let opts = EvidenceBundleOptions {
+                redact,
+                ..EvidenceBundleOptions::default()
+            };
+            let report = export_evidence_bundle(&input, &out, &opts).map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "已生成离线证据包：{}（{} 个文件，脱敏={}，替换 {} 处）",
+                    futilewire_core::sanitize_terminal_inline(
+                        &report.out_dir.display().to_string()
+                    ),
+                    report.files.len(),
+                    report.redacted,
+                    report.redaction_count
+                );
+                for f in &report.files {
+                    println!("  - {}", futilewire_core::sanitize_terminal_inline(f));
                 }
             }
         }

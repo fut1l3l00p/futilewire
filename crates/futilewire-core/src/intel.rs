@@ -405,6 +405,16 @@ impl StorylineStage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackMapping {
+    pub tactic: String,
+    pub tactic_id: String,
+    pub technique_id: String,
+    pub technique_name: String,
+    pub confidence: String,
+    pub evidence: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StorylineEvent {
     pub id: usize,
@@ -418,6 +428,8 @@ pub struct StorylineEvent {
     pub frame_number: Option<u32>,
     pub ts_rel_ms: Option<i64>,
     pub source_module: String,
+    #[serde(default)]
+    pub attack_mappings: Vec<AttackMapping>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1611,6 +1623,11 @@ pub fn build_storyline(
     };
 
     for sc in &intel.scans {
+        let conf = if sc.distinct_count >= 30 {
+            "高"
+        } else {
+            "中"
+        };
         events.push(StorylineEvent {
             id: 0,
             stage: StorylineStage::Recon,
@@ -1626,6 +1643,17 @@ pub fn build_storyline(
             frame_number: Some(sc.first_frame),
             ts_rel_ms: ts_for_frame(Some(sc.first_frame)),
             source_module: "intel.scan".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "发现 (Discovery)".to_string(),
+                tactic_id: "TA0007".to_string(),
+                technique_id: "T1046".to_string(),
+                technique_name: "网络服务发现".to_string(),
+                confidence: conf.to_string(),
+                evidence: format!(
+                    "{} -> {}（{} 个目标/端口）",
+                    sc.kind, sc.target, sc.distinct_count
+                ),
+            }],
         });
     }
 
@@ -1637,6 +1665,44 @@ pub fn build_storyline(
             WebVulnCategory::FileUpload => StorylineStage::Persistence,
             WebVulnCategory::InfoLeak => StorylineStage::Clue,
             _ => StorylineStage::InitialAccess,
+        };
+        let conf = match wf.severity {
+            Severity::Critical | Severity::High => "高",
+            Severity::Medium => "中",
+            Severity::Low => "低",
+        };
+        let attack_mappings = match wf.category {
+            WebVulnCategory::Sqli
+            | WebVulnCategory::Rce
+            | WebVulnCategory::Ssti
+            | WebVulnCategory::Xxe
+            | WebVulnCategory::Ssrf
+            | WebVulnCategory::Lfi
+            | WebVulnCategory::Deserialization
+            | WebVulnCategory::Xss => vec![AttackMapping {
+                tactic: "初始访问 (Initial Access)".to_string(),
+                tactic_id: "TA0001".to_string(),
+                technique_id: "T1190".to_string(),
+                technique_name: "利用面向公众的应用".to_string(),
+                confidence: conf.to_string(),
+                evidence: format!("{} | {}", wf.category.label(), wf.rule),
+            }],
+            WebVulnCategory::FileUpload => vec![AttackMapping {
+                tactic: "持久化 (Persistence)".to_string(),
+                tactic_id: "TA0003".to_string(),
+                technique_id: "T1505.003".to_string(),
+                technique_name: "Web Shell".to_string(),
+                confidence: conf.to_string(),
+                evidence: format!("{} | {}", wf.category.label(), wf.rule),
+            }],
+            WebVulnCategory::InfoLeak => vec![AttackMapping {
+                tactic: "凭证访问 (Credential Access)".to_string(),
+                tactic_id: "TA0006".to_string(),
+                technique_id: "T1552".to_string(),
+                technique_name: "未保护的凭证与敏感信息".to_string(),
+                confidence: conf.to_string(),
+                evidence: format!("{} | {}", wf.category.label(), wf.rule),
+            }],
         };
         let (src, dst) = stream_ips
             .get(&wf.stream_id)
@@ -1656,6 +1722,7 @@ pub fn build_storyline(
             frame_number: frame_1b,
             ts_rel_ms: ts_for_frame(frame_1b),
             source_module: "web_audit".to_string(),
+            attack_mappings,
         });
     }
 
@@ -1696,6 +1763,14 @@ pub fn build_storyline(
             frame_number: ws.frame_number,
             ts_rel_ms: ts_for_frame(ws.frame_number),
             source_module: "webshell".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "持久化 (Persistence)".to_string(),
+                tactic_id: "TA0003".to_string(),
+                technique_id: "T1505.003".to_string(),
+                technique_name: "Web Shell".to_string(),
+                confidence: ws.confidence.label().to_string(),
+                evidence: format!("{} ({})", ws.variant, ws.cipher),
+            }],
         });
     }
 
@@ -1710,6 +1785,15 @@ pub fn build_storyline(
             .cloned()
             .map(|(a, b)| (Some(a), Some(b)))
             .unwrap_or((None, None));
+        let (tech_id, tech_name) = match tn.kind {
+            crate::webshell::TunnelKind::Suo5
+            | crate::webshell::TunnelKind::ReGeorg
+            | crate::webshell::TunnelKind::CobaltStrike => ("T1071.001", "应用层协议：Web 协议"),
+            crate::webshell::TunnelKind::Socks4
+            | crate::webshell::TunnelKind::Socks5
+            | crate::webshell::TunnelKind::Frp
+            | crate::webshell::TunnelKind::Chisel => ("T1572", "协议隧道"),
+        };
         events.push(StorylineEvent {
             id: 0,
             stage: StorylineStage::C2,
@@ -1722,10 +1806,33 @@ pub fn build_storyline(
             frame_number: tn.frame_number,
             ts_rel_ms: ts_for_frame(tn.frame_number),
             source_module: "tunnel".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "命令与控制 (Command and Control)".to_string(),
+                tactic_id: "TA0011".to_string(),
+                technique_id: tech_id.to_string(),
+                technique_name: tech_name.to_string(),
+                confidence: tn.confidence.label().to_string(),
+                evidence: format!("{} ({})", tn.kind.label(), tn.endpoint),
+            }],
         });
     }
 
     for bc in &intel.beacons {
+        let (tech_id, tech_name) = if bc.dst_port == 53 {
+            ("T1071.004", "应用层协议：DNS")
+        } else if matches!(
+            bc.dst_port,
+            80 | 443 | 8000 | 8008 | 8080 | 8081 | 8443 | 8888 | 9000 | 9443
+        ) {
+            ("T1071.001", "应用层协议：Web 协议")
+        } else {
+            ("T1071", "应用层协议")
+        };
+        let conf = match bc.severity {
+            Severity::Critical | Severity::High => "高",
+            Severity::Medium => "中",
+            Severity::Low => "低",
+        };
         events.push(StorylineEvent {
             id: 0,
             stage: StorylineStage::C2,
@@ -1749,6 +1856,19 @@ pub fn build_storyline(
             frame_number: Some(bc.first_frame),
             ts_rel_ms: ts_for_frame(Some(bc.first_frame)),
             source_module: "intel.beacon".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "命令与控制 (Command and Control)".to_string(),
+                tactic_id: "TA0011".to_string(),
+                technique_id: tech_id.to_string(),
+                technique_name: tech_name.to_string(),
+                confidence: conf.to_string(),
+                evidence: format!(
+                    "周期心跳 {:.1}s（抖动 {:.2}，样本 {}）",
+                    bc.median_interval_ms / 1000.0,
+                    bc.jitter_ratio,
+                    bc.sample_count
+                ),
+            }],
         });
     }
 
@@ -1778,6 +1898,14 @@ pub fn build_storyline(
             frame_number: first_frame,
             ts_rel_ms: ts_for_frame(first_frame),
             source_module: "ctf.sqli".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "初始访问 (Initial Access)".to_string(),
+                tactic_id: "TA0001".to_string(),
+                technique_id: "T1190".to_string(),
+                technique_name: "利用面向公众的应用".to_string(),
+                confidence: "高".to_string(),
+                evidence: format!("SQL 盲注还原（{} 字符）", sb.positions.len()),
+            }],
         });
     }
 
@@ -1794,6 +1922,17 @@ pub fn build_storyline(
             frame_number: dc.first_frame,
             ts_rel_ms: ts_for_frame(dc.first_frame),
             source_module: "ctf.dns".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "数据外泄 (Exfiltration)".to_string(),
+                tactic_id: "TA0010".to_string(),
+                technique_id: "T1048".to_string(),
+                technique_name: "通过替代协议外泄".to_string(),
+                confidence: "高".to_string(),
+                evidence: format!(
+                    "DNS 隐蔽信道：{}（{} 查询）",
+                    dc.base_domain, dc.query_count
+                ),
+            }],
         });
     }
 
@@ -1822,6 +1961,14 @@ pub fn build_storyline(
             frame_number: ic.first_frame,
             ts_rel_ms: ts_for_frame(ic.first_frame),
             source_module: "ctf.icmp".to_string(),
+            attack_mappings: vec![AttackMapping {
+                tactic: "数据外泄 (Exfiltration)".to_string(),
+                tactic_id: "TA0010".to_string(),
+                technique_id: "T1048".to_string(),
+                technique_name: "通过替代协议外泄".to_string(),
+                confidence: "高".to_string(),
+                evidence: format!("ICMP 隐蔽信道：{}（{} 包）", ic.mode, ic.packet_count),
+            }],
         });
     }
 
@@ -1864,6 +2011,7 @@ pub fn build_storyline(
             frame_number: first_frame,
             ts_rel_ms: ts_for_frame(first_frame),
             source_module: "extract".to_string(),
+            attack_mappings: Vec::new(),
         });
     }
 
@@ -1873,6 +2021,17 @@ pub fn build_storyline(
         let sev = match cl.kind {
             ClueKind::Flag | ClueKind::Credential => Severity::High,
             _ => Severity::Medium,
+        };
+        let attack_mappings = match cl.kind {
+            ClueKind::Flag | ClueKind::Credential => vec![AttackMapping {
+                tactic: "凭证访问 (Credential Access)".to_string(),
+                tactic_id: "TA0006".to_string(),
+                technique_id: "T1552".to_string(),
+                technique_name: "未保护的凭证与敏感信息".to_string(),
+                confidence: "中".to_string(),
+                evidence: format!("{:?} ({})", cl.kind, cl.source),
+            }],
+            _ => Vec::new(),
         };
         events.push(StorylineEvent {
             id: 0,
@@ -1886,6 +2045,7 @@ pub fn build_storyline(
             frame_number: cl.frame_number,
             ts_rel_ms: ts_for_frame(cl.frame_number),
             source_module: "search".to_string(),
+            attack_mappings,
         });
     }
 
@@ -2071,11 +2231,22 @@ pub fn render_storyline_markdown(report: &StorylineReport) -> String {
                 (None, Some(s)) => format!("流 #{s}"),
                 (None, None) => "-".to_string(),
             };
+            let attack_tag = if ev.attack_mappings.is_empty() {
+                String::new()
+            } else {
+                let tags: Vec<String> = ev
+                    .attack_mappings
+                    .iter()
+                    .map(|m| format!("{}/{}", m.tactic_id, m.technique_id))
+                    .collect();
+                format!(" `[ATT&CK: {}]`", tags.join(", "))
+            };
             out.push_str(&format!(
-                "- **#{} [{} | {}]** {}（{}，来源 `{}`）\n  - {}\n",
+                "- **#{} [{} | {}]**{} {}（{}，来源 `{}`）\n  - {}\n",
                 ev.id,
                 ev.stage.label(),
                 ev.severity.label(),
+                attack_tag,
                 md_escape_cell(&ev.title),
                 loc,
                 ev.source_module,
@@ -3521,5 +3692,163 @@ mod tests {
         let rep = analyze_intel_with_limits(&idx, &[], &[], &[], &[], &[], &[], &[], None, &limits);
         assert!(rep.sni_truncated);
         assert_eq!(rep.total_rare_snis, 3);
+    }
+
+    #[test]
+    fn storyline_attaches_attack_mappings_for_real_detections() {
+        let idx = mk_empty_index(
+            vec![PacketRecord {
+                file_offset: 0,
+                ts_rel_us: 1_000_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: 0,
+                proto_flags: proto::IPV4 | proto::TCP | proto::HTTP,
+                link_type: 1,
+            }],
+            vec![StreamSummary {
+                id: 0,
+                proto_stream_ord: 0,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 0, 0, 1),
+                dst_ip: mk_ip(10, 0, 0, 2),
+                src_port: 50000,
+                dst_port: 80,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 100,
+                first_pkt: 0,
+                last_pkt: 0,
+                truncated: false,
+                app_proto: Some("HTTP".to_string()),
+            }],
+        );
+        let intel = IntelReport {
+            scans: vec![ScanFinding {
+                src_ip: "10.0.0.1".to_string(),
+                kind: "垂直端口扫描".to_string(),
+                target: "10.0.0.2".to_string(),
+                distinct_count: 35,
+                sample_stream_id: 0,
+                first_frame: 1,
+                severity: Severity::High,
+            }],
+            beacons: vec![BeaconCandidate {
+                src_ip: "10.0.0.1".to_string(),
+                dst_ip: "198.51.100.5".to_string(),
+                dst_port: 443,
+                proto: "Tcp".to_string(),
+                sample_count: 6,
+                span_ms: 60_000,
+                median_interval_ms: 10_000.0,
+                mean_interval_ms: 10_000.0,
+                madm_ms: 100.0,
+                jitter_ratio: 0.01,
+                size_cv: 0.05,
+                bucket: BeaconBucket::Medium,
+                score: 0.9,
+                severity: Severity::High,
+                source: "stream".to_string(),
+                sample_stream_id: 0,
+                first_frame: 1,
+                note: None,
+                pulses: Vec::new(),
+            }],
+            ..IntelReport::default()
+        };
+        let web = vec![WebFinding {
+            stream_id: 0,
+            frame_number: Some(1),
+            method: "GET".to_string(),
+            path: "/item?id=1 UNION SELECT 1".to_string(),
+            status: Some(200),
+            location: "query".to_string(),
+            category: WebVulnCategory::Sqli,
+            severity: Severity::High,
+            rule: "SQLi UNION SELECT".to_string(),
+            raw_excerpt: String::new(),
+            decoded_excerpt: String::new(),
+            decode_chain: Vec::new(),
+        }];
+        let ws = vec![WebshellFinding {
+            stream_id: 0,
+            frame_number: Some(1),
+            host: "10.0.0.2".to_string(),
+            method: "POST".to_string(),
+            path: "/s.php".to_string(),
+            status: Some(200),
+            family: WebshellFamily::Behinder,
+            variant: "Behinder v3".to_string(),
+            confidence: WebshellConfidence::High,
+            cipher: "AES-128-ECB".to_string(),
+            matched_key: None,
+            indicators: Vec::new(),
+            request_preview: String::new(),
+            response_preview: String::new(),
+            decrypted_request: None,
+            decrypted_response: None,
+            entropy_req: 7.5,
+            entropy_resp: 7.1,
+            truncated: false,
+        }];
+        let tunnels = vec![TunnelFinding {
+            stream_id: 0,
+            frame_number: Some(1),
+            endpoint: "10.0.0.1:50000 -> 10.0.0.2:80".to_string(),
+            kind: crate::webshell::TunnelKind::Suo5,
+            confidence: WebshellConfidence::High,
+            indicators: vec!["suo5 marker".to_string()],
+            sample_preview: String::new(),
+        }];
+        let dns = vec![DnsCovertChannel {
+            base_domain: "exfil.example.test".to_string(),
+            query_count: 5,
+            unique_labels: 5,
+            avg_entropy: 3.5,
+            encoding_guess: "hex".to_string(),
+            raw_concat: "666c6167".to_string(),
+            decoded_preview: "flag".to_string(),
+            detected_mime: None,
+            first_frame: Some(1),
+            alt_candidates: Vec::new(),
+            payload_truncated: false,
+            raw_bytes: b"flag".to_vec(),
+        }];
+        let sl = build_storyline(
+            "attack.pcap".to_string(),
+            &idx,
+            &intel,
+            &web,
+            &ws,
+            &tunnels,
+            &[],
+            &dns,
+            &[],
+            &[],
+            &[],
+        );
+        let has_tech = |tid: &str| {
+            sl.events
+                .iter()
+                .any(|e| e.attack_mappings.iter().any(|m| m.technique_id == tid))
+        };
+        assert!(has_tech("T1046"), "missing T1046 for scan");
+        assert!(has_tech("T1190"), "missing T1190 for SQLi");
+        assert!(has_tech("T1505.003"), "missing T1505.003 for webshell");
+        assert!(has_tech("T1071.001"), "missing T1071.001 for beacon/tunnel");
+        assert!(has_tech("T1048"), "missing T1048 for DNS covert");
+
+        let md = render_storyline_markdown(&sl);
+        assert!(md.contains("TA0007/T1046"));
+        assert!(md.contains("TA0001/T1190"));
+        assert!(md.contains("TA0003/T1505.003"));
+        assert!(md.contains("TA0011/T1071.001"));
+        assert!(md.contains("TA0010/T1048"));
+
+        // Backward compatibility: older JSON without `attack_mappings` still deserializes.
+        let mut val = serde_json::to_value(&sl.events[0]).unwrap();
+        val.as_object_mut().unwrap().remove("attack_mappings");
+        let parsed: StorylineEvent = serde_json::from_value(val).unwrap();
+        assert!(parsed.attack_mappings.is_empty());
     }
 }
