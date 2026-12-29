@@ -51,17 +51,15 @@ static HANDOFF_TMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 // ---------------------------------------------------------------------------
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn validate_existing_ancestors_are_real_dirs(dir: &Path) -> Result<(), CoreError> {
@@ -102,6 +100,7 @@ fn set_file_handle_readonly(file: &File) -> Result<(), CoreError> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
     let link_meta = std::fs::symlink_metadata(path)?;
     if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
@@ -111,7 +110,6 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
         )));
     }
     let mut opts = OpenOptions::new();
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -120,10 +118,6 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
         opts.access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    #[cfg(not(windows))]
-    {
-        opts.read(true);
-    }
     let file = opts.open(path)?;
     let file_meta = file.metadata()?;
     if is_symlink_or_reparse(&file_meta) || !file_meta.file_type().is_file() {
@@ -131,16 +125,6 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
             "安全拒绝：目标打开后不是普通非符号链接文件：{}",
             path.display()
         )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：目标文件在设只读期间发生替换：{}",
-                path.display()
-            )));
-        }
     }
     set_file_handle_readonly(&file)
 }
@@ -287,6 +271,7 @@ fn safe_artifact_ext(detected_ext: &str) -> String {
 fn read_quarantined_bytes_bounded(
     quarantine_dir: &Path,
     expected_sha256: &str,
+    safe_ext: &str,
 ) -> Result<Option<Vec<u8>>, CoreError> {
     if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
@@ -304,48 +289,57 @@ fn read_quarantined_bytes_bounded(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     }
-    let candidate = quarantine_dir.join(format!("{}.bin", expected_sha256.to_ascii_lowercase()));
-    let link_meta = match std::fs::symlink_metadata(&candidate) {
-        Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-        return Ok(None);
+    let sha_low = expected_sha256.to_ascii_lowercase();
+    let ext = if safe_ext.is_empty() { "bin" } else { safe_ext };
+    let mut candidate_names = vec![format!("{sha_low}.{ext}")];
+    if ext != "bin" {
+        candidate_names.push(format!("{sha_low}.bin"));
     }
-    if link_meta.len() > MAX_HANDOFF_ARTIFACT_BYTES as u64 {
-        return Ok(None);
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(&candidate)?;
-    let file_meta = file.metadata()?;
-    if is_symlink_or_reparse(&file_meta) || !file_meta.file_type().is_file() {
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+    for name in candidate_names {
+        let candidate = quarantine_dir.join(name);
+        let link_meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
             return Ok(None);
         }
+        if link_meta.len() > MAX_HANDOFF_ARTIFACT_BYTES as u64 {
+            return Ok(None);
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(0x0020_0000);
+        }
+        let file = opts.open(&candidate)?;
+        let file_meta = file.metadata()?;
+        if is_symlink_or_reparse(&file_meta) || !file_meta.file_type().is_file() {
+            return Ok(None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
+                return Ok(None);
+            }
+        }
+        let mut buf = Vec::new();
+        file.take(MAX_HANDOFF_ARTIFACT_BYTES as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_HANDOFF_ARTIFACT_BYTES {
+            return Ok(None);
+        }
+        let actual = hex::encode(Sha256::digest(&buf));
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Ok(None);
+        }
+        return Ok(Some(buf));
     }
-    let mut buf = Vec::new();
-    file.take(MAX_HANDOFF_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_HANDOFF_ARTIFACT_BYTES {
-        return Ok(None);
-    }
-    let actual = hex::encode(Sha256::digest(&buf));
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Ok(None);
-    }
-    Ok(Some(buf))
+    Ok(None)
 }
 
 fn stream_sha256_file_readonly(
@@ -612,6 +606,7 @@ pub fn export_handoff_bundle_cancellable(
             return Err(CoreError::Malformed("已取消交接包导出".to_string()));
         }
         let sha_low = art.sha256.to_ascii_lowercase();
+        let mut manifest_sha = sha_low.clone();
         let ioc_matched = !sha_low.is_empty() && ioc_matched_shas.contains(&sha_low);
         let safe_ext = safe_artifact_ext(&art.detected_ext);
 
@@ -622,7 +617,7 @@ pub fn export_handoff_bundle_cancellable(
                 None
             }
         } else if let Some(qdir) = input.quarantine_dir {
-            read_quarantined_bytes_bounded(qdir, &sha_low)?
+            read_quarantined_bytes_bounded(qdir, &sha_low, &safe_ext)?
         } else {
             None
         };
@@ -640,6 +635,7 @@ pub fn export_handoff_bundle_cancellable(
                     String::new()
                 }
             } else {
+                manifest_sha = actual_sha.clone();
                 actual_sha
             };
             if !valid_sha.is_empty() {
@@ -687,7 +683,7 @@ pub fn export_handoff_bundle_cancellable(
             source: format!("{:?}", art.source),
             detected_mime: art.detected_mime.clone(),
             size: art.size,
-            sha256: sha_low,
+            sha256: manifest_sha,
             md5: art.md5.to_ascii_lowercase(),
             risks: art.risks.iter().map(|r| format!("{r:?}")).collect(),
             truncated: art.truncated,
@@ -1426,6 +1422,156 @@ mod tests {
 
         clear_readonly_for_cleanup(&out_dir.join("artifacts").join(format!("{sha}.txt")));
         clear_readonly_for_cleanup(&out_dir.join("storyline.md"));
+        clear_readonly_for_cleanup(&rep.manifest_path);
+        clear_readonly_for_cleanup(&rep.sha256sums_path);
+        let _ = std::fs::remove_dir_all(&cap_dir);
+        let _ = std::fs::remove_dir_all(&out_parent);
+    }
+
+    fn mk_test_artifact(
+        id: usize,
+        payload: &[u8],
+        detected_ext: &str,
+        sha256: String,
+        content_retained: bool,
+    ) -> ExtractedArtifact {
+        ExtractedArtifact {
+            id,
+            parent_id: None,
+            stream_id: 0,
+            source: ArtifactSource::HttpResponse,
+            filename: format!("art{id}.{detected_ext}"),
+            declared_mime: "application/octet-stream".to_string(),
+            detected_mime: "application/octet-stream".to_string(),
+            detected_ext: detected_ext.to_string(),
+            size: payload.len(),
+            sha256,
+            md5: hex::encode(md5::Md5::digest(payload)),
+            entropy: 1.0,
+            risks: Vec::new(),
+            notes: Vec::new(),
+            tail_offset: None,
+            truncated: false,
+            content_retained,
+            data: if content_retained {
+                payload.to_vec()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[test]
+    fn quarantine_read_uses_safe_extension_falls_back_to_bin_and_verifies_sha() {
+        let qdir = mk_tmp("qread");
+        let data = b"quarantined-artifact-bytes";
+        let sha = hex::encode(Sha256::digest(data));
+
+        // Preferred safe extension is found directly.
+        std::fs::write(qdir.join(format!("{sha}.txt")), data).unwrap();
+        assert_eq!(
+            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
+            Some(data.to_vec())
+        );
+
+        // Missing safe-extension file falls back to legacy `.bin`.
+        std::fs::remove_file(qdir.join(format!("{sha}.txt"))).unwrap();
+        std::fs::write(qdir.join(format!("{sha}.bin")), data).unwrap();
+        assert_eq!(
+            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
+            Some(data.to_vec())
+        );
+
+        // Content whose SHA-256 does not match expected is rejected.
+        std::fs::remove_file(qdir.join(format!("{sha}.bin"))).unwrap();
+        std::fs::write(qdir.join(format!("{sha}.txt")), b"tampered").unwrap();
+        assert_eq!(
+            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
+            None
+        );
+
+        // Invalid expected digest length is rejected.
+        assert_eq!(
+            read_quarantined_bytes_bounded(&qdir, "not-a-sha", "txt").unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&qdir);
+    }
+
+    #[test]
+    fn quarantine_export_finds_safe_extension_file() {
+        let cap_dir = mk_tmp("qexp_cap");
+        let cap_file = cap_dir.join("sample.pcap");
+        std::fs::write(&cap_file, b"pcap").unwrap();
+        let out_parent = mk_tmp("qexp_out");
+        let out_dir = out_parent.join("bundle");
+        let qdir = mk_tmp("qexp_q");
+
+        let payload = b"quarantined-text-payload";
+        let sha = hex::encode(Sha256::digest(payload));
+        std::fs::write(qdir.join(format!("{sha}.txt")), payload).unwrap();
+        let art = mk_test_artifact(0, payload, "txt", sha.clone(), false);
+        let index = mk_dummy_index(cap_file.clone());
+        let input = HandoffInput {
+            capture_path: &cap_file,
+            index: &index,
+            artifacts: &[art],
+            storyline: None,
+            ioc_report: None,
+            quarantine_dir: Some(&qdir),
+            redact: false,
+            generated_at: Some("2026-01-01T00:00:00Z".to_string()),
+        };
+        let rep = export_handoff_bundle_cancellable(&input, &out_dir, None).expect("export ok");
+        assert_eq!(rep.exported_artifacts, 1);
+        let art_path = out_dir.join("artifacts").join(format!("{sha}.txt"));
+        assert!(art_path.is_file());
+        assert_eq!(std::fs::read(&art_path).unwrap(), payload);
+        clear_readonly_for_cleanup(&art_path);
+        clear_readonly_for_cleanup(&rep.manifest_path);
+        clear_readonly_for_cleanup(&rep.sha256sums_path);
+        let _ = std::fs::remove_dir_all(&cap_dir);
+        let _ = std::fs::remove_dir_all(&out_parent);
+        let _ = std::fs::remove_dir_all(&qdir);
+    }
+
+    #[test]
+    fn manifest_records_actual_sha_when_artifact_sha_missing_or_invalid() {
+        let cap_dir = mk_tmp("actual_sha_cap");
+        let cap_file = cap_dir.join("sample.pcap");
+        std::fs::write(&cap_file, b"pcap").unwrap();
+        let out_parent = mk_tmp("actual_sha_out");
+        let out_dir = out_parent.join("bundle");
+
+        let payload = b"payload-with-missing-sha";
+        let actual = hex::encode(Sha256::digest(payload));
+        let art = mk_test_artifact(0, payload, "txt", "not-a-valid-sha".to_string(), true);
+        let index = mk_dummy_index(cap_file.clone());
+        let input = HandoffInput {
+            capture_path: &cap_file,
+            index: &index,
+            artifacts: &[art],
+            storyline: None,
+            ioc_report: None,
+            quarantine_dir: None,
+            redact: false,
+            generated_at: Some("2026-01-01T00:00:00Z".to_string()),
+        };
+        let rep = export_handoff_bundle_cancellable(&input, &out_dir, None).expect("export ok");
+        assert_eq!(rep.exported_artifacts, 1);
+        let manifest: HandoffManifest =
+            serde_json::from_slice(&std::fs::read(&rep.manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.artifacts.len(), 1);
+        assert_eq!(manifest.artifacts[0].sha256, actual);
+        assert_eq!(
+            manifest.artifacts[0].safe_rel_path,
+            Some(format!("artifacts/{actual}.txt"))
+        );
+        let sums = std::fs::read_to_string(&rep.sha256sums_path).unwrap();
+        assert!(sums.contains(&format!("{actual}  artifacts/{actual}.txt")));
+        let art_path = out_dir.join("artifacts").join(format!("{actual}.txt"));
+        assert!(art_path.is_file());
+        clear_readonly_for_cleanup(&art_path);
         clear_readonly_for_cleanup(&rep.manifest_path);
         clear_readonly_for_cleanup(&rep.sha256sums_path);
         let _ = std::fs::remove_dir_all(&cap_dir);

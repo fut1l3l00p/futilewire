@@ -15,23 +15,24 @@ use futilewire_core::{
     AuthLateralReport, BtReport, CaptureIndex, ClueHit, CorrelationGraph, DecodeResult,
     DnsCovertChannel, DnsDeepReport, EvidenceBundleOptions, EvidenceBundleReport, EvidenceInput,
     ExtractedArtifact, FilterError, GraphBuildInput, HttpPathNode, HttpTransaction,
-    IcmpCovertResult, IndexProgress, IntelReport, LanAnomalyReport, MailReport, NO_STREAM,
-    PacketDetail, ReassemblyConfig, Severity, SqlBlindResult, StorylineReport, StreamPayload,
-    SubPcapExportReport, TimeWindow, TimelineHistogram, TlsSummary, TunnelFinding, UsbHidResult,
-    WebFinding, WebshellConfidence, WebshellFinding, WebshellKeyConfig, WifiReport, WsReport,
-    analyze_auth_lateral, analyze_bluetooth_cancellable, analyze_dns_covert_cancellable,
-    analyze_dns_deep_cancellable, analyze_icmp_covert_cancellable, analyze_intel_cancellable,
+    IcmpCovertResult, IcsReport, IndexProgress, IntelReport, IovReport, LanAnomalyReport,
+    MailReport, NO_STREAM, PacketDetail, ReassemblyConfig, Severity, SqlBlindResult,
+    StorylineReport, StreamPayload, SubPcapExportReport, TimeWindow, TimelineHistogram, TlsSummary,
+    TunnelFinding, UsbHidResult, WebFinding, WebshellConfidence, WebshellFinding,
+    WebshellKeyConfig, WifiReport, WsReport, analyze_auth_lateral, analyze_bluetooth_cancellable,
+    analyze_dns_covert_cancellable, analyze_dns_deep_cancellable, analyze_icmp_covert_cancellable,
+    analyze_ics_cancellable, analyze_intel_cancellable, analyze_iov_cancellable,
     analyze_lan_anomalies, analyze_mail_cancellable, analyze_proxy_tunnels_cancellable,
     analyze_sql_blind_cancellable, analyze_tls_summary_cancellable, analyze_usb_hid_cancellable,
     analyze_webshells_cancellable, analyze_webshells_with_extra_keys,
     analyze_websocket_cancellable, analyze_wifi_cancellable, audit_http_transactions_cancellable,
     auto_decode_cancellable, build_correlation_graph, build_http_path_tree, build_storyline,
     build_timeline_histogram, decode_stream_segments_cancellable, default_quarantine_dir,
-    export_evidence_bundle, export_subpcap_by_indices, extend_storyline_with_m4,
-    extract_candidate_keys_from_artifacts, filter_packets, find_default_clues_cancellable,
-    index_capture_cancellable, load_noise_whitelist_file, load_webshell_key_file, proto,
-    render_storyline_markdown, run_decode_chain_cancellable, search_clues_cancellable,
-    write_quarantined_artifact,
+    export_evidence_bundle, export_subpcap_by_indices, extend_storyline_with_ics_iov,
+    extend_storyline_with_m4, extract_candidate_keys_from_artifacts,
+    find_default_clues_cancellable, index_capture_cancellable, load_dbc_file,
+    load_noise_whitelist_file, load_webshell_key_file, proto, render_storyline_markdown,
+    run_decode_chain_cancellable, search_clues_cancellable, write_quarantined_artifact,
 };
 #[cfg(feature = "yara")]
 use futilewire_core::{
@@ -48,6 +49,7 @@ use crate::fonts::LoadedFonts;
 use crate::graph_ui::GraphUiState;
 use crate::hex::show_hex_view;
 use crate::icons::{IconKind, paint_brand_mark, paint_icon};
+use crate::ics_iov_ui::{IcsIovAction, IcsIovUiState, show_ics_iov_view};
 use crate::intel_ui::{IntelAction, IntelUiState, show_intel_view, show_storyline_view};
 use crate::lateral_ui::{LateralAction, LateralUiState, show_lateral_view};
 use crate::overview::{
@@ -76,6 +78,7 @@ enum ActiveTab {
     Tls,
     Lateral,
     Wireless,
+    IcsIov,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +182,15 @@ pub(crate) fn cleanup_session_quarantine_files(
             skipped += 1;
             continue;
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if link_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                skipped += 1;
+                continue;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
@@ -205,14 +217,51 @@ pub(crate) fn cleanup_session_quarantine_files(
                     continue;
                 }
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+                const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+                if let Ok(f) = std::fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                    && let Ok(open_meta) = f.metadata()
+                    && open_meta.file_type().is_file()
+                    && open_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = f.set_permissions(perms);
+                } else {
+                    skipped += 1;
+                    continue;
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
             {
                 #[allow(clippy::permissions_set_readonly_false)]
                 perms.set_readonly(false);
                 let _ = std::fs::set_permissions(path, perms);
             }
         }
-        if std::fs::remove_file(path).is_ok() {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| {
+            let not_reparse = {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt as _;
+                    m.file_attributes() & 0x0400 == 0
+                }
+                #[cfg(not(windows))]
+                {
+                    true
+                }
+            };
+            !m.file_type().is_symlink() && m.file_type().is_file() && not_reparse
+        }) && std::fs::remove_file(path).is_ok()
+        {
             removed += 1;
         } else {
             skipped += 1;
@@ -294,6 +343,8 @@ enum WorkerEvent {
         capture_gen: u64,
         scan_gen: u64,
         clues_gen: u64,
+        dbc_gen: u64,
+        dbc_reload_outcome: Option<Result<(usize, usize), String>>,
         txns: Vec<HttpTransaction>,
         paths: Vec<HttpPathNode>,
         artifacts: Vec<ExtractedArtifact>,
@@ -309,6 +360,8 @@ enum WorkerEvent {
         storyline: Box<StorylineReport>,
         wifi: Box<WifiReport>,
         bt: Box<BtReport>,
+        ics: Box<IcsReport>,
+        iov: Box<IovReport>,
         tls_summary: Box<TlsSummary>,
         auth_lateral: Box<AuthLateralReport>,
         lan_anomaly: Box<LanAnomalyReport>,
@@ -334,6 +387,11 @@ enum WorkerEvent {
         capture_gen: u64,
         enrich_gen: u64,
         result: Result<BtEnrichOutcome, String>,
+    },
+    DbcRescanReady {
+        r#gen: u64,
+        dbc_path: Option<PathBuf>,
+        result: Result<IovReport, String>,
     },
     WorkbenchScanFailed {
         capture_gen: u64,
@@ -464,6 +522,7 @@ pub struct FutilewireApp {
     filter_engine: FilterEngine,
     filter_error: Option<String>,
     filter_running: bool,
+    filter_cancel: Option<Arc<AtomicBool>>,
     filter_matched_indices: Vec<u32>,
     visible_indices: Vec<u32>,
     time_window: Option<TimeWindow>,
@@ -514,6 +573,12 @@ pub struct FutilewireApp {
     lateral_ui: LateralUiState,
     lateral_enrich_gen: u64,
     wireless_ui: WirelessUiState,
+    ics_report: IcsReport,
+    iov_report: IovReport,
+    ics_iov_ui: IcsIovUiState,
+    dbc_load_gen: u64,
+    dbc_applied_gen: u64,
+    dbc_cancel: Option<Arc<AtomicBool>>,
     origin_capture_path: Option<PathBuf>,
     pending_origin_path: Option<PathBuf>,
     pending_decrypted_reopen: bool,
@@ -614,6 +679,7 @@ impl FutilewireApp {
             filter_engine: FilterEngine::None,
             filter_error: None,
             filter_running: false,
+            filter_cancel: None,
             filter_matched_indices: Vec::new(),
             visible_indices: Vec::new(),
             time_window: None,
@@ -654,6 +720,12 @@ impl FutilewireApp {
             lateral_ui: LateralUiState::default(),
             lateral_enrich_gen: 0,
             wireless_ui: WirelessUiState::default(),
+            ics_report: IcsReport::default(),
+            iov_report: IovReport::default(),
+            ics_iov_ui: IcsIovUiState::default(),
+            dbc_load_gen: 0,
+            dbc_applied_gen: 0,
+            dbc_cancel: None,
             origin_capture_path: None,
             pending_origin_path: None,
             pending_decrypted_reopen: false,
@@ -747,9 +819,42 @@ impl FutilewireApp {
             || self.lateral_ui.enriching
             || self.wireless_ui.decrypting
             || self.wireless_ui.enriching_bt
+            || self.ics_iov_ui.dbc_loading
             || self.subpcap_exporting
             || self.intel_ui.evidence_exporting
             || self.workbench_ui.yara_scanning
+            || self.workbench_ui.handoff_exporting
+            || self.ioc_cancel.is_some()
+    }
+
+    fn rebuild_full_storyline(&mut self) {
+        if let Some(ref cap) = self.capture {
+            let mut storyline = build_storyline(
+                cap.path.display().to_string(),
+                cap,
+                &self.intel_report,
+                &self.web_findings,
+                &self.webshell_findings,
+                &self.tunnel_findings,
+                &self.sql_blinds,
+                &self.dns_coverts,
+                &self.icmp_coverts,
+                &self.artifacts,
+                &self.clues,
+            );
+            extend_storyline_with_m4(
+                &mut storyline,
+                &self.auth_lateral_report,
+                &self.lan_anomaly_report,
+            );
+            extend_storyline_with_ics_iov(
+                &mut storyline,
+                cap,
+                Some(&self.ics_report),
+                Some(&self.iov_report),
+            );
+            self.storyline_report = Some(storyline);
+        }
     }
 
     fn show_close_confirm_dialog(&mut self, ctx: &egui::Context) {
@@ -902,6 +1007,14 @@ impl FutilewireApp {
         self.lateral_ui.enriching = false;
         self.wireless_ui.decrypting = false;
         self.wireless_ui.enriching_bt = false;
+        if let Some(flag) = self.filter_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(flag) = self.dbc_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.dbc_load_gen = self.dbc_load_gen.wrapping_add(1);
+        self.ics_iov_ui.dbc_loading = false;
     }
 
     fn spawn_workbench_scan(&mut self) {
@@ -910,6 +1023,8 @@ impl FutilewireApp {
         };
         let capture_gen = self.capture_gen;
         let clues_gen = self.clues_gen;
+        let dbc_gen = self.dbc_applied_gen;
+        let dbc_path_for_scan = self.ics_iov_ui.dbc_path.clone();
         if self.workbench_scanning_gen == Some(capture_gen) {
             return;
         }
@@ -1096,6 +1211,46 @@ impl FutilewireApp {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
+                let mut dbc_reload_outcome: Option<Result<(usize, usize), String>> = None;
+                let dbc_db = match dbc_path_for_scan.as_ref() {
+                    Some(path) => match load_dbc_file(path) {
+                        Ok(db) => {
+                            dbc_reload_outcome = Some(Ok((db.message_count, db.signal_count)));
+                            Some(db)
+                        }
+                        Err(e) => {
+                            let msg = format!("DBC 重载失败：{e}");
+                            dbc_reload_outcome = Some(Err(msg));
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let ics = match analyze_ics_cancellable(&cap, Some(&cancel)) {
+                    Ok(report) => report,
+                    Err(e) => {
+                        let mut report = IcsReport::default();
+                        report.notes.push(format!("工控分析失败：{e}"));
+                        report
+                    }
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut iov = match analyze_iov_cancellable(&cap, dbc_db.as_ref(), Some(&cancel)) {
+                    Ok(report) => report,
+                    Err(e) => {
+                        let mut report = IovReport::default();
+                        report.notes.push(format!("车联网分析失败：{e}"));
+                        report
+                    }
+                };
+                if let Some(Err(err)) = &dbc_reload_outcome {
+                    iov.notes.push(err.clone());
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
                 let mut storyline = build_storyline(
                     cap.path.display().to_string(),
                     &cap,
@@ -1110,6 +1265,7 @@ impl FutilewireApp {
                     &clues,
                 );
                 extend_storyline_with_m4(&mut storyline, &auth_lateral, &lan_anomaly);
+                extend_storyline_with_ics_iov(&mut storyline, &cap, Some(&ics), Some(&iov));
                 let wireless_err = (!wireless_errs.is_empty()).then(|| wireless_errs.join("；"));
                 if cancel.load(Ordering::Relaxed) {
                     return None;
@@ -1118,6 +1274,8 @@ impl FutilewireApp {
                     capture_gen,
                     scan_gen,
                     clues_gen,
+                    dbc_gen,
+                    dbc_reload_outcome,
                     txns,
                     paths,
                     artifacts,
@@ -1133,6 +1291,8 @@ impl FutilewireApp {
                     storyline: Box::new(storyline),
                     wifi: Box::new(wifi),
                     bt: Box::new(bt),
+                    ics: Box::new(ics),
+                    iov: Box::new(iov),
                     tls_summary: Box::new(tls_summary),
                     auth_lateral: Box::new(auth_lateral),
                     lan_anomaly: Box::new(lan_anomaly),
@@ -1153,6 +1313,50 @@ impl FutilewireApp {
                     });
                 }
             }
+        });
+    }
+
+    fn spawn_dbc_rescan(&mut self, dbc_path: Option<PathBuf>, status: String) {
+        let Some(cap) = self.capture.clone() else {
+            self.ics_iov_ui.status_msg = Some(("当前无抓包，无法加载 DBC".to_string(), true));
+            return;
+        };
+        if self.ics_iov_ui.dbc_loading {
+            return;
+        }
+        if let Some(prev) = self.dbc_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.dbc_cancel = Some(cancel.clone());
+        self.dbc_load_gen = self.dbc_load_gen.wrapping_add(1);
+        let load_gen = self.dbc_load_gen;
+        self.ics_iov_ui.dbc_loading = true;
+        self.ics_iov_ui.status_msg = Some((status, false));
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let db = match dbc_path.as_ref() {
+                    Some(path) => {
+                        Some(load_dbc_file(path).map_err(|e| format!("加载 DBC 失败：{e}"))?)
+                    }
+                    None => None,
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(IovReport::default());
+                }
+                analyze_iov_cancellable(&cap, db.as_ref(), Some(&cancel))
+                    .map_err(|e| format!("车联网分析失败：{e}"))
+            }))
+            .unwrap_or_else(|_| Err("DBC 重扫后台线程发生内部异常".to_string()));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = tx.send(WorkerEvent::DbcRescanReady {
+                r#gen: load_gen,
+                dbc_path,
+                result,
+            });
         });
     }
 
@@ -1198,8 +1402,16 @@ impl FutilewireApp {
                         match read_quarantined_artifact_bytes(&quarantine_dir, &art.sha256) {
                             Ok(bytes) => bytes,
                             Err(e) => {
+                                let clean_text = |s: &str, max_chars: usize| -> String {
+                                    s.chars()
+                                        .map(|c| if c.is_control() { ' ' } else { c })
+                                        .take(max_chars)
+                                        .collect()
+                                };
+                                let safe_name = clean_text(&art.filename, 120);
+                                let safe_err = clean_text(&e.to_string(), 200);
                                 let msg =
-                                    format!("跳过隔离产物 #{}（{}）：{e}", art.id, art.filename);
+                                    format!("跳过隔离产物 #{}（{safe_name}）：{safe_err}", art.id);
                                 eprintln!("[futilewire] {msg}");
                                 if read_warnings.len() < 5 {
                                     read_warnings.push(msg);
@@ -1673,6 +1885,13 @@ impl FutilewireApp {
                 let Some(index) = self.capture.clone() else {
                     return;
                 };
+                if self.filter_running {
+                    self.intel_ui.export_status = Some((
+                        "过滤尚未完成，请等待过滤结束后再导出离线证据包".to_string(),
+                        true,
+                    ));
+                    return;
+                }
                 let capture_gen = self.capture_gen;
                 self.evidence_export_gen = self.evidence_export_gen.wrapping_add(1);
                 let export_gen = self.evidence_export_gen;
@@ -1987,6 +2206,9 @@ impl FutilewireApp {
             return;
         };
         let expr = self.filter_input.trim().to_string();
+        if let Some(flag) = self.filter_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
         self.filter_gen = self.filter_gen.wrapping_add(1);
         let filter_gen = self.filter_gen;
         let capture_gen = self.capture_gen;
@@ -2002,11 +2224,20 @@ impl FutilewireApp {
         }
 
         // Run Rust core filter off the UI thread so large captures never freeze egui (H-02).
+        // Do not overwrite `applied_filter` until the async filter succeeds atomically.
         self.filter_running = true;
-        self.applied_filter = expr.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.filter_cancel = Some(cancel.clone());
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = filter_packets(&cap, &expr);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let result =
+                futilewire_core::filter::filter_packets_with_cancel(&cap, &expr, Some(&cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             let _ = tx.send(WorkerEvent::RustFilterDone {
                 capture_gen,
                 filter_gen,
@@ -2072,6 +2303,8 @@ impl FutilewireApp {
         let capture_gen = self.capture_gen;
         self.stream_gen = self.stream_gen.wrapping_add(1);
         let stream_gen = self.stream_gen;
+        self.decode_gen = self.decode_gen.wrapping_add(1);
+        self.decode_ui.running = false;
         self.stream_id_input = self
             .capture
             .as_ref()
@@ -2196,6 +2429,15 @@ impl FutilewireApp {
                             if let Some(msg) = prev_wireless_msg {
                                 self.wireless_ui.status_msg = Some(msg);
                             }
+                            self.ics_report = IcsReport::default();
+                            self.iov_report = IovReport::default();
+                            self.dbc_load_gen = self.dbc_load_gen.wrapping_add(1);
+                            let ics_ports = [502u16, 102, 2404, 20000, 44818, 47808, 4840, 4843];
+                            let has_ics = index.streams.iter().any(|s| {
+                                ics_ports.contains(&s.src_port) || ics_ports.contains(&s.dst_port)
+                            });
+                            self.ics_iov_ui
+                                .reset_for_new_capture(has_ics, index.stats.has_can);
                             self.intel_ui.reset_for_new_capture();
                             self.subpcap_status = None;
                             self.ioc_report = None;
@@ -2241,6 +2483,8 @@ impl FutilewireApp {
                     capture_gen,
                     scan_gen,
                     clues_gen,
+                    dbc_gen,
+                    dbc_reload_outcome,
                     txns,
                     paths,
                     artifacts,
@@ -2256,6 +2500,8 @@ impl FutilewireApp {
                     storyline,
                     wifi,
                     bt,
+                    ics,
+                    iov,
                     tls_summary,
                     auth_lateral,
                     lan_anomaly,
@@ -2281,6 +2527,22 @@ impl FutilewireApp {
                     self.storyline_report = Some(*storyline);
                     self.wifi_report = *wifi;
                     self.bt_report = *bt;
+                    self.ics_report = *ics;
+                    if apply_workbench_iov_report(
+                        dbc_gen,
+                        self.dbc_applied_gen,
+                        &mut self.iov_report,
+                        *iov,
+                    ) {
+                        self.ics_iov_ui.iov_cache.clear();
+                        apply_workbench_dbc_reload_outcome(
+                            dbc_reload_outcome,
+                            &self.iov_report,
+                            &mut self.ics_iov_ui.dbc_path,
+                            &mut self.ics_iov_ui.selected_dbc_series,
+                            &mut self.ics_iov_ui.status_msg,
+                        );
+                    }
                     self.tls_summary = *tls_summary;
                     self.auth_lateral_report = *auth_lateral;
                     self.lan_anomaly_report = *lan_anomaly;
@@ -2299,10 +2561,13 @@ impl FutilewireApp {
                     self.recorrelate_ioc();
                     self.analysis_ui.reset_caches();
                     // Only commit scan clues if no newer user clues search ran in the meantime (N-04).
+                    // If user clues are newer, preserve them and rebuild storyline with all latest reports.
                     if clues_gen == self.clues_gen {
                         self.clues = clues;
-                        self.rebuild_timeline_and_graph();
+                    } else {
+                        self.rebuild_full_storyline();
                     }
+                    self.rebuild_timeline_and_graph();
                     ctx.request_repaint();
                 }
                 WorkerEvent::TlsDecryptDone {
@@ -2436,6 +2701,28 @@ impl FutilewireApp {
                     }
                     ctx.request_repaint();
                 }
+                WorkerEvent::DbcRescanReady {
+                    r#gen,
+                    dbc_path,
+                    result,
+                } => {
+                    if r#gen != self.dbc_load_gen {
+                        continue;
+                    }
+                    self.dbc_cancel = None;
+                    self.ics_iov_ui.dbc_loading = false;
+                    apply_dbc_rescan_ready(
+                        result,
+                        dbc_path,
+                        &mut self.iov_report,
+                        &mut self.ics_iov_ui.dbc_path,
+                        &mut self.ics_iov_ui.selected_dbc_series,
+                        &mut self.ics_iov_ui.status_msg,
+                        &mut self.dbc_applied_gen,
+                    );
+                    self.ics_iov_ui.iov_cache.clear();
+                    ctx.request_repaint();
+                }
                 WorkerEvent::WorkbenchScanFailed {
                     capture_gen,
                     scan_gen,
@@ -2460,11 +2747,11 @@ impl FutilewireApp {
                     self.webshell_rescanning = false;
                     self.webshell_rescan_cancel = None;
                     match result {
-                        Ok((findings, intel, storyline, kf_count, auto_count)) => {
+                        Ok((findings, intel, _storyline, kf_count, auto_count)) => {
                             let n = findings.len();
                             self.webshell_findings = findings;
                             self.intel_report = *intel;
-                            self.storyline_report = Some(*storyline);
+                            self.rebuild_full_storyline();
                             self.analysis_ui.selected_webshell_idx = None;
                             self.rebuild_timeline_and_graph();
                             let extra_note = if kf_count > 0 || auto_count > 0 {
@@ -2499,21 +2786,7 @@ impl FutilewireApp {
                         Ok(hits) => {
                             self.clues = hits;
                             self.workbench_ui.status_msg = None;
-                            if let Some(ref cap) = self.capture {
-                                self.storyline_report = Some(build_storyline(
-                                    cap.path.display().to_string(),
-                                    cap,
-                                    &self.intel_report,
-                                    &self.web_findings,
-                                    &self.webshell_findings,
-                                    &self.tunnel_findings,
-                                    &self.sql_blinds,
-                                    &self.dns_coverts,
-                                    &self.icmp_coverts,
-                                    &self.artifacts,
-                                    &self.clues,
-                                ));
-                            }
+                            self.rebuild_full_storyline();
                             self.rebuild_timeline_and_graph();
                         }
                         Err(e) => {
@@ -2586,9 +2859,7 @@ impl FutilewireApp {
                         continue;
                     }
                     self.filter_running = false;
-                    if expr != self.applied_filter {
-                        continue;
-                    }
+                    self.filter_cancel = None;
                     match result {
                         Ok(frames) => {
                             let max_len = self
@@ -2602,6 +2873,7 @@ impl FutilewireApp {
                                 .filter(|&idx| idx < max_len)
                                 .collect();
                             self.recompute_visible_indices();
+                            self.applied_filter = expr;
                             self.filter_engine = FilterEngine::TsharkFallback;
                             self.filter_error = None;
                         }
@@ -2619,8 +2891,8 @@ impl FutilewireApp {
                     if capture_gen != self.capture_gen {
                         continue;
                     }
-                    self.tshark_tree_loading = false;
                     if self.tshark_tree_frame == Some(frame) {
+                        self.tshark_tree_loading = false;
                         match result {
                             Ok(text) => self.tshark_tree_text = Some(text),
                             Err(msg) => {
@@ -2677,13 +2949,15 @@ impl FutilewireApp {
                     stream_id,
                     results,
                 } => {
-                    if capture_gen != self.capture_gen
-                        || decode_gen != self.decode_gen
-                        || self
-                            .active_stream
-                            .as_ref()
-                            .is_none_or(|s| s.stream_id != stream_id)
+                    if capture_gen != self.capture_gen || decode_gen != self.decode_gen {
+                        continue;
+                    }
+                    if self
+                        .active_stream
+                        .as_ref()
+                        .is_none_or(|s| s.stream_id != stream_id)
                     {
+                        self.decode_ui.running = false;
                         continue;
                     }
                     self.decode_ui.set_stream_results(stream_id, results);
@@ -3258,6 +3532,22 @@ impl FutilewireApp {
             true,
         ) {
             self.active_tab = ActiveTab::Wireless;
+            if !self.sidebar_pinned {
+                self.sidebar_hover_open = false;
+            }
+        }
+        let ics_iov_total = self.ics_report.total_anomalies + self.iov_report.total_anomalies;
+        let ics_iov_badge = (ics_iov_total > 0).then(|| format!("{ics_iov_total}"));
+        if Self::nav_item(
+            ui,
+            &t,
+            IconKind::Industrial,
+            "工控/车联",
+            ics_iov_badge.as_deref(),
+            self.active_tab == ActiveTab::IcsIov,
+            true,
+        ) {
+            self.active_tab = ActiveTab::IcsIov;
             if !self.sidebar_pinned {
                 self.sidebar_hover_open = false;
             }
@@ -6054,6 +6344,60 @@ impl eframe::App for FutilewireApp {
                         }
                     }
                 }
+                ActiveTab::IcsIov => {
+                    if self.capture.is_none() {
+                        self.show_empty_state(ui);
+                        return;
+                    }
+                    let t = self.tokens;
+                    let scanning = self.workbench_scanning_gen == Some(self.capture_gen);
+                    if let Some(act) = show_ics_iov_view(
+                        ui,
+                        &t,
+                        &self.ics_report,
+                        &self.iov_report,
+                        scanning,
+                        &mut self.ics_iov_ui,
+                    ) {
+                        match act {
+                            IcsIovAction::JumpPacket(pkt_idx) => {
+                                self.active_tab = ActiveTab::Packets;
+                                self.select_packet(pkt_idx);
+                            }
+                            IcsIovAction::FollowStream(sid) => self.open_stream(sid),
+                            IcsIovAction::ApplyFilter(expr) => {
+                                self.filter_input = expr;
+                                self.apply_filter();
+                                self.active_tab = ActiveTab::Packets;
+                            }
+                            IcsIovAction::LoadDbc => {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("CAN DBC", &["dbc"])
+                                    .pick_file()
+                                {
+                                    self.spawn_dbc_rescan(
+                                        Some(path),
+                                        "正在只读加载 DBC 并重算车联网信号波形...".to_string(),
+                                    );
+                                }
+                            }
+                            IcsIovAction::ClearDbc => {
+                                self.spawn_dbc_rescan(
+                                    None,
+                                    "正在清除 DBC 并重算车联网统计...".to_string(),
+                                );
+                            }
+                            IcsIovAction::Rescan => {
+                                if let Some(flag) = self.dbc_cancel.take() {
+                                    flag.store(true, Ordering::Relaxed);
+                                }
+                                self.dbc_load_gen = self.dbc_load_gen.wrapping_add(1);
+                                self.ics_iov_ui.dbc_loading = false;
+                                self.spawn_workbench_scan();
+                            }
+                        }
+                    }
+                }
             });
 
         if !self.sidebar_pinned {
@@ -6095,9 +6439,263 @@ fn format_yara_scan_error(raw: &str) -> String {
     format!("YARA 扫描失败：{msg}")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_dbc_rescan_ready(
+    result: Result<IovReport, String>,
+    dbc_path: Option<PathBuf>,
+    iov_report: &mut IovReport,
+    ui_dbc_path: &mut Option<PathBuf>,
+    selected_series: &mut Option<usize>,
+    status_msg: &mut Option<(String, bool)>,
+    dbc_applied_gen: &mut u64,
+) {
+    match result {
+        Ok(report) => {
+            *dbc_applied_gen = dbc_applied_gen.wrapping_add(1);
+            let loaded = report.dbc_loaded;
+            if loaded {
+                let msg = format!(
+                    "已加载 DBC：消息 {} / 信号 {}，波形信号 {} 路",
+                    report.dbc_message_count,
+                    report.dbc_signal_count,
+                    report.dbc_series.len()
+                );
+                *iov_report = report;
+                *ui_dbc_path = dbc_path;
+                *status_msg = Some((msg, false));
+            } else {
+                *iov_report = report;
+                *ui_dbc_path = None;
+                *selected_series = None;
+                *status_msg = Some(("已清除 DBC，恢复纯 CAN 统计".to_string(), false));
+            }
+        }
+        Err(err) => {
+            *status_msg = Some((err, true));
+        }
+    }
+}
+
+fn apply_workbench_iov_report(
+    workbench_dbc_gen: u64,
+    dbc_applied_gen: u64,
+    iov_report: &mut IovReport,
+    incoming: IovReport,
+) -> bool {
+    if workbench_dbc_gen == dbc_applied_gen {
+        *iov_report = incoming;
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_workbench_dbc_reload_outcome(
+    outcome: Option<Result<(usize, usize), String>>,
+    iov_report: &IovReport,
+    ui_dbc_path: &mut Option<PathBuf>,
+    selected_series: &mut Option<usize>,
+    status_msg: &mut Option<(String, bool)>,
+) {
+    match outcome {
+        Some(Err(err)) => {
+            *ui_dbc_path = None;
+            *selected_series = None;
+            *status_msg = Some((format!("重载 DBC 失败，已退回无 DBC 视图：{err}"), true));
+        }
+        Some(Ok((msgs, sigs))) => {
+            *status_msg = Some((
+                format!(
+                    "已重载 DBC：消息 {msgs} / 信号 {sigs}，波形信号 {} 路",
+                    iov_report.dbc_series.len()
+                ),
+                false,
+            ));
+        }
+        None => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dbc_failure_does_not_block_workbench_iov_report_and_success_advances_gen() {
+        let mut iov_report = IovReport::default();
+        let mut ui_dbc_path = Some(PathBuf::from("old.dbc"));
+        let mut selected_series = Some(0usize);
+        let mut status_msg = None;
+        let mut applied_gen = 0u64;
+
+        // Pending workbench scan captured applied_gen = 0 before the DBC load attempt.
+        let workbench_dbc_gen = applied_gen;
+        // A failed LoadDbc rescan must preserve the error and leave applied_gen unchanged,
+        // so the pending workbench scan can still populate the empty iov report.
+        apply_dbc_rescan_ready(
+            Err("加载 DBC 失败：bad dbc".to_string()),
+            Some(PathBuf::from("bad.dbc")),
+            &mut iov_report,
+            &mut ui_dbc_path,
+            &mut selected_series,
+            &mut status_msg,
+            &mut applied_gen,
+        );
+        assert_eq!(applied_gen, 0);
+        assert_eq!(ui_dbc_path, Some(PathBuf::from("old.dbc")));
+        assert_eq!(selected_series, Some(0));
+        assert_eq!(
+            status_msg,
+            Some(("加载 DBC 失败：bad dbc".to_string(), true))
+        );
+        assert_eq!(iov_report.total_can_frames, 0);
+
+        let fallback = IovReport {
+            total_can_frames: 12,
+            total_events: 3,
+            ..Default::default()
+        };
+        assert!(apply_workbench_iov_report(
+            workbench_dbc_gen,
+            applied_gen,
+            &mut iov_report,
+            fallback
+        ));
+        assert_eq!(iov_report.total_can_frames, 12);
+        assert_eq!(iov_report.total_events, 3);
+        assert_eq!(
+            status_msg,
+            Some(("加载 DBC 失败：bad dbc".to_string(), true))
+        );
+
+        // Successful DBC load advances applied_gen and invalidates older scans.
+        let loaded = IovReport {
+            total_can_frames: 12,
+            dbc_loaded: true,
+            dbc_message_count: 1,
+            dbc_signal_count: 1,
+            ..Default::default()
+        };
+        apply_dbc_rescan_ready(
+            Ok(loaded),
+            Some(PathBuf::from("ok.dbc")),
+            &mut iov_report,
+            &mut ui_dbc_path,
+            &mut selected_series,
+            &mut status_msg,
+            &mut applied_gen,
+        );
+        assert_eq!(applied_gen, 1);
+        assert_eq!(ui_dbc_path, Some(PathBuf::from("ok.dbc")));
+        assert!(iov_report.dbc_loaded);
+        assert!(!apply_workbench_iov_report(
+            workbench_dbc_gen,
+            applied_gen,
+            &mut iov_report,
+            IovReport::default()
+        ));
+        assert!(iov_report.dbc_loaded);
+
+        // ClearDbc success also advances applied_gen and resets DBC UI state.
+        apply_dbc_rescan_ready(
+            Ok(IovReport {
+                total_can_frames: 12,
+                ..Default::default()
+            }),
+            None,
+            &mut iov_report,
+            &mut ui_dbc_path,
+            &mut selected_series,
+            &mut status_msg,
+            &mut applied_gen,
+        );
+        assert_eq!(applied_gen, 2);
+        assert!(ui_dbc_path.is_none());
+        assert!(selected_series.is_none());
+        assert!(!iov_report.dbc_loaded);
+        assert!(apply_workbench_iov_report(
+            2,
+            applied_gen,
+            &mut iov_report,
+            IovReport {
+                total_can_frames: 99,
+                ..Default::default()
+            }
+        ));
+        assert_eq!(iov_report.total_can_frames, 99);
+    }
+
+    #[test]
+    fn workbench_dbc_reload_failure_resets_ui_to_no_dbc_view() {
+        let mut iov_report = IovReport::default();
+        let mut ui_dbc_path = Some(PathBuf::from("old.dbc"));
+        let mut selected_series = Some(2usize);
+        let mut status_msg = Some(("reloading".to_string(), false));
+
+        let workbench_dbc_gen = 0u64;
+        let applied_gen = 0u64;
+        let incoming = IovReport {
+            total_can_frames: 12,
+            total_events: 3,
+            dbc_loaded: false,
+            ..Default::default()
+        };
+        assert!(apply_workbench_iov_report(
+            workbench_dbc_gen,
+            applied_gen,
+            &mut iov_report,
+            incoming
+        ));
+        apply_workbench_dbc_reload_outcome(
+            Some(Err("DBC 重载失败：bad dbc".to_string())),
+            &iov_report,
+            &mut ui_dbc_path,
+            &mut selected_series,
+            &mut status_msg,
+        );
+        assert!(!iov_report.dbc_loaded);
+        assert_eq!(iov_report.total_can_frames, 12);
+        assert_eq!(iov_report.total_events, 3);
+        assert!(ui_dbc_path.is_none());
+        assert!(selected_series.is_none());
+        let (msg, is_err) = status_msg.as_ref().expect("status message");
+        assert!(is_err);
+        assert!(msg.contains("重载 DBC 失败"));
+        assert!(msg.contains("bad dbc"));
+
+        // Stale workbench scans (dbc_gen mismatch) must not mutate UI DBC state.
+        let mut ui_dbc_path = Some(PathBuf::from("keep.dbc"));
+        let mut selected_series = Some(1usize);
+        let mut status_msg = Some(("keep".to_string(), false));
+        let stale = IovReport {
+            total_can_frames: 1,
+            ..Default::default()
+        };
+        assert!(!apply_workbench_iov_report(0, 1, &mut iov_report, stale));
+        assert_eq!(ui_dbc_path, Some(PathBuf::from("keep.dbc")));
+        assert_eq!(selected_series, Some(1));
+        assert_eq!(status_msg, Some(("keep".to_string(), false)));
+
+        // Successful workbench DBC reload refreshes message/signal counts in status.
+        let loaded = IovReport {
+            dbc_loaded: true,
+            dbc_message_count: 4,
+            dbc_signal_count: 9,
+            ..Default::default()
+        };
+        apply_workbench_dbc_reload_outcome(
+            Some(Ok((4, 9))),
+            &loaded,
+            &mut ui_dbc_path,
+            &mut selected_series,
+            &mut status_msg,
+        );
+        assert!(ui_dbc_path.is_some());
+        let (msg, is_err) = status_msg.as_ref().expect("status message");
+        assert!(!is_err);
+        assert!(msg.contains("消息 4"));
+        assert!(msg.contains("信号 9"));
+    }
 
     #[test]
     fn wireless_reset_clears_wpa_pwd_and_enrich_outcome_handles_missing_and_trunc() {
@@ -6138,6 +6736,47 @@ mod tests {
         assert!(msg.contains("上限"));
 
         assert_eq!(bytes_to_hex_fast(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn ics_iov_reset_switches_default_subtab_and_clears_dbc_state() {
+        let mut ui = IcsIovUiState {
+            sub_tab: crate::ics_iov_ui::IcsIovSubTab::Ics,
+            ics_search: "modbus".to_string(),
+            ics_proto_filter: Some(futilewire_core::IcsProtocol::ModbusTcp),
+            iov_search: "can".to_string(),
+            iov_proto_filter: Some(futilewire_core::IovProtocol::Can),
+            selected_dbc_series: Some(3),
+            dbc_path: Some(PathBuf::from("old.dbc")),
+            dbc_loading: true,
+            status_msg: Some(("loading".to_string(), true)),
+            ics_cache: Default::default(),
+            iov_cache: Default::default(),
+        };
+        ui.reset_for_new_capture(false, true);
+        assert!(matches!(ui.sub_tab, crate::ics_iov_ui::IcsIovSubTab::Iov));
+        assert!(ui.ics_search.is_empty());
+        assert!(ui.iov_search.is_empty());
+        assert!(ui.ics_proto_filter.is_none());
+        assert!(ui.iov_proto_filter.is_none());
+        assert!(ui.selected_dbc_series.is_none());
+        assert!(ui.dbc_path.is_none());
+        assert!(!ui.dbc_loading);
+        assert!(ui.status_msg.is_none());
+
+        ui.reset_for_new_capture(true, true);
+        assert!(matches!(ui.sub_tab, crate::ics_iov_ui::IcsIovSubTab::Ics));
+
+        ui.reset_for_new_capture(false, false);
+        assert!(matches!(ui.sub_tab, crate::ics_iov_ui::IcsIovSubTab::Ics));
+
+        ui.dbc_path = Some(PathBuf::from("stale.dbc"));
+        ui.reset_for_new_capture(false, true);
+        assert!(matches!(ui.sub_tab, crate::ics_iov_ui::IcsIovSubTab::Iov));
+        assert!(ui.dbc_path.is_none());
+
+        ui.reset_for_new_capture(true, false);
+        assert!(matches!(ui.sub_tab, crate::ics_iov_ui::IcsIovSubTab::Ics));
     }
 
     #[test]

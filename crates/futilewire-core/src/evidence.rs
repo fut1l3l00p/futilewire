@@ -26,9 +26,7 @@ use crate::error::CoreError;
 use crate::extract::{ExtractedArtifact, try_is_inside_capture_tree};
 use crate::intel::{AttackMapping, IntelReport, StorylineReport};
 use crate::lan_anomaly::LanAnomalyReport;
-use crate::model::{
-    CaptureIndex, CaptureStats, NO_STREAM, sanitize_terminal_inline, sanitize_terminal_text,
-};
+use crate::model::{CaptureIndex, CaptureStats, NO_STREAM, sanitize_terminal_inline};
 use crate::tls::TlsSummary;
 use crate::web_audit::WebFinding;
 use crate::webshell::{TunnelFinding, WebshellFinding};
@@ -185,8 +183,9 @@ mod win_file_id {
     }
 
     pub(super) fn file_id_from_path_no_reparse(path: &Path) -> Result<WinFileId, CoreError> {
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
         let wide = to_wide_null(path);
-        // SAFETY: `wide` is NUL-terminated UTF-16. Opens handle without following reparse points.
+        // SAFETY: `wide` is NUL-terminated UTF-16. Opens file or directory handle without following reparse points.
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -194,7 +193,7 @@ mod win_file_id {
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
                 std::ptr::null_mut(),
             )
         };
@@ -531,7 +530,7 @@ fn is_indexed_placeholder(s: &str, prefix: &str) -> bool {
     let Some(rest) = s.strip_prefix(prefix) else {
         return false;
     };
-    rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_digit())
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn starts_with_indexed_placeholder_ws(s: &str, prefix: &str) -> bool {
@@ -540,8 +539,29 @@ fn starts_with_indexed_placeholder_ws(s: &str, prefix: &str) -> bool {
         .is_some_and(|first| first.len() < s.len() && is_indexed_placeholder(first, prefix))
 }
 
+fn md_escape(raw: &str) -> String {
+    let sanitized = sanitize_terminal_inline(raw);
+    let mut out = String::with_capacity(sanitized.len() + 8);
+    for ch in sanitized.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("\\<"),
+            '>' => out.push_str("\\>"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '`' => out.push_str("\\`"),
+            '*' => out.push_str("\\*"),
+            '_' => out.push_str("\\_"),
+            '~' => out.push_str("\\~"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn md_cell(raw: &str) -> String {
-    sanitize_terminal_inline(raw).replace('|', "\\|")
+    md_escape(raw)
 }
 
 fn utc_iso8601_now() -> String {
@@ -859,9 +879,10 @@ impl Redactor {
         {
             return format!("{}:{port}", self.redact_host_exact(h));
         }
-        if trimmed.starts_with("HOST-")
-            || trimmed.starts_with("IPv4-")
-            || trimmed.starts_with("IPv6-")
+        if is_indexed_placeholder(trimmed, "HOST-")
+            || is_indexed_placeholder(trimmed, "IPv4-")
+            || is_indexed_placeholder(trimmed, "IPv6-")
+            || is_indexed_placeholder(trimmed, "EMAIL-")
         {
             return trimmed.to_string();
         }
@@ -883,11 +904,77 @@ impl Redactor {
         if secret.is_empty() || secret.starts_with("[REDACTED-") {
             return;
         }
-        if !self.secret_map.contains_key(secret) {
+        let placeholder = if let Some(existing) = self.secret_map.get(secret) {
+            existing.clone()
+        } else {
             let n = self.secret_map.len() + 1;
-            self.secret_map
-                .insert(secret.to_string(), format!("[REDACTED-SECRET-{n:03}]"));
+            let ph = format!("[REDACTED-SECRET-{n:03}]");
+            self.secret_map.insert(secret.to_string(), ph.clone());
+            ph
+        };
+        // Also bind compact components of derived-key labels such as
+        // `rebeyond (md5[..16]=e45e329feb5d925b)` to the same placeholder so
+        // standalone base keys / derived prefixes cannot leak elsewhere.
+        if let Some((base, rest)) = secret.split_once(" (md5[..16]=") {
+            if !base.is_empty() {
+                self.secret_map
+                    .entry(base.to_string())
+                    .or_insert_with(|| placeholder.clone());
+            }
+            if let Some(derived) = rest.strip_suffix(')')
+                && !derived.is_empty()
+                && derived.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                self.secret_map
+                    .entry(derived.to_string())
+                    .or_insert_with(|| placeholder.clone());
+            }
         }
+    }
+
+    fn replace_registered_secrets(&self, input: &str) -> Option<(String, usize)> {
+        if self.secret_map.is_empty() || input.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<(&str, &str)> = self
+            .secret_map
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+        let hay = input.as_bytes();
+        let mut out: Option<String> = None;
+        let mut last = 0usize;
+        let mut count = 0usize;
+        let mut i = 0usize;
+        while i < hay.len() {
+            let mut matched: Option<(&str, &str)> = None;
+            for &(secret, placeholder) in &entries {
+                let needle = secret.as_bytes();
+                if !needle.is_empty()
+                    && i + needle.len() <= hay.len()
+                    && &hay[i..i + needle.len()] == needle
+                {
+                    matched = Some((secret, placeholder));
+                    break;
+                }
+            }
+            if let Some((secret, placeholder)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last..i]);
+                buf.push_str(placeholder);
+                i += secret.len();
+                last = i;
+                count += 1;
+            } else {
+                let step = input[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+                i += step;
+            }
+        }
+        out.map(|mut buf| {
+            buf.push_str(&input[last..]);
+            (buf, count)
+        })
     }
 
     pub fn redact_secret_exact(&mut self, secret: &str) -> String {
@@ -997,6 +1084,14 @@ impl Redactor {
             std::borrow::Cow::Owned(replaced)
         } else {
             std::borrow::Cow::Borrowed(input)
+        };
+
+        // 0.5 Registered plaintext secrets (longest-first literal replacement).
+        let base = if let Some((replaced, count)) = self.replace_registered_secrets(&base) {
+            self.total_replacements = self.total_replacements.saturating_add(count);
+            std::borrow::Cow::Owned(replaced)
+        } else {
+            base
         };
 
         // 1. PEM private keys
@@ -1310,10 +1405,10 @@ impl Redactor {
         re.domain
             .replace_all(&s, |caps: &regex::Captures<'_>| {
                 let m = &caps[0];
-                if m.starts_with("HOST-")
-                    || m.starts_with("IPv4-")
-                    || m.starts_with("IPv6-")
-                    || m.starts_with("EMAIL-")
+                if is_indexed_placeholder(m, "HOST-")
+                    || is_indexed_placeholder(m, "IPv4-")
+                    || is_indexed_placeholder(m, "IPv6-")
+                    || is_indexed_placeholder(m, "EMAIL-")
                 {
                     return m.to_string();
                 }
@@ -1937,6 +2032,11 @@ pub fn redact_storyline_report(
         ev.src_ip = ev.src_ip.take().map(|ip| redactor.redact_host_exact(&ip));
         ev.dst_ip = ev.dst_ip.take().map(|ip| redactor.redact_host_exact(&ip));
         for m in &mut ev.attack_mappings {
+            m.tactic = redactor.redact_text(&m.tactic);
+            m.tactic_id = redactor.redact_text(&m.tactic_id);
+            m.technique_id = redactor.redact_text(&m.technique_id);
+            m.technique_name = redactor.redact_text(&m.technique_name);
+            m.confidence = redactor.redact_text(&m.confidence);
             m.evidence = if auth_users.is_empty() {
                 redactor.redact_text(&m.evidence)
             } else {
@@ -1953,11 +2053,11 @@ fn build_attack_mappings(
 ) -> Vec<BundleAttackMapping> {
     src.iter()
         .map(|m| BundleAttackMapping {
-            tactic: m.tactic.clone(),
-            tactic_id: m.tactic_id.clone(),
-            technique_id: m.technique_id.clone(),
-            technique_name: m.technique_name.clone(),
-            confidence: m.confidence.clone(),
+            tactic: opt_redact(redactor, &m.tactic),
+            tactic_id: opt_redact(redactor, &m.tactic_id),
+            technique_id: opt_redact(redactor, &m.technique_id),
+            technique_name: opt_redact(redactor, &m.technique_name),
+            confidence: opt_redact(redactor, &m.confidence),
             evidence: opt_redact_with_auth_users(redactor, &m.evidence, auth_users),
         })
         .collect()
@@ -1977,46 +2077,48 @@ fn build_snapshot(
     };
 
     // Derive matched stream IDs & endpoint IPs when frame-level filtering is supplied.
-    let filter_ctx: Option<(&HashSet<u32>, HashSet<u32>, HashSet<String>)> =
-        input.matched_frames.map(|frames| {
-            let mut streams = HashSet::new();
-            let mut ips = HashSet::new();
-            for &f1 in frames {
-                let idx = f1.saturating_sub(1) as usize;
-                if let Some(rec) = input.index.packets.get(idx) {
-                    if rec.stream_id != NO_STREAM {
-                        streams.insert(rec.stream_id);
-                        if let Some(st) = input.index.streams.get(rec.stream_id as usize) {
-                            ips.insert(st.src_ip.to_string());
-                            ips.insert(st.dst_ip.to_string());
-                        }
-                    } else if let Some((src, dst)) =
-                        input.index.non_stream_endpoints.get(&(idx as u32))
-                    {
-                        ips.insert(src.to_string());
-                        ips.insert(dst.to_string());
+    type EvidenceFilterCtx<'a> = (&'a HashSet<u32>, Vec<u32>, HashSet<u32>, HashSet<String>);
+    let filter_ctx: Option<EvidenceFilterCtx<'_>> = input.matched_frames.map(|frames| {
+        let mut streams = HashSet::new();
+        let mut ips = HashSet::new();
+        for &f1 in frames {
+            let idx = f1.saturating_sub(1) as usize;
+            if let Some(rec) = input.index.packets.get(idx) {
+                if rec.stream_id != NO_STREAM {
+                    streams.insert(rec.stream_id);
+                    if let Some(st) = input.index.streams.get(rec.stream_id as usize) {
+                        ips.insert(st.src_ip.to_string());
+                        ips.insert(st.dst_ip.to_string());
                     }
+                } else if let Some((src, dst)) = input.index.non_stream_endpoints.get(&(idx as u32))
+                {
+                    ips.insert(src.to_string());
+                    ips.insert(dst.to_string());
                 }
             }
-            (frames, streams, ips)
-        });
+        }
+        let mut sorted_frames: Vec<u32> = frames.iter().copied().collect();
+        sorted_frames.sort_unstable();
+        (frames, sorted_frames, streams, ips)
+    });
     let filter_scope = filter_ctx
         .as_ref()
         .map(|_| "derived_matched_frames_and_streams".to_string());
     let keep_frame_or_stream = |frame: Option<u32>, stream: Option<u32>| -> bool {
-        let Some((frames, streams, _)) = filter_ctx.as_ref() else {
+        let Some((frames, _, streams, _)) = filter_ctx.as_ref() else {
             return true;
         };
         frame.is_some_and(|f| frames.contains(&f)) || stream.is_some_and(|s| streams.contains(&s))
     };
     let keep_range = |first: u32, last: u32| -> bool {
-        let Some((frames, _, _)) = filter_ctx.as_ref() else {
+        let Some((_, sorted_frames, _, _)) = filter_ctx.as_ref() else {
             return true;
         };
-        frames.iter().any(|&f| f >= first && f <= last)
+        let idx = sorted_frames.partition_point(|&f| f < first);
+        sorted_frames.get(idx).is_some_and(|&f| f <= last)
     };
     let keep_ip = |ip: &str| -> bool {
-        let Some((_, _, ips)) = filter_ctx.as_ref() else {
+        let Some((_, _, _, ips)) = filter_ctx.as_ref() else {
             return true;
         };
         ips.contains(ip)
@@ -2635,10 +2737,7 @@ fn render_markdown(report: &BundleReportJson) -> String {
             .unwrap_or_default();
         out.push_str(&format!("- 过滤表达式：`{}`（{hit}{scope}）\n", md_cell(f)));
     }
-    out.push_str(&format!(
-        "- 摘要：{}\n\n",
-        sanitize_terminal_text(&report.summary, false)
-    ));
+    out.push_str(&format!("- 摘要：{}\n\n", md_cell(&report.summary)));
 
     if !report.top_endpoints.is_empty() {
         out.push_str("## 高风险端点\n\n");
@@ -2942,7 +3041,7 @@ fn render_markdown(report: &BundleReportJson) -> String {
     if !report.diagnostics.is_empty() {
         out.push_str("## 诊断说明\n\n");
         for d in &report.diagnostics {
-            out.push_str(&format!("- {}\n", sanitize_terminal_text(d, false)));
+            out.push_str(&format!("- {}\n", md_cell(d)));
         }
     }
 
@@ -3342,6 +3441,86 @@ impl Drop for BundleDirGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EvidenceDirIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    win: win_file_id::WinFileId,
+}
+
+fn evidence_dir_identity(path: &Path) -> Result<EvidenceDirIdentity, CoreError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        CoreError::Malformed(format!("无法读取证据包目录元数据 {}：{e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink()
+        || is_windows_reparse_point(&meta)
+        || !meta.file_type().is_dir()
+    {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：证据包目录不是普通非符号链接/重解析点目录：{}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(EvidenceDirIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        let win = win_file_id::file_id_from_path_no_reparse(path)?;
+        if (win.attributes & win_file_id::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (win.attributes & win_file_id::FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：证据包目录打开后是重解析点或非目录：{}",
+                path.display()
+            )));
+        }
+        Ok(EvidenceDirIdentity { win })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = meta;
+        Ok(EvidenceDirIdentity {})
+    }
+}
+
+fn validate_evidence_output_ancestors(out_dir: &Path) -> Result<(), CoreError> {
+    let check_path = if out_dir.is_absolute() {
+        out_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(out_dir)
+    };
+    for ancestor in check_path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(CoreError::Malformed(format!(
+                        "安全拒绝：证据包输出目录祖先是符号链接、重解析点或非目录：{}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
 fn write_file_atomic_new(dir: &Path, rel_name: &str, bytes: &[u8]) -> Result<PathBuf, CoreError> {
     let dest = dir.join(rel_name);
     let serial = EVIDENCE_TMP_SERIAL.fetch_add(1, Ordering::Relaxed);
@@ -3423,35 +3602,45 @@ pub fn export_evidence_bundle(
             "证据包目录不能位于原抓包文件所在目录及其子目录内".to_string(),
         ));
     }
-    match std::fs::symlink_metadata(out_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Malformed(format!(
-                    "安全拒绝：目标路径是符号链接：{}",
-                    out_dir.display()
-                )));
-            }
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：证据包目录已存在（请指定新目录）：{}",
-                out_dir.display()
-            )));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
+    // Build the potentially expensive snapshot before touching the output filesystem.
+    let (snapshot, redaction_count) = build_snapshot(input, opts)?;
 
+    let json_bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|e| CoreError::Malformed(format!("序列化 report.json 失败：{e}")))?;
+    let html_bytes = render_html(&snapshot).into_bytes();
+    let md_bytes = render_markdown(&snapshot).into_bytes();
+    let alerts_csv = render_alerts_csv(&snapshot).into_bytes();
+    let storyline_csv = render_storyline_csv(&snapshot).into_bytes();
+
+    // Validate existing ancestor directories (reject symlinks/reparse points) and
+    // create missing parents only after ancestor validation.
+    validate_evidence_output_ancestors(out_dir)?;
     if let Some(parent) = out_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         match std::fs::symlink_metadata(parent) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
                     return Err(CoreError::Malformed(format!(
-                        "安全拒绝：父目录是符号链接或非目录：{}",
+                        "安全拒绝：父目录是符号链接、重解析点或非目录：{}",
                         parent.display()
                     )));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(parent)?;
+                validate_evidence_output_ancestors(out_dir)?;
+                let meta = std::fs::symlink_metadata(parent)?;
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(CoreError::Malformed(format!(
+                        "安全拒绝：父目录是符号链接、重解析点或非目录：{}",
+                        parent.display()
+                    )));
+                }
             }
             Err(err) => return Err(err.into()),
         }
@@ -3463,6 +3652,23 @@ pub fn export_evidence_bundle(
                 "证据包目录不能位于原抓包文件所在目录及其子目录内".to_string(),
             ));
         }
+    }
+
+    match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
+                return Err(CoreError::Malformed(format!(
+                    "安全拒绝：目标路径是符号链接或重解析点：{}",
+                    out_dir.display()
+                )));
+            }
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：证据包目录已存在（请指定新目录）：{}",
+                out_dir.display()
+            )));
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
     }
 
     #[cfg_attr(not(unix), allow(unused_mut))]
@@ -3478,14 +3684,20 @@ pub fn export_evidence_bundle(
         committed: false,
     };
 
-    let (snapshot, redaction_count) = build_snapshot(input, opts)?;
-
-    let json_bytes = serde_json::to_vec_pretty(&snapshot)
-        .map_err(|e| CoreError::Malformed(format!("序列化 report.json 失败：{e}")))?;
-    let html_bytes = render_html(&snapshot).into_bytes();
-    let md_bytes = render_markdown(&snapshot).into_bytes();
-    let alerts_csv = render_alerts_csv(&snapshot).into_bytes();
-    let storyline_csv = render_storyline_csv(&snapshot).into_bytes();
+    // Capture directory identity immediately after exclusive creation and verify
+    // it (plus non-reparse status) before and after writing bundle files.
+    let expected_dir_id = evidence_dir_identity(out_dir)?;
+    let verify_dir = || -> Result<(), CoreError> {
+        let current = evidence_dir_identity(out_dir)?;
+        if current != expected_dir_id {
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：证据包输出目录在写入期间发生替换：{}",
+                out_dir.display()
+            )));
+        }
+        Ok(())
+    };
+    verify_dir()?;
 
     // Deterministic sorted order.
     let contents: [(&str, &[u8]); 5] = [
@@ -3501,13 +3713,16 @@ pub fn export_evidence_bundle(
     let mut seen = HashSet::new();
     for (name, bytes) in contents {
         debug_assert!(seen.insert(name));
+        verify_dir()?;
         let path = write_file_atomic_new(out_dir, name, bytes)?;
         let digest = sha256_file_hex(&path)?;
         checksums.push_str(&format!("{digest}  {name}\n"));
         written_files.push(name.to_string());
     }
 
+    verify_dir()?;
     let sha_path = write_file_atomic_new(out_dir, "SHA256SUMS.txt", checksums.as_bytes())?;
+    verify_dir()?;
     written_files.push("SHA256SUMS.txt".to_string());
     guard.committed = true;
 
@@ -3937,8 +4152,13 @@ mod tests {
         ] {
             let content = std::fs::read_to_string(out_dir.join(name)).unwrap();
             assert!(!content.contains(raw_key), "leaked raw key in {name}");
+            let expected = if name == "report.md" {
+                r"\[REDACTED-SECRET-001\]"
+            } else {
+                "[REDACTED-SECRET-001]"
+            };
             assert!(
-                content.contains("[REDACTED-SECRET-001]"),
+                content.contains(expected),
                 "missing shared placeholder in {name}"
             );
         }
@@ -4107,8 +4327,13 @@ mod tests {
             ] {
                 assert!(!content.contains(leaked), "leaked `{leaked}` in {name}");
             }
-            assert!(content.contains("[CAPTURE_FILE]"));
-            assert!(content.contains("[USER]"));
+            let (cap_tok, user_tok) = if name == "report.md" {
+                (r"\[CAPTURE\_FILE\]", r"\[USER\]")
+            } else {
+                ("[CAPTURE_FILE]", "[USER]")
+            };
+            assert!(content.contains(cap_tok));
+            assert!(content.contains(user_tok));
         }
     }
 
@@ -5097,6 +5322,119 @@ mod tests {
             "wildcard horizontal scan target mangled: {json}"
         );
         assert!(json.contains("TA0006") && json.contains("T1110"));
+    }
+
+    #[test]
+    fn redact_storyline_report_scrubs_attack_mapping_fields() {
+        let cap_path = PathBuf::from("/tmp/secret_case/case.pcap");
+        let mut report = StorylineReport {
+            file: cap_path.display().to_string(),
+            format: "Pcap".to_string(),
+            stats: CaptureStats::default(),
+            summary: "ok".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: vec![StorylineEvent {
+                id: 1,
+                stage: StorylineStage::Execution,
+                severity: Severity::High,
+                title: "title".to_string(),
+                detail: "detail".to_string(),
+                src_ip: None,
+                dst_ip: None,
+                stream_id: None,
+                frame_number: None,
+                ts_rel_ms: None,
+                source_module: "ics".to_string(),
+                attack_mappings: vec![AttackMapping {
+                    tactic: "Persistence via 198.51.100.77".to_string(),
+                    tactic_id: "TA0110-198.51.100.79".to_string(),
+                    technique_id: "T0859-198.51.100.78".to_string(),
+                    technique_name: "Valid Accounts at c2.evil.test / alice@example.org"
+                        .to_string(),
+                    confidence: "高-bob@example.net".to_string(),
+                    evidence: "evidence".to_string(),
+                }],
+            }],
+            total_events: 1,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let mut r = Redactor::new();
+        let mut bundle_storyline = report.clone();
+        redact_storyline_report(&mut report, &cap_path, None, None, &mut r);
+
+        let json = serde_json::to_string(&report).unwrap();
+        for leaked in [
+            "198.51.100.77",
+            "198.51.100.78",
+            "198.51.100.79",
+            "c2.evil.test",
+            "alice@example.org",
+            "bob@example.net",
+        ] {
+            assert!(!json.contains(leaked), "leaked `{leaked}` in {json}");
+        }
+        assert!(
+            json.contains("IPv4-") && json.contains("HOST-") && json.contains("EMAIL-"),
+            "missing placeholders in attack_mappings: {json}"
+        );
+
+        // Also verify the `export_evidence_bundle` snapshot path scrubs all attack_mappings fields.
+        let cap_dir = TestDir::new("am_cap");
+        let out_root = TestDir::new("am_out");
+        let out_dir = out_root.0.join("bundle");
+        let real_cap = cap_dir.0.join("am.pcap");
+        std::fs::write(&real_cap, b"dummy").unwrap();
+        let idx = dummy_index(real_cap.clone());
+        bundle_storyline.file = real_cap.display().to_string();
+        let intel = IntelReport::default();
+        let tls_summary = TlsSummary::default();
+        let opts = EvidenceBundleOptions {
+            redact: true,
+            ..EvidenceBundleOptions::default()
+        };
+        let input = EvidenceInput {
+            capture_path: &real_cap,
+            index: &idx,
+            filter_expr: None,
+            matched_packets: None,
+            matched_frames: None,
+            storyline: &bundle_storyline,
+            intel: &intel,
+            web_findings: &[],
+            webshell_findings: &[],
+            tunnel_findings: &[],
+            artifacts: &[],
+            tls_summary: &tls_summary,
+            auth_lateral: None,
+            lan_anomaly: None,
+            diagnostics: &[],
+        };
+        let bundle = export_evidence_bundle(&input, &out_dir, &opts).expect("export bundle");
+        for fname in ["report.json", "storyline.csv", "report.md", "report.html"] {
+            let content = std::fs::read_to_string(bundle.out_dir.join(fname)).unwrap();
+            for leaked in [
+                "198.51.100.77",
+                "198.51.100.78",
+                "198.51.100.79",
+                "c2.evil.test",
+                "alice@example.org",
+                "bob@example.net",
+            ] {
+                assert!(
+                    !content.contains(leaked),
+                    "leaked `{leaked}` in {fname}: {content}"
+                );
+            }
+        }
     }
 
     #[test]

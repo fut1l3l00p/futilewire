@@ -83,6 +83,8 @@ pub struct MergePcapReport {
     pub inputs: Vec<MergeInputSummary>,
     #[serde(default)]
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Parse a CLI clock-skew offset specification `<IDX=MS>` (1-based input index).
@@ -118,17 +120,15 @@ pub fn parse_merge_offset(spec: &str, input_count: usize) -> Result<MergeOffset,
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn check_outside_all_inputs(inputs: &[PathBuf], dir: &Path) -> Result<(), CoreError> {
@@ -743,11 +743,19 @@ impl StreamCursor {
         }
     }
 
-    fn next_packet(&mut self) -> Result<Option<(PendingPacket, u64)>, CoreError> {
+    fn next_packet(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<(PendingPacket, u64)>, CoreError> {
         if self.eof {
             return Ok(None);
         }
+        let mut skip_steps = 0u64;
         loop {
+            if skip_steps & 1023 == 0 {
+                check_cancelled(cancel)?;
+            }
+            skip_steps = skip_steps.wrapping_add(1);
             match &mut self.kind {
                 CursorKind::Pcap {
                     le,
@@ -1167,7 +1175,7 @@ pub fn merge_captures_cancellable(
     let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(cursors.len());
 
     for (idx, cursor) in cursors.iter_mut().enumerate() {
-        if let Some((pkt, seq)) = cursor.next_packet()? {
+        if let Some((pkt, seq)) = cursor.next_packet(cancel)? {
             heap.push(Reverse(HeapEntry {
                 ts_us: pkt.adjusted_ts_us,
                 input_idx: idx,
@@ -1179,11 +1187,27 @@ pub fn merge_captures_cancellable(
 
     let mut tick = 0u64;
     let mut total_written = 0u64;
+    let mut last_out_ts: Vec<Option<i64>> = vec![None; cursors.len()];
+    let mut non_monotonic_regressions: Vec<u64> = vec![0; cursors.len()];
+    let mut max_backward_us: Vec<i64> = vec![0; cursors.len()];
     while let Some(Reverse(entry)) = heap.pop() {
         if tick & 1023 == 0 {
             check_cancelled(cancel)?;
         }
         tick = tick.wrapping_add(1);
+
+        let input_idx = entry.input_idx;
+        if let Some(prev_ts) = last_out_ts[input_idx]
+            && entry.pkt.adjusted_ts_us < prev_ts
+        {
+            non_monotonic_regressions[input_idx] =
+                non_monotonic_regressions[input_idx].saturating_add(1);
+            let backward = prev_ts.saturating_sub(entry.pkt.adjusted_ts_us);
+            if backward > max_backward_us[input_idx] {
+                max_backward_us[input_idx] = backward;
+            }
+        }
+        last_out_ts[input_idx] = Some(entry.pkt.adjusted_ts_us);
 
         let key = (entry.pkt.link_type, entry.pkt.snaplen);
         let iface_id = if let Some(&id) = iface_map.get(&key) {
@@ -1205,7 +1229,7 @@ pub fn merge_captures_cancellable(
             cursors[entry.input_idx].packets_written.saturating_add(1);
         total_written = total_written.saturating_add(1);
 
-        if let Some((next_pkt, seq)) = cursors[entry.input_idx].next_packet()? {
+        if let Some((next_pkt, seq)) = cursors[entry.input_idx].next_packet(cancel)? {
             heap.push(Reverse(HeapEntry {
                 ts_us: next_pkt.adjusted_ts_us,
                 input_idx: entry.input_idx,
@@ -1225,7 +1249,7 @@ pub fn merge_captures_cancellable(
     let mut total_clamped = 0u64;
     let mut total_skipped_spb = 0u64;
     let mut any_sub_us = false;
-    let summaries = cursors
+    let summaries: Vec<MergeInputSummary> = cursors
         .into_iter()
         .map(|c| {
             total_skipped = total_skipped.saturating_add(c.packets_skipped);
@@ -1259,6 +1283,16 @@ pub fn merge_captures_cancellable(
                 .to_string(),
         );
     }
+    let mut warnings = Vec::new();
+    for (idx, &count) in non_monotonic_regressions.iter().enumerate() {
+        if count > 0 {
+            let summary = &summaries[idx];
+            warnings.push(format!(
+                "输入 #{}（{}）时间戳非单调：检测到 {} 处时间戳倒退，最大倒退 {} µs；未静默掩盖，已按文件顺序继续合并",
+                summary.index, summary.path, count, max_backward_us[idx]
+            ));
+        }
+    }
 
     Ok(MergePcapReport {
         output_path: output_path.display().to_string(),
@@ -1272,6 +1306,7 @@ pub fn merge_captures_cancellable(
         interface_count: iface_map.len(),
         inputs: summaries,
         notes,
+        warnings,
     })
 }
 
@@ -1757,6 +1792,64 @@ mod tests {
         assert!(merge_captures_cancellable(&[p1, p2], &through_symlink, &[], None).is_err());
         assert!(!real_dir.join("nested").exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn next_packet_checks_cancel_token_while_skipping_blocks() {
+        let base = unique_tmp("cancel_skip");
+        let in_a = base.join("in_a");
+        let in_b = base.join("in_b");
+        fs::create_dir_all(&in_a).unwrap();
+        fs::create_dir_all(&in_b).unwrap();
+        let p1 = in_a.join("a.pcap");
+        let p2 = in_b.join("b.pcap");
+        write_pcap(&p1, 1, &[(100, 0, eth_frame(1)), (101, 0, eth_frame(2))]);
+        write_pcap(&p2, 1, &[(102, 0, eth_frame(3))]);
+
+        let mut cursor = StreamCursor::open(1, &p1, 0).expect("open cursor");
+        let cancel = AtomicBool::new(false);
+        assert!(cursor.next_packet(Some(&cancel)).unwrap().is_some());
+        cancel.store(true, Ordering::Relaxed);
+        let err = match cursor.next_packet(Some(&cancel)) {
+            Ok(_) => panic!("cancel token must abort next_packet loop"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("取消"), "err={err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn merge_warns_on_per_input_non_monotonic_timestamps() {
+        let base = unique_tmp("non_monotonic");
+        let in_a = base.join("in_a");
+        let in_b = base.join("in_b");
+        let out_dir = base.join("out");
+        fs::create_dir_all(&in_a).unwrap();
+        fs::create_dir_all(&in_b).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let p1 = in_a.join("backwards.pcap");
+        let p2 = in_b.join("normal.pcap");
+        // Input #1 regresses from 100s to 99s; input #2 is monotonic.
+        write_pcap(&p1, 1, &[(100, 0, eth_frame(1)), (99, 0, eth_frame(2))]);
+        write_pcap(&p2, 1, &[(100, 500_000, eth_frame(3))]);
+
+        let out_path = out_dir.join("merged.pcapng");
+        let rep = merge_captures_cancellable(&[p1, p2], &out_path, &[], None).unwrap();
+        assert_eq!(rep.total_packets_written, 3);
+        assert_eq!(rep.warnings.len(), 1, "warnings={:?}", rep.warnings);
+        assert!(
+            rep.warnings[0].contains("输入 #1") && rep.warnings[0].contains("非单调"),
+            "warnings={:?}",
+            rep.warnings
+        );
+        assert!(
+            rep.warnings[0].contains("1 处时间戳倒退"),
+            "warnings={:?}",
+            rep.warnings
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

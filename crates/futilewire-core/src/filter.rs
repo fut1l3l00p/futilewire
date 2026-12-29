@@ -1,10 +1,11 @@
 //! Recursive-descent Wireshark-style display filter parser and evaluator.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 use crate::error::FilterError;
 use crate::model::{
@@ -15,55 +16,7 @@ use crate::protocols::{self, ParsedPacket};
 const MAX_RAW_CAPLEN: usize = 16 * 1024 * 1024;
 const MAX_FILTER_EXPR_LEN: usize = 4096;
 const MAX_FILTER_DEPTH: usize = 64;
-
-/// Fields whose values cannot be answered from sparse [`PacketMeta`] and
-/// therefore require reading and re-parsing the on-disk packet bytes.
-fn field_needs_raw(field: FieldId) -> bool {
-    matches!(
-        field,
-        FieldId::IpLen | FieldId::IpProto | FieldId::IpTtl | FieldId::TcpLen | FieldId::UdpLength
-    )
-}
-
-fn ast_needs_raw(expr: &Expr) -> bool {
-    match expr {
-        Expr::Or(a, b) | Expr::And(a, b) => ast_needs_raw(a) || ast_needs_raw(b),
-        Expr::Not(a) => ast_needs_raw(a),
-        Expr::Has(field)
-        | Expr::Compare { field, .. }
-        | Expr::Contains { field, .. }
-        | Expr::Matches { field, .. }
-        | Expr::In { field, .. } => field_needs_raw(*field),
-    }
-}
-
-fn field_uses_meta(field: FieldId) -> bool {
-    matches!(
-        field,
-        FieldId::HttpRequestMethod
-            | FieldId::HttpRequestUri
-            | FieldId::HttpRequestFullUri
-            | FieldId::HttpResponseCode
-            | FieldId::HttpHost
-            | FieldId::DnsQryName
-            | FieldId::TlsSni
-            | FieldId::TlsAlpn
-            | FieldId::TlsJa3
-            | FieldId::TlsJa3s
-    )
-}
-
-fn ast_uses_meta(expr: &Expr) -> bool {
-    match expr {
-        Expr::Or(a, b) | Expr::And(a, b) => ast_uses_meta(a) || ast_uses_meta(b),
-        Expr::Not(a) => ast_uses_meta(a),
-        Expr::Has(field)
-        | Expr::Compare { field, .. }
-        | Expr::Contains { field, .. }
-        | Expr::Matches { field, .. }
-        | Expr::In { field, .. } => field_uses_meta(*field),
-    }
-}
+const MAX_FILTER_REGEX_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldId {
@@ -123,6 +76,33 @@ enum FieldId {
     Smtp,
     Wlan,
     Bthci,
+    Modbus,
+    ModbusFunc,
+    ModbusUnit,
+    S7comm,
+    S7commFunc,
+    Iec104,
+    Iec104Type,
+    Dnp3,
+    Dnp3Func,
+    Enip,
+    CipService,
+    Bacnet,
+    BacnetService,
+    Opcua,
+    Can,
+    CanId,
+    CanExtended,
+    CanFd,
+    Uds,
+    UdsSid,
+    Obd,
+    Doip,
+    DoipType,
+    Someip,
+    SomeipService,
+    J1939,
+    J1939Pgn,
 }
 
 fn is_known_bare_tshark_proto(name: &str) -> bool {
@@ -265,6 +245,33 @@ fn resolve_field(name: &str) -> Result<FieldId, FilterError> {
         "smtp" => FieldId::Smtp,
         "wlan" => FieldId::Wlan,
         "bthci" | "bluetooth" => FieldId::Bthci,
+        "modbus" => FieldId::Modbus,
+        "modbus.func" | "modbus.func_code" => FieldId::ModbusFunc,
+        "modbus.unit" | "modbus.unit_id" => FieldId::ModbusUnit,
+        "s7comm" => FieldId::S7comm,
+        "s7comm.func" | "s7comm.param.func" => FieldId::S7commFunc,
+        "iec104" => FieldId::Iec104,
+        "iec104.type" | "iec104asdu.typeid" => FieldId::Iec104Type,
+        "dnp3" => FieldId::Dnp3,
+        "dnp3.func" | "dnp3.al.func" => FieldId::Dnp3Func,
+        "enip" | "cip" => FieldId::Enip,
+        "cip.service" => FieldId::CipService,
+        "bacnet" => FieldId::Bacnet,
+        "bacnet.service" | "bacapp.confirmed_service" => FieldId::BacnetService,
+        "opcua" => FieldId::Opcua,
+        "can" => FieldId::Can,
+        "can.id" => FieldId::CanId,
+        "can.extended" | "can.flags.ext" => FieldId::CanExtended,
+        "can.fd" | "can.flags.fd" => FieldId::CanFd,
+        "uds" => FieldId::Uds,
+        "uds.sid" => FieldId::UdsSid,
+        "obd" => FieldId::Obd,
+        "doip" => FieldId::Doip,
+        "doip.type" => FieldId::DoipType,
+        "someip" => FieldId::Someip,
+        "someip.service" => FieldId::SomeipService,
+        "j1939" => FieldId::J1939,
+        "j1939.pgn" => FieldId::J1939Pgn,
         _ => {
             if !name.is_empty()
                 && (name.contains('.') || is_known_bare_tshark_proto(&name.to_ascii_lowercase()))
@@ -637,8 +644,15 @@ impl Parser {
             Some(Token::Matches) => {
                 self.pos += 1;
                 let (pattern, _) = self.parse_literal()?;
-                let regex = Regex::new(&pattern)
-                    .map_err(|e| FilterError::Syntax(format!("无效正则表达式：{e}")))?;
+                let regex = RegexBuilder::new(&pattern)
+                    .size_limit(MAX_FILTER_REGEX_SIZE)
+                    .dfa_size_limit(MAX_FILTER_REGEX_SIZE)
+                    .build()
+                    .map_err(|e| {
+                        FilterError::Syntax(format!(
+                            "无效或超限正则表达式（编译体积上限 {MAX_FILTER_REGEX_SIZE} 字节）：{e}"
+                        ))
+                    })?;
                 Ok(Expr::Matches { field, regex })
             }
             Some(Token::In) => {
@@ -724,10 +738,96 @@ impl Scalar {
     }
 }
 
+struct RawPacket {
+    bytes: Vec<u8>,
+    parsed: ParsedPacket,
+}
+
+struct LazyPacket<'a> {
+    index: &'a CaptureIndex,
+    packet_idx: usize,
+    record: &'a PacketRecord,
+    file: &'a RefCell<Option<std::fs::File>>,
+    error: &'a RefCell<Option<FilterError>>,
+    raw: OnceCell<Option<RawPacket>>,
+    cancel: Option<&'a AtomicBool>,
+}
+
+impl<'a> LazyPacket<'a> {
+    fn try_load(&self) -> Result<Option<RawPacket>, FilterError> {
+        if filter_cancelled(self.cancel) {
+            return Err(FilterError::Io("过滤已取消".to_string()));
+        }
+        if self.record.caplen as usize > MAX_RAW_CAPLEN {
+            return Ok(None);
+        }
+        let mut file_slot = self.file.borrow_mut();
+        if file_slot.is_none() {
+            *file_slot = Some(self.index.open_verified_capture_file().map_err(|err| {
+                FilterError::Io(format!(
+                    "无法打开抓包文件 {}：{err}",
+                    self.index.path.display()
+                ))
+            })?);
+        }
+        let file = file_slot.as_mut().expect("capture file opened above");
+        if filter_cancelled(self.cancel) {
+            return Err(FilterError::Io("过滤已取消".to_string()));
+        }
+        let raw = self
+            .index
+            .read_packet_bytes_from(file, self.packet_idx)
+            .map_err(|err| FilterError::Io(format!("读取抓包数据失败：{err}")))?;
+        if filter_cancelled(self.cancel) {
+            return Err(FilterError::Io("过滤已取消".to_string()));
+        }
+        let normalized = self
+            .index
+            .normalize_btsnoop_bytes(self.packet_idx, self.record, &raw);
+        let parsed = protocols::parse_packet(normalized.as_ref(), self.record.link_type);
+        let bytes = match normalized {
+            std::borrow::Cow::Borrowed(_) => raw,
+            std::borrow::Cow::Owned(bytes) => bytes,
+        };
+        Ok(Some(RawPacket { bytes, parsed }))
+    }
+
+    fn load(&self) -> Option<&RawPacket> {
+        if let Some(cached) = self.raw.get() {
+            return cached.as_ref();
+        }
+        let loaded = match self.try_load() {
+            Ok(value) => value,
+            Err(err) => {
+                let mut slot = self.error.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+                None
+            }
+        };
+        let _ = self.raw.set(loaded);
+        self.raw.get().and_then(|value| value.as_ref())
+    }
+
+    fn parsed(&self) -> Option<&ParsedPacket> {
+        self.load().map(|raw| &raw.parsed)
+    }
+
+    fn bytes(&self) -> Option<&[u8]> {
+        self.load().map(|raw| raw.bytes.as_slice())
+    }
+
+    fn parsed_if_loaded(&self) -> Option<&ParsedPacket> {
+        self.raw.get()?.as_ref().map(|raw| &raw.parsed)
+    }
+}
+
 struct PacketCtx<'a> {
     record: &'a PacketRecord,
-    parsed: Option<&'a ParsedPacket>,
+    packet: &'a LazyPacket<'a>,
     meta: Option<&'a PacketMeta>,
+    meta_dropped: bool,
     index: usize,
     endpoints: Option<(IpAddr, IpAddr)>,
     stream: Option<&'a StreamSummary>,
@@ -736,31 +836,53 @@ struct PacketCtx<'a> {
     tcp_flags_fast: Option<u8>,
     tcp_stream_ord: &'a HashMap<u32, u32>,
     udp_stream_ord: &'a HashMap<u32, u32>,
+    ics_probe: OnceCell<Option<crate::ics::PacketIcsMatch>>,
+    iov_probe: OnceCell<Option<crate::iov::PacketIovMatch>>,
 }
 
 impl<'a> PacketCtx<'a> {
+    fn parsed(&self) -> Option<&ParsedPacket> {
+        self.packet.parsed()
+    }
+
+    fn parsed_if_loaded(&self) -> Option<&ParsedPacket> {
+        self.packet.parsed_if_loaded()
+    }
+
+    fn raw_bytes(&self) -> Option<&[u8]> {
+        self.packet.bytes()
+    }
+
     fn flags(&self) -> u16 {
-        self.record.proto_flags | self.parsed.map_or(0, |p| p.proto_flags)
+        self.record.proto_flags | self.parsed_if_loaded().map_or(0, |p| p.proto_flags)
     }
 
     fn tcp_len(&self) -> u32 {
-        self.parsed.map_or(0, |p| p.l4_payload_len as u32)
+        self.parsed().map_or(0, |p| p.l4_payload_len as u32)
     }
 
     fn udp_length(&self) -> u32 {
-        layer_field_number(self.parsed, "UDP", "udp.length").unwrap_or(0)
+        layer_field_number(self.parsed(), "UDP", "udp.length").unwrap_or(0)
     }
 
     fn layer_number(&self, layer: &str, field: &str) -> Option<u32> {
-        layer_field_number(self.parsed, layer, field)
+        layer_field_number(self.parsed(), layer, field)
+    }
+
+    fn endpoints(&self) -> Option<(IpAddr, IpAddr)> {
+        if let Some(ep) = self.endpoints {
+            return Some(ep);
+        }
+        let parsed = self.parsed_if_loaded()?;
+        Some((parsed.src_ip?, parsed.dst_ip?))
     }
 
     fn src_ip(&self) -> Option<IpAddr> {
-        self.endpoints.map(|(src, _)| src)
+        self.endpoints().map(|(src, _)| src)
     }
 
     fn dst_ip(&self) -> Option<IpAddr> {
-        self.endpoints.map(|(_, dst)| dst)
+        self.endpoints().map(|(_, dst)| dst)
     }
 
     fn src_port(&self) -> Option<u16> {
@@ -771,7 +893,7 @@ impl<'a> PacketCtx<'a> {
                 stream.src_port
             })
         } else {
-            self.parsed.and_then(|p| p.src_port)
+            self.parsed_if_loaded().and_then(|p| p.src_port)
         }
     }
 
@@ -783,87 +905,173 @@ impl<'a> PacketCtx<'a> {
                 stream.dst_port
             })
         } else {
-            self.parsed.and_then(|p| p.dst_port)
+            self.parsed_if_loaded().and_then(|p| p.dst_port)
         }
     }
 
-    fn http_method(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.http_method.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.http_method.as_deref()))
+    fn meta_or_loaded(
+        &self,
+        meta: impl Fn(&PacketMeta) -> Option<String>,
+        parsed: impl Fn(&ParsedPacket) -> Option<String>,
+    ) -> Option<String> {
+        if let Some(value) = self.parsed_if_loaded().and_then(&parsed) {
+            return Some(value);
+        }
+        if let Some(value) = self.meta.and_then(meta) {
+            return Some(value);
+        }
+        if self.meta_dropped {
+            return self.parsed().and_then(parsed);
+        }
+        None
     }
 
-    fn http_uri(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.http_uri.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.http_uri.as_deref()))
+    fn http_method(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.http_method.clone(), |p| p.http_method.clone())
     }
 
-    fn http_host(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.http_host.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.http_host.as_deref()))
+    fn http_uri(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.http_uri.clone(), |p| p.http_uri.clone())
+    }
+
+    fn http_host(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.http_host.clone(), |p| p.http_host.clone())
     }
 
     fn http_full_uri(&self) -> Option<String> {
         let uri = self.http_uri()?;
         if uri.starts_with("http://") || uri.starts_with("https://") {
-            return Some(uri.to_string());
+            return Some(uri);
         }
         match self.http_host() {
             Some(host) if !host.is_empty() => {
                 let sep = if uri.starts_with('/') { "" } else { "/" };
                 Some(format!("http://{host}{sep}{uri}"))
             }
-            _ => Some(uri.to_string()),
+            _ => Some(uri),
         }
     }
 
     fn http_status(&self) -> Option<u16> {
-        self.parsed
-            .and_then(|p| p.http_status)
-            .or_else(|| self.meta.and_then(|m| m.http_status))
+        if let Some(v) = self.parsed_if_loaded().and_then(|p| p.http_status) {
+            return Some(v);
+        }
+        if let Some(v) = self.meta.and_then(|m| m.http_status) {
+            return Some(v);
+        }
+        if self.meta_dropped {
+            return self.parsed().and_then(|p| p.http_status);
+        }
+        None
     }
 
-    fn dns_qname(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.dns_qname.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.dns_qname.as_deref()))
+    fn dns_qname(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.dns_qname.clone(), |p| p.dns_qname.clone())
     }
 
-    fn tls_sni(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.tls_sni.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.tls_sni.as_deref()))
+    fn tls_sni(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.tls_sni.clone(), |p| p.tls_sni.clone())
     }
 
-    fn tls_alpn(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.tls_alpn.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.tls_alpn.as_deref()))
+    fn tls_alpn(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.tls_alpn.clone(), |p| p.tls_alpn.clone())
     }
 
-    fn tls_ja3(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.tls_ja3.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.tls_ja3.as_deref()))
+    fn tls_ja3(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.tls_ja3.clone(), |p| p.tls_ja3.clone())
     }
 
-    fn tls_ja3s(&self) -> Option<&str> {
-        self.parsed
-            .and_then(|p| p.tls_ja3s.as_deref())
-            .or_else(|| self.meta.and_then(|m| m.tls_ja3s.as_deref()))
+    fn tls_ja3s(&self) -> Option<String> {
+        self.meta_or_loaded(|m| m.tls_ja3s.clone(), |p| p.tls_ja3s.clone())
     }
 
     fn tcp_flags(&self) -> Option<u8> {
         if self.flags() & proto::TCP != 0 {
             self.tcp_flags_fast
-                .or_else(|| self.parsed.map(|p| p.tcp_flags))
+                .or_else(|| self.parsed_if_loaded().map(|p| p.tcp_flags))
                 .or_else(|| self.meta.map(|m| m.tcp_flags))
         } else {
             None
         }
     }
+
+    fn ics_match(&self) -> Option<&crate::ics::PacketIcsMatch> {
+        self.ics_probe
+            .get_or_init(|| {
+                let parsed = self.parsed()?;
+                let bytes = self.raw_bytes()?;
+                let src_port = parsed.src_port;
+                let dst_port = parsed.dst_port;
+                if src_port.is_none() && dst_port.is_none() {
+                    return None;
+                }
+                crate::ics::probe_ics_packet(
+                    parsed.transport?,
+                    src_port.unwrap_or(0),
+                    dst_port.unwrap_or(0),
+                    parsed.l4_payload(bytes),
+                )
+            })
+            .as_ref()
+    }
+
+    fn iov_match(&self) -> Option<&crate::iov::PacketIovMatch> {
+        self.iov_probe
+            .get_or_init(|| {
+                let parsed = self.parsed()?;
+                let bytes = self.raw_bytes()?;
+                crate::iov::probe_iov_packet(
+                    self.record.link_type,
+                    bytes,
+                    parsed.transport,
+                    parsed.src_port,
+                    parsed.dst_port,
+                    parsed.l4_payload(bytes),
+                )
+            })
+            .as_ref()
+    }
+}
+
+fn ics_presence(ctx: &PacketCtx<'_>, protocol: crate::ics::IcsProtocol) -> Vec<Scalar> {
+    if ctx.ics_match().is_some_and(|m| m.protocol == protocol) {
+        vec![Scalar::Num(1)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn ics_number(
+    ctx: &PacketCtx<'_>,
+    protocol: crate::ics::IcsProtocol,
+    pick: impl FnOnce(&crate::ics::PacketIcsMatch) -> Option<u16>,
+) -> Vec<Scalar> {
+    ctx.ics_match()
+        .filter(|m| m.protocol == protocol)
+        .and_then(pick)
+        .map(|v| vec![Scalar::Num(v as i128)])
+        .unwrap_or_default()
+}
+
+fn iov_presence(
+    ctx: &PacketCtx<'_>,
+    predicate: impl FnOnce(&crate::iov::PacketIovMatch) -> bool,
+) -> Vec<Scalar> {
+    if ctx.iov_match().is_some_and(predicate) {
+        vec![Scalar::Num(1)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn iov_number(
+    ctx: &PacketCtx<'_>,
+    pick: impl FnOnce(&crate::iov::PacketIovMatch) -> Option<u32>,
+) -> Vec<Scalar> {
+    ctx.iov_match()
+        .and_then(pick)
+        .map(|v| vec![Scalar::Num(v as i128)])
+        .unwrap_or_default()
 }
 
 fn layer_field_number(
@@ -1136,11 +1344,11 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::HttpRequestMethod => ctx
             .http_method()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::HttpRequestUri => ctx
             .http_uri()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::HttpRequestFullUri => ctx
             .http_full_uri()
@@ -1152,7 +1360,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
             .unwrap_or_default(),
         FieldId::HttpHost => ctx
             .http_host()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::Dns => {
             if flags & proto::DNS != 0 {
@@ -1163,7 +1371,7 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::DnsQryName => ctx
             .dns_qname()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::Tls => {
             if flags & proto::TLS != 0 {
@@ -1174,19 +1382,19 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
         }
         FieldId::TlsSni => ctx
             .tls_sni()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::TlsAlpn => ctx
             .tls_alpn()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::TlsJa3 => ctx
             .tls_ja3()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::TlsJa3s => ctx
             .tls_ja3s()
-            .map(|s| vec![Scalar::Str(s.to_string())])
+            .map(|s| vec![Scalar::Str(s)])
             .unwrap_or_default(),
         FieldId::Ftp => {
             if flags & proto::FTP != 0 {
@@ -1216,6 +1424,39 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
                 Vec::new()
             }
         }
+        FieldId::Modbus => ics_presence(ctx, crate::ics::IcsProtocol::ModbusTcp),
+        FieldId::ModbusFunc => ics_number(ctx, crate::ics::IcsProtocol::ModbusTcp, |m| m.func_code),
+        FieldId::ModbusUnit => {
+            ics_number(ctx, crate::ics::IcsProtocol::ModbusTcp, |m| m.unit_or_addr)
+        }
+        FieldId::S7comm => ics_presence(ctx, crate::ics::IcsProtocol::S7comm),
+        FieldId::S7commFunc => ics_number(ctx, crate::ics::IcsProtocol::S7comm, |m| m.func_code),
+        FieldId::Iec104 => ics_presence(ctx, crate::ics::IcsProtocol::Iec104),
+        FieldId::Iec104Type => ics_number(ctx, crate::ics::IcsProtocol::Iec104, |m| m.func_code),
+        FieldId::Dnp3 => ics_presence(ctx, crate::ics::IcsProtocol::Dnp3),
+        FieldId::Dnp3Func => ics_number(ctx, crate::ics::IcsProtocol::Dnp3, |m| m.func_code),
+        FieldId::Enip => ics_presence(ctx, crate::ics::IcsProtocol::EtherNetIp),
+        FieldId::CipService => {
+            ics_number(ctx, crate::ics::IcsProtocol::EtherNetIp, |m| m.func_code)
+        }
+        FieldId::Bacnet => ics_presence(ctx, crate::ics::IcsProtocol::BacnetIp),
+        FieldId::BacnetService => {
+            ics_number(ctx, crate::ics::IcsProtocol::BacnetIp, |m| m.func_code)
+        }
+        FieldId::Opcua => ics_presence(ctx, crate::ics::IcsProtocol::OpcUa),
+        FieldId::Can => iov_presence(ctx, |m| m.is_can),
+        FieldId::CanId => iov_number(ctx, |m| if m.is_can { m.can_id } else { None }),
+        FieldId::CanExtended => iov_number(ctx, |m| m.is_can.then_some(u32::from(m.can_extended))),
+        FieldId::CanFd => iov_number(ctx, |m| m.is_can.then_some(u32::from(m.can_fd))),
+        FieldId::Uds => iov_presence(ctx, |m| m.uds_sid.is_some()),
+        FieldId::UdsSid => iov_number(ctx, |m| m.uds_sid.map(u32::from)),
+        FieldId::Obd => iov_presence(ctx, |m| m.is_obd),
+        FieldId::Doip => iov_presence(ctx, |m| m.doip_type.is_some()),
+        FieldId::DoipType => iov_number(ctx, |m| m.doip_type.map(u32::from)),
+        FieldId::Someip => iov_presence(ctx, |m| m.someip_service.is_some()),
+        FieldId::SomeipService => iov_number(ctx, |m| m.someip_service.map(u32::from)),
+        FieldId::J1939 => iov_presence(ctx, |m| m.j1939_pgn.is_some()),
+        FieldId::J1939Pgn => iov_number(ctx, |m| m.j1939_pgn),
     }
 }
 
@@ -1360,6 +1601,8 @@ fn eval(expr: &Expr, ctx: &PacketCtx<'_>) -> bool {
                     | FieldId::TcpFlagsUrg
                     | FieldId::TcpFlagsEce
                     | FieldId::TcpFlagsCwr
+                    | FieldId::CanExtended
+                    | FieldId::CanFd
             ) {
                 values
                     .first()
@@ -1438,20 +1681,34 @@ fn eval(expr: &Expr, ctx: &PacketCtx<'_>) -> bool {
     }
 }
 
-/// Evaluate a display-filter expression and return matching 0-based packet indices.
-pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, FilterError> {
+fn filter_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+const FILTER_CANCELED_MSG: &str = "过滤已取消";
+
+fn filter_packets_inner(
+    index: &CaptureIndex,
+    expr: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u32>, FilterError> {
+    if filter_cancelled(cancel) {
+        return Err(FilterError::Io(FILTER_CANCELED_MSG.to_string()));
+    }
     let trimmed = expr.trim();
     if trimmed.is_empty() {
         return Ok((0..index.packets.len() as u32).collect());
     }
     let ast = parse_filter(trimmed)?;
-    let needs_raw = ast_needs_raw(&ast) || (index.stats.meta_dropped > 0 && ast_uses_meta(&ast));
 
     let mut tcp_stream_ord = HashMap::new();
     let mut udp_stream_ord = HashMap::new();
     let mut next_tcp_stream = 0u32;
     let mut next_udp_stream = 0u32;
-    for stream in &index.streams {
+    for (ord, stream) in index.streams.iter().enumerate() {
+        if ord & 1023 == 0 && filter_cancelled(cancel) {
+            return Err(FilterError::Io(FILTER_CANCELED_MSG.to_string()));
+        }
         match stream.proto {
             TransportProto::Tcp => {
                 tcp_stream_ord.insert(stream.id, next_tcp_stream);
@@ -1465,63 +1722,91 @@ pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, Filt
         }
     }
 
-    let mut file: Option<std::fs::File> = None;
+    let file_slot: RefCell<Option<std::fs::File>> = RefCell::new(None);
     let mut out = Vec::new();
-    let mut raw = Vec::new();
 
     for (i, record) in index.packets.iter().enumerate() {
+        if i & 1023 == 0 && filter_cancelled(cancel) {
+            return Err(FilterError::Io(FILTER_CANCELED_MSG.to_string()));
+        }
         let meta = index.meta.get(&(i as u32));
-        let mut parsed_storage: Option<ParsedPacket> = None;
-        let parse_needed = needs_raw && record.caplen as usize <= MAX_RAW_CAPLEN;
-        if parse_needed {
-            if file.is_none() {
-                file = Some(std::fs::File::open(&index.path).map_err(|err| {
-                    FilterError::Io(format!("无法打开抓包文件 {}：{err}", index.path.display()))
-                })?);
-            }
-            let f = file.as_mut().expect("capture file opened above");
-            f.seek(SeekFrom::Start(record.file_offset))
-                .map_err(|err| FilterError::Io(format!("定位抓包数据失败：{err}")))?;
-            raw.resize(record.caplen as usize, 0);
-            f.read_exact(&mut raw)
-                .map_err(|err| FilterError::Io(format!("读取抓包数据失败：{err}")))?;
-            let normalized = index.normalize_btsnoop_bytes(i, record, &raw);
-            parsed_storage = Some(protocols::parse_packet(
-                normalized.as_ref(),
-                record.link_type,
-            ));
-        }
-        let parsed = parsed_storage.as_ref();
-        let mut endpoints = index.packet_endpoints_with_fallback(i);
-        if endpoints.is_none()
-            && let Some(p) = parsed
-            && let (Some(src), Some(dst)) = (p.src_ip, p.dst_ip)
-        {
-            endpoints = Some((src, dst));
-        }
+        let endpoints = index.packet_endpoints_with_fallback(i);
         let stream = if record.stream_id != NO_STREAM {
             index.streams.get(record.stream_id as usize)
         } else {
             None
         };
-        let ctx = PacketCtx {
-            record,
-            parsed,
-            meta,
-            index: i,
-            endpoints,
-            stream,
-            is_b2a: index.packet_is_b2a_fast(i),
-            has_ts: index.packet_has_timestamp(i),
-            tcp_flags_fast: index.packet_tcp_flags_fast(i),
-            tcp_stream_ord: &tcp_stream_ord,
-            udp_stream_ord: &udp_stream_ord,
+        let error_slot: RefCell<Option<FilterError>> = RefCell::new(None);
+        let matched = {
+            let lazy = LazyPacket {
+                index,
+                packet_idx: i,
+                record,
+                file: &file_slot,
+                error: &error_slot,
+                raw: OnceCell::new(),
+                cancel,
+            };
+            let ctx = PacketCtx {
+                record,
+                packet: &lazy,
+                meta,
+                meta_dropped: index.stats.meta_dropped > 0,
+                index: i,
+                endpoints,
+                stream,
+                is_b2a: index.packet_is_b2a_fast(i),
+                has_ts: index.packet_has_timestamp(i),
+                tcp_flags_fast: index.packet_tcp_flags_fast(i),
+                tcp_stream_ord: &tcp_stream_ord,
+                udp_stream_ord: &udp_stream_ord,
+                ics_probe: OnceCell::new(),
+                iov_probe: OnceCell::new(),
+            };
+            eval(&ast, &ctx)
         };
-        if eval(&ast, &ctx) {
+        if let Some(err) = error_slot.into_inner() {
+            return Err(err);
+        }
+        if matched {
             out.push(i as u32);
         }
     }
+    if filter_cancelled(cancel) {
+        return Err(FilterError::Io(FILTER_CANCELED_MSG.to_string()));
+    }
     Ok(out)
+}
+
+/// Evaluate a display-filter expression and return matching 0-based packet indices.
+pub fn filter_packets(index: &CaptureIndex, expr: &str) -> Result<Vec<u32>, FilterError> {
+    filter_packets_inner(index, expr, None)
+}
+
+/// Evaluate a display-filter expression with cancellation support, preserving [`FilterError`].
+pub fn filter_packets_with_cancel(
+    index: &CaptureIndex,
+    expr: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u32>, FilterError> {
+    filter_packets_inner(index, expr, cancel)
+}
+
+/// Cancellable variant of [`filter_packets`] returning 0-based `usize` indices.
+/// Cancellation is checked every 1024 packets, during stream setup, and before
+/// on-demand raw packet reads.
+pub fn filter_packets_cancellable(
+    index: &CaptureIndex,
+    expr: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<usize>, String> {
+    match filter_packets_inner(index, expr, cancel) {
+        Ok(v) => Ok(v.into_iter().map(|i| i as usize).collect()),
+        Err(FilterError::Io(msg)) if msg == FILTER_CANCELED_MSG => {
+            Err(FILTER_CANCELED_MSG.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -1963,6 +2248,469 @@ mod tests {
         );
         assert_eq!(
             filter_packets(&index, &format!("tls.ja3s == \"{expected_ja3s}\"")).unwrap(),
+            vec![1]
+        );
+    }
+
+    fn test_write_pcap(name: &str, network: u32, packets: &[Vec<u8>]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join("futilewire_filter_ics_iov_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "{}_{}_{}.pcap",
+            name,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut data = Vec::new();
+        data.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&65535u32.to_le_bytes());
+        data.extend_from_slice(&network.to_le_bytes());
+        for (i, pkt) in packets.iter().enumerate() {
+            let sec = 1_700_000_000u32 + i as u32;
+            data.extend_from_slice(&sec.to_le_bytes());
+            data.extend_from_slice(&(i as u32 * 1000).to_le_bytes());
+            data.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            data.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            data.extend_from_slice(pkt);
+        }
+        std::fs::write(&path, data).expect("write synthetic pcap");
+        path
+    }
+
+    struct TestFileCleanup(std::path::PathBuf);
+    impl Drop for TestFileCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn test_ipv4_packet(proto_num: u8, src: [u8; 4], dst: [u8; 4], l4: &[u8]) -> Vec<u8> {
+        let mut p = Vec::with_capacity(14 + 20 + l4.len());
+        p.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        p.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        p.extend_from_slice(&0x0800u16.to_be_bytes());
+        p.push(0x45);
+        p.push(0x00);
+        p.extend_from_slice(&((20 + l4.len()) as u16).to_be_bytes());
+        p.extend_from_slice(&0x0001u16.to_be_bytes());
+        p.extend_from_slice(&0x4000u16.to_be_bytes());
+        p.push(64);
+        p.push(proto_num);
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(l4);
+        p
+    }
+
+    fn test_tcp_packet(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = Vec::with_capacity(20 + payload.len());
+        tcp.extend_from_slice(&sport.to_be_bytes());
+        tcp.extend_from_slice(&dport.to_be_bytes());
+        tcp.extend_from_slice(&1000u32.to_be_bytes());
+        tcp.extend_from_slice(&0u32.to_be_bytes());
+        tcp.push(0x50);
+        tcp.push(0x18);
+        tcp.extend_from_slice(&0xffffu16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(payload);
+        test_ipv4_packet(6, src, dst, &tcp)
+    }
+
+    fn test_udp_packet(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut udp = Vec::with_capacity(8 + payload.len());
+        udp.extend_from_slice(&sport.to_be_bytes());
+        udp.extend_from_slice(&dport.to_be_bytes());
+        udp.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+        udp.extend_from_slice(&0u16.to_be_bytes());
+        udp.extend_from_slice(payload);
+        test_ipv4_packet(17, src, dst, &udp)
+    }
+
+    fn test_modbus_frame(tid: u16, unit: u8, pdu: &[u8]) -> Vec<u8> {
+        let len = (1 + pdu.len()) as u16;
+        let mut f = Vec::with_capacity(6 + len as usize);
+        f.extend_from_slice(&tid.to_be_bytes());
+        f.extend_from_slice(&0u16.to_be_bytes());
+        f.extend_from_slice(&len.to_be_bytes());
+        f.push(unit);
+        f.extend_from_slice(pdu);
+        f
+    }
+
+    fn test_s7_frame(func: u8) -> Vec<u8> {
+        let rosctr = 0x01u8;
+        let tpkt_len = 4 + 3 + 10 + 1;
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0x03, 0x00]);
+        f.extend_from_slice(&(tpkt_len as u16).to_be_bytes());
+        f.extend_from_slice(&[0x02, 0xF0, 0x80]);
+        f.push(0x32);
+        f.push(rosctr);
+        f.extend_from_slice(&0u16.to_be_bytes());
+        f.extend_from_slice(&1u16.to_be_bytes());
+        f.extend_from_slice(&1u16.to_be_bytes());
+        f.extend_from_slice(&0u16.to_be_bytes());
+        f.push(func);
+        f
+    }
+
+    fn test_opcua_hel() -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(b"HELF");
+        f.extend_from_slice(&32u32.to_le_bytes());
+        f.extend_from_slice(&[0u8; 24]);
+        f
+    }
+
+    fn test_iec104_iframe(type_id: u8) -> Vec<u8> {
+        let mut asdu = vec![type_id, 0x01, 0x06, 0x00];
+        asdu.extend_from_slice(&1u16.to_le_bytes());
+        asdu.extend_from_slice(&[0u8, 0, 0, 0x01]);
+        let mut f = vec![0x68, (4 + asdu.len()) as u8, 0x02, 0x00, 0x02, 0x00];
+        f.extend_from_slice(&asdu);
+        f
+    }
+
+    fn test_dnp3_frame(func: u8) -> Vec<u8> {
+        let user = [0xC0u8, 0xC0, func, 0x3C, 0x01];
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0x05, 0x64, (user.len() + 5) as u8, 0xC4]);
+        f.extend_from_slice(&10u16.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        let header_crc = crate::ics::dnp3_crc16(&f[..8]);
+        f.extend_from_slice(&header_crc.to_le_bytes());
+        for chunk in user.chunks(16) {
+            f.extend_from_slice(chunk);
+            let crc = crate::ics::dnp3_crc16(chunk);
+            f.extend_from_slice(&crc.to_le_bytes());
+        }
+        f
+    }
+
+    fn test_enip_frame(service: u8) -> Vec<u8> {
+        let cip = [service, 0x00, 0x20, 0x01, 0x24, 0x01];
+        let mut cpf = Vec::new();
+        cpf.extend_from_slice(&2u16.to_le_bytes());
+        cpf.extend_from_slice(&0u16.to_le_bytes());
+        cpf.extend_from_slice(&0u16.to_le_bytes());
+        cpf.extend_from_slice(&0x00B2u16.to_le_bytes());
+        cpf.extend_from_slice(&(cip.len() as u16).to_le_bytes());
+        cpf.extend_from_slice(&cip);
+        let mut f = Vec::new();
+        f.extend_from_slice(&0x006Fu16.to_le_bytes());
+        f.extend_from_slice(&((cpf.len() + 6) as u16).to_le_bytes());
+        f.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&[0u8; 8]);
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&[0u8; 6]);
+        f.extend_from_slice(&cpf);
+        f
+    }
+
+    fn test_bacnet_frame(service: u8) -> Vec<u8> {
+        let npdu = [0x01u8, 0x04, 0x00, 0x05, 0x01, service];
+        let total = 4 + npdu.len();
+        let mut f = vec![0x81, 0x0A];
+        f.extend_from_slice(&(total as u16).to_be_bytes());
+        f.extend_from_slice(&npdu);
+        f
+    }
+
+    #[test]
+    fn filters_ics_fields_match_modbus_s7comm_opcua() {
+        let modbus_read = test_modbus_frame(1, 2, &[0x03, 0x00, 0x00, 0x00, 0x01]);
+        let modbus_write = test_modbus_frame(2, 1, &[0x06, 0x00, 0x0A, 0x12, 0x34]);
+        let packets = vec![
+            test_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 502, &modbus_write),
+            test_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40001, 502, &modbus_read),
+            test_tcp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 3],
+                40002,
+                102,
+                &test_s7_frame(0x05),
+            ),
+            test_tcp_packet([10, 0, 0, 1], [10, 0, 0, 4], 40003, 4840, &test_opcua_hel()),
+        ];
+        let path = test_write_pcap("ics", 1, &packets);
+        let _cleanup = TestFileCleanup(path.clone());
+        let index =
+            crate::reader::index_capture(&path, &crate::model::ReassemblyConfig::default(), |_| {})
+                .expect("index synthetic ICS pcap");
+
+        assert_eq!(filter_packets(&index, "modbus").unwrap(), vec![0, 1]);
+        assert_eq!(
+            filter_packets(&index, "modbus && modbus.func == 6").unwrap(),
+            vec![0]
+        );
+        assert_eq!(filter_packets(&index, "modbus.unit == 1").unwrap(), vec![0]);
+        assert_eq!(filter_packets(&index, "s7comm").unwrap(), vec![2]);
+        assert_eq!(filter_packets(&index, "s7comm.func == 5").unwrap(), vec![2]);
+        assert_eq!(filter_packets(&index, "opcua").unwrap(), vec![3]);
+        assert_eq!(
+            filter_packets(&index, "cip || bacnet || iec104 || dnp3").unwrap(),
+            Vec::<u32>::new()
+        );
+    }
+
+    #[test]
+    fn filters_all_ics_protocols_and_wireshark_aliases() {
+        let modbus = test_modbus_frame(1, 1, &[0x06, 0x00, 0x0A, 0x12, 0x34]);
+        let packets = vec![
+            test_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40100, 502, &modbus),
+            test_tcp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 3],
+                40101,
+                102,
+                &test_s7_frame(0x05),
+            ),
+            test_tcp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 4],
+                40102,
+                2404,
+                &test_iec104_iframe(45),
+            ),
+            test_udp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 5],
+                40103,
+                20000,
+                &test_dnp3_frame(1),
+            ),
+            test_tcp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 6],
+                40104,
+                44818,
+                &test_enip_frame(0x0E),
+            ),
+            test_udp_packet(
+                [10, 0, 0, 1],
+                [10, 0, 0, 7],
+                40105,
+                47808,
+                &test_bacnet_frame(12),
+            ),
+            test_tcp_packet([10, 0, 0, 1], [10, 0, 0, 8], 40106, 4840, &test_opcua_hel()),
+        ];
+        let path = test_write_pcap("ics_all", 1, &packets);
+        let _cleanup = TestFileCleanup(path.clone());
+        let index =
+            crate::reader::index_capture(&path, &crate::model::ReassemblyConfig::default(), |_| {})
+                .expect("index synthetic all-ICS pcap");
+
+        assert_eq!(filter_packets(&index, "modbus").unwrap(), vec![0]);
+        assert_eq!(
+            filter_packets(&index, "modbus && modbus.func_code == 6").unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&index, "modbus.unit_id == 1").unwrap(),
+            vec![0]
+        );
+        assert_eq!(filter_packets(&index, "s7comm").unwrap(), vec![1]);
+        assert_eq!(
+            filter_packets(&index, "s7comm.param.func == 5").unwrap(),
+            vec![1]
+        );
+        assert_eq!(filter_packets(&index, "iec104").unwrap(), vec![2]);
+        assert_eq!(
+            filter_packets(&index, "iec104.type == 45").unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            filter_packets(&index, "iec104asdu.typeid == 45").unwrap(),
+            vec![2]
+        );
+        assert_eq!(filter_packets(&index, "dnp3").unwrap(), vec![3]);
+        assert_eq!(filter_packets(&index, "dnp3.func == 1").unwrap(), vec![3]);
+        assert_eq!(
+            filter_packets(&index, "dnp3.al.func == 1").unwrap(),
+            vec![3]
+        );
+        assert_eq!(filter_packets(&index, "cip").unwrap(), vec![4]);
+        assert_eq!(
+            filter_packets(&index, "cip.service == 0x0e").unwrap(),
+            vec![4]
+        );
+        assert_eq!(filter_packets(&index, "bacnet").unwrap(), vec![5]);
+        assert_eq!(
+            filter_packets(&index, "bacnet.service == 12").unwrap(),
+            vec![5]
+        );
+        assert_eq!(
+            filter_packets(&index, "bacapp.confirmed_service == 12").unwrap(),
+            vec![5]
+        );
+        assert_eq!(filter_packets(&index, "opcua").unwrap(), vec![6]);
+    }
+
+    #[test]
+    fn filters_iov_fields_match_can_uds_j1939_doip_someip() {
+        fn socketcan_raw(raw_id: u32, dlc: u8, flags: u8, data: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(8 + data.len());
+            v.extend_from_slice(&raw_id.to_be_bytes());
+            v.push(dlc);
+            v.push(flags);
+            v.push(0);
+            v.push(0);
+            v.extend_from_slice(data);
+            v
+        }
+        fn can_std(id: u16, data: &[u8]) -> Vec<u8> {
+            socketcan_raw(id as u32, data.len() as u8, 0, data)
+        }
+        fn can_fd(id: u16, data: &[u8]) -> Vec<u8> {
+            socketcan_raw(id as u32, data.len() as u8, 0x05, data)
+        }
+        fn can_ext(id: u32, data: &[u8]) -> Vec<u8> {
+            socketcan_raw(0x8000_0000 | id, data.len() as u8, 0, data)
+        }
+
+        let can_packets = vec![
+            can_std(0x7E0, &[0x02, 0x27, 0x01, 0, 0, 0, 0, 0]),
+            can_std(0x7DF, &[0x02, 0x01, 0x0D, 0, 0, 0, 0, 0]),
+            can_fd(0x200, &[0u8; 12]),
+            can_ext(0x0CF0_0400, &[0, 0, 0, 0x40, 0x1F, 0, 0, 0]),
+        ];
+        let can_path = test_write_pcap(
+            "iov_can",
+            u32::from(crate::model::linktype::CAN_SOCKETCAN),
+            &can_packets,
+        );
+        let _can_cleanup = TestFileCleanup(can_path.clone());
+        let can_index = crate::reader::index_capture(
+            &can_path,
+            &crate::model::ReassemblyConfig::default(),
+            |_| {},
+        )
+        .expect("index synthetic CAN pcap");
+
+        assert_eq!(filter_packets(&can_index, "can").unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(
+            filter_packets(&can_index, "can && can.id == 0x7e0").unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.id == 2016").unwrap(),
+            vec![0]
+        );
+        assert_eq!(filter_packets(&can_index, "can.extended").unwrap(), vec![3]);
+        assert_eq!(
+            filter_packets(&can_index, "can.extended == 1").unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.extended == 0").unwrap(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(filter_packets(&can_index, "can.fd == 1").unwrap(), vec![2]);
+        assert_eq!(
+            filter_packets(&can_index, "can.fd == true").unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.flags.ext == 1").unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.flags.fd == 1").unwrap(),
+            vec![2]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.fd == 0").unwrap(),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.id == 0x0cf00400").unwrap(),
+            vec![3]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "can.id == 0x0cf00400 && can.extended == 0").unwrap(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(filter_packets(&can_index, "uds").unwrap(), vec![0]);
+        assert_eq!(
+            filter_packets(&can_index, "uds.sid == 0x27").unwrap(),
+            vec![0]
+        );
+        assert_eq!(
+            filter_packets(&can_index, "uds.sid == 39").unwrap(),
+            vec![0]
+        );
+        assert_eq!(filter_packets(&can_index, "obd").unwrap(), vec![1]);
+        assert_eq!(filter_packets(&can_index, "j1939").unwrap(), vec![3]);
+        assert_eq!(
+            filter_packets(&can_index, "j1939.pgn == 61444").unwrap(),
+            vec![3]
+        );
+
+        let doip = {
+            let mut v = Vec::new();
+            v.push(0x02);
+            v.push(0xFD);
+            v.extend_from_slice(&0x8001u16.to_be_bytes());
+            v.extend_from_slice(&4u32.to_be_bytes());
+            v.extend_from_slice(&[0x0E, 0x00, 0x0E, 0x01]);
+            v
+        };
+        let someip = {
+            let mut v = Vec::new();
+            v.extend_from_slice(&0xFFFFu16.to_be_bytes());
+            v.extend_from_slice(&0x8100u16.to_be_bytes());
+            v.extend_from_slice(&8u32.to_be_bytes());
+            v.extend_from_slice(&0u16.to_be_bytes());
+            v.extend_from_slice(&1u16.to_be_bytes());
+            v.push(0x01);
+            v.push(0x01);
+            v.push(0x02);
+            v.push(0x00);
+            v
+        };
+        let eth_packets = vec![
+            test_udp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 13400, &doip),
+            test_udp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40001, 30490, &someip),
+        ];
+        let eth_path = test_write_pcap("iov_eth", 1, &eth_packets);
+        let _eth_cleanup = TestFileCleanup(eth_path.clone());
+        let eth_index = crate::reader::index_capture(
+            &eth_path,
+            &crate::model::ReassemblyConfig::default(),
+            |_| {},
+        )
+        .expect("index synthetic DoIP/SOMEIP pcap");
+
+        assert_eq!(filter_packets(&eth_index, "doip").unwrap(), vec![0]);
+        assert_eq!(
+            filter_packets(&eth_index, "doip.type == 0x8001").unwrap(),
+            vec![0]
+        );
+        assert_eq!(filter_packets(&eth_index, "someip").unwrap(), vec![1]);
+        assert_eq!(
+            filter_packets(&eth_index, "someip.service == 0xffff").unwrap(),
             vec![1]
         );
     }

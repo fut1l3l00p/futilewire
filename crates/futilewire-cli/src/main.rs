@@ -10,13 +10,14 @@ use futilewire_core::{
     LanAnomalyReport, MAX_TUNNEL_FINDINGS, MAX_TUNNEL_STREAMS, MAX_WEBSHELL_FINDINGS,
     MAX_WEBSHELL_KEYS, ReassemblyConfig, Redactor, TlsSummary, WebshellKeyConfig, WifiReport,
     YaraMatch, analyze_auth_lateral, analyze_bluetooth, analyze_dns_covert, analyze_dns_deep,
-    analyze_icmp_covert, analyze_intel, analyze_lan_anomalies, analyze_mail, analyze_proxy_tunnels,
-    analyze_sql_blind, analyze_tls_summary, analyze_usb_hid, analyze_webshells,
-    analyze_webshells_with_extra_keys, analyze_websocket, analyze_wifi, audit_http_transactions,
-    auto_decode, build_storyline, compile_yara_rules, export_artifact, export_evidence_bundle,
-    export_subpcap_all, export_subpcap_by_indices, export_subpcap_by_ranges,
-    extend_storyline_with_m4, extract_artifacts, extract_candidate_keys_from_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    analyze_icmp_covert, analyze_ics, analyze_intel, analyze_iov, analyze_lan_anomalies,
+    analyze_mail, analyze_proxy_tunnels, analyze_sql_blind, analyze_tls_summary, analyze_usb_hid,
+    analyze_webshells, analyze_webshells_with_extra_keys, analyze_websocket, analyze_wifi,
+    audit_http_transactions, auto_decode, build_storyline, compile_yara_rules, export_artifact,
+    export_evidence_bundle, export_subpcap_all, export_subpcap_by_indices,
+    export_subpcap_by_ranges, extend_storyline_with_ics_iov, extend_storyline_with_m4,
+    extract_artifacts, extract_candidate_keys_from_artifacts, extract_http_transactions,
+    filter_packets, find_default_clues, index_capture, is_yara_enabled, load_dbc_file,
     load_noise_whitelist_file, load_redaction_config_file, load_webshell_key_file,
     load_yara_rules_file, parse_frame_ranges, redact_storyline_report, render_hc22000,
     render_storyline_markdown, run_decode_chain, scan_bytes_with_compiled, search_clues,
@@ -336,6 +337,38 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// 工控/OT 协议专项分析（Modbus/S7comm/IEC-104/DNP3/EtherNet-IP/BACnet/OPC UA）
+    Ics {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 最多输出前 N 条事件/异常/设备
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// 将报告写入指定新文件（禁止位于抓包目录树内，禁止覆盖）
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 车联网/IoV 专项分析（CAN/CAN-FD/UDS/OBD-II/DoIP/SOME/IP/J1939 + 可选 DBC 波形）
+    #[command(visible_alias = "can")]
+    Iov {
+        /// PCAP / PCAPNG / btsnoop 路径
+        file: PathBuf,
+        /// 可选 DBC 信号数据库文件路径（只读单句柄加载）
+        #[arg(long)]
+        dbc: Option<PathBuf>,
+        /// 最多输出前 N 条事件/异常/CAN ID/DBC 波形
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// 将报告写入指定新文件（禁止位于抓包目录树内，禁止覆盖）
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// 以 JSON 格式输出
+        #[arg(long)]
+        json: bool,
+    },
     /// 纯 Rust RFC 6455 WebSocket 帧重组与消息预览
     Websocket {
         /// PCAP / PCAPNG / btsnoop 路径
@@ -514,14 +547,55 @@ fn ensure_output_outside_capture_tree(file: &Path, out: &Path) -> Result<(), Str
     Ok(())
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn ensure_existing_ancestors_are_real_dirs(out: &Path) -> Result<(), String> {
+    let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    for ancestor in parent.ancestors() {
+        let norm = if ancestor.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            ancestor
+        };
+        match std::fs::symlink_metadata(norm) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "安全拒绝：输出路径祖先是符号链接、重解析点或非目录 {}",
+                        norm.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(format!("无法校验输出路径祖先 {}：{err}", norm.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write bytes exclusively to a new file outside the capture directory tree,
-/// refusing symlinks, directories, and existing regular/hard-linked files.
+/// refusing symlinks/reparse points, directories, and existing regular/hard-linked files.
 fn safe_write_new_file(capture: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
     ensure_output_outside_capture_tree(capture, out)?;
+    ensure_existing_ancestors_are_real_dirs(out)?;
     if let Ok(meta) = std::fs::symlink_metadata(out) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
             return Err(format!(
-                "安全拒绝：目标路径是符号链接或非常规文件 {}",
+                "安全拒绝：目标路径是符号链接、重解析点或非常规文件 {}",
                 out.display()
             ));
         }
@@ -532,6 +606,7 @@ fn safe_write_new_file(capture: &Path, out: &Path, bytes: &[u8]) -> Result<(), S
     }
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败：{e}"))?;
+        ensure_existing_ancestors_are_real_dirs(out)?;
         ensure_output_outside_capture_tree(capture, out)?;
     }
     let mut opts = std::fs::OpenOptions::new();
@@ -551,6 +626,108 @@ fn safe_write_new_file(capture: &Path, out: &Path, bytes: &[u8]) -> Result<(), S
         return Err(format!("写入文件失败 {}：{e}", out.display()));
     }
     Ok(())
+}
+
+fn reject_existing_output_file(out: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(out) {
+        Ok(meta) => {
+            if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+                Err(format!(
+                    "安全拒绝：目标路径是符号链接、重解析点或非常规文件 {}",
+                    out.display()
+                ))
+            } else {
+                Err(format!(
+                    "安全拒绝：目标文件已存在（请指定新路径，防止覆盖证据）{}",
+                    out.display()
+                ))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("无法校验输出目标 {}：{err}", out.display())),
+    }
+}
+
+fn create_sibling_temp_path(dest: &Path) -> Result<PathBuf, String> {
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    for _ in 0..16 {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!(".futilewire_tmp.{}.{}.{}", std::process::id(), ts, seq);
+        let candidate = match parent {
+            Some(dir) => dir.join(&name),
+            None => PathBuf::from(&name),
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+            Err(err) => return Err(format!("无法校验临时输出路径：{err}")),
+        }
+    }
+    Err("无法生成唯一的临时输出路径".to_string())
+}
+
+fn commit_temp_file_exclusive(tmp: &Path, dest: &Path) -> Result<(), String> {
+    match std::fs::hard_link(tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+            "安全拒绝：目标文件已存在（请指定新路径，防止覆盖证据）{}",
+            dest.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                return Err(format!(
+                    "安全拒绝：目标文件已存在（请指定新路径，防止覆盖证据）{}",
+                    dest.display()
+                ));
+            }
+            std::fs::rename(tmp, dest)
+                .map_err(|e| format!("提交输出文件失败 {}：{e}", dest.display()))
+        }
+        Err(err) => Err(format!("提交输出文件失败 {}：{err}", dest.display())),
+    }
+}
+
+const DEFAULT_DECODED_CLUE_REGEX: &str = r"(?i)(flag|ctf)\{[^}\r\n]{1,200}\}";
+
+/// Default clue scan followed by decoded search (when `--decoded` is enabled), requesting
+/// extra candidates so de-duplication by `matched` still fills up to `limit`.
+pub(crate) fn search_default_clues_with_decoded(
+    index: &futilewire_core::CaptureIndex,
+    txns: &[futilewire_core::HttpTransaction],
+    limit: usize,
+) -> Vec<futilewire_core::ClueHit> {
+    let mut base = find_default_clues(index, txns, limit);
+    if limit == 0 || base.len() >= limit {
+        return base;
+    }
+    let candidate_limit = limit
+        .saturating_mul(2)
+        .max(limit.saturating_add(base.len()));
+    if let Ok(extra) = futilewire_core::search_clues_decoded(
+        index,
+        txns,
+        DEFAULT_DECODED_CLUE_REGEX,
+        candidate_limit,
+    ) {
+        for h in extra {
+            if base.len() >= limit {
+                break;
+            }
+            if !base.iter().any(|b| b.matched == h.matched) {
+                base.push(h);
+            }
+        }
+    }
+    base.truncate(limit);
+    base
 }
 
 fn run() -> Result<(), String> {
@@ -642,10 +819,10 @@ fn run() -> Result<(), String> {
                     println!(
                         "  #{:<6} {:<9} {} -> {} | {}",
                         frame_no,
-                        index.packet_protocol_label(idx),
-                        src,
-                        dst,
-                        index.packet_summary(idx)
+                        futilewire_core::sanitize_terminal_inline(index.packet_protocol_label(idx)),
+                        futilewire_core::sanitize_terminal_inline(&src),
+                        futilewire_core::sanitize_terminal_inline(&dst),
+                        futilewire_core::sanitize_terminal_inline(&index.packet_summary(idx))
                     );
                 }
             }
@@ -712,7 +889,8 @@ fn run() -> Result<(), String> {
                     skipped_empty += 1;
                     eprintln!(
                         "警告：工件 #{} ({}) 因内存预算未保留正文内容，已跳过导出",
-                        a.id, a.filename
+                        a.id,
+                        futilewire_core::sanitize_terminal_inline(&a.filename)
                     );
                     exported_paths.push(None);
                     artifact_yara_hits.push(compiled_yara.as_ref().map(|_| Vec::new()));
@@ -721,7 +899,7 @@ fn run() -> Result<(), String> {
                 if preserve_name && futilewire_core::extract::is_dangerous_extension(&a.filename) {
                     eprintln!(
                         "警告：保留的文件名带有危险后缀，请勿直接执行：{}",
-                        a.filename
+                        futilewire_core::sanitize_terminal_inline(&a.filename)
                     );
                 }
                 let path = export_artifact(a, &out, preserve_name).map_err(|e| e.to_string())?;
@@ -733,8 +911,8 @@ fn run() -> Result<(), String> {
                         eprintln!(
                             "YARA 命中：工件 #{} ({}) -> {}",
                             a.id,
-                            a.filename,
-                            names.join(", ")
+                            futilewire_core::sanitize_terminal_inline(&a.filename),
+                            futilewire_core::sanitize_terminal_inline(&names.join(", "))
                         );
                     }
                     artifact_yara_hits.push(Some(hits));
@@ -784,7 +962,7 @@ fn run() -> Result<(), String> {
                 println!(
                     "共提取 {} 个文件，导出 {ok_count} 个至 {}{}{}：",
                     artifacts.len(),
-                    out.display(),
+                    futilewire_core::sanitize_terminal_inline(&out.display().to_string()),
                     if skipped_empty > 0 {
                         format!("（跳过 {skipped_empty} 个预算未保留正文的空制品）")
                     } else {
@@ -808,8 +986,14 @@ fn run() -> Result<(), String> {
                         Some(path) => path
                             .file_name()
                             .map(|s| s.to_string_lossy().into_owned())
+                            .map(|s| futilewire_core::sanitize_terminal_inline(&s))
                             .unwrap_or_default(),
                         None => "[跳过：预算未保留正文]".to_string(),
+                    };
+                    let mime = if a.detected_mime.is_empty() {
+                        "unknown".to_string()
+                    } else {
+                        futilewire_core::sanitize_terminal_inline(&a.detected_mime)
                     };
                     println!(
                         "  [#{:<2}] {:?} | 流 #{} | {} 字节{} | {} | 风险: {:?} -> {}",
@@ -818,11 +1002,7 @@ fn run() -> Result<(), String> {
                         ord,
                         a.size,
                         if a.truncated { " [截断]" } else { "" },
-                        if a.detected_mime.is_empty() {
-                            "unknown"
-                        } else {
-                            &a.detected_mime
-                        },
+                        mime,
                         a.risks,
                         dest_str
                     );
@@ -836,7 +1016,10 @@ fn run() -> Result<(), String> {
                                 None => h.rule.clone(),
                             })
                             .collect();
-                        println!("      YARA: {}", summary.join(", "));
+                        println!(
+                            "      YARA: {}",
+                            futilewire_core::sanitize_terminal_inline(&summary.join(", "))
+                        );
                     }
                 }
             }
@@ -859,25 +1042,7 @@ fn run() -> Result<(), String> {
                 (Some(pat), false) => {
                     search_clues(&index, &txns, &pat, limit).map_err(|e| e.to_string())?
                 }
-                (None, true) => {
-                    let mut base = find_default_clues(&index, &txns, limit);
-                    if base.len() < limit {
-                        let rem = limit - base.len();
-                        if let Ok(extra) = futilewire_core::search::search_clues_decoded(
-                            &index,
-                            &txns,
-                            r"(?i)(flag|ctf)\{[^}\r\n]{1,200}\}",
-                            rem,
-                        ) {
-                            for h in extra {
-                                if !base.iter().any(|b| b.matched == h.matched) {
-                                    base.push(h);
-                                }
-                            }
-                        }
-                    }
-                    base
-                }
+                (None, true) => search_default_clues_with_decoded(&index, &txns, limit),
                 (None, false) => find_default_clues(&index, &txns, limit),
             };
             if json {
@@ -959,6 +1124,9 @@ fn run() -> Result<(), String> {
                 let ar = analyze_auth_lateral(&index, &txns, None);
                 let lr = analyze_lan_anomalies(&index, None);
                 extend_storyline_with_m4(&mut report, &ar, &lr);
+                let ics = analyze_ics(&index).map_err(|e| format!("ICS 分析失败：{e}"))?;
+                let iov = analyze_iov(&index, None).map_err(|e| format!("IoV 分析失败：{e}"))?;
+                extend_storyline_with_ics_iov(&mut report, &index, Some(&ics), Some(&iov));
                 (Some(ar), Some(lr))
             } else {
                 (None, None)
@@ -980,9 +1148,15 @@ fn run() -> Result<(), String> {
             };
             if let Some(out) = out {
                 safe_write_new_file(&file, &out, format!("{rendered}\n").as_bytes())?;
-                println!("已写入攻击线报告：{}", out.display());
+                println!(
+                    "已写入攻击线报告：{}",
+                    futilewire_core::sanitize_terminal_inline(&out.display().to_string())
+                );
             } else {
-                println!("{rendered}");
+                println!(
+                    "{}",
+                    futilewire_core::sanitize_terminal_text(&rendered, true)
+                );
             }
         }
         Commands::Decode {
@@ -1054,7 +1228,10 @@ fn run() -> Result<(), String> {
                     );
                 }
                 if let Some(reason) = &res.stopped_reason {
-                    println!("提示：{reason}");
+                    println!(
+                        "提示：{}",
+                        futilewire_core::sanitize_terminal_inline(reason)
+                    );
                 }
                 println!(
                     "{}",
@@ -1066,27 +1243,58 @@ fn run() -> Result<(), String> {
             let index = index_capture(&file, &ReassemblyConfig::default(), |_| {})
                 .map_err(|e| e.to_string())?;
             let txns = extract_http_transactions(&index, 16 * 1024 * 1024);
-            let findings = audit_http_transactions(&txns, limit);
+            let mut findings = audit_http_transactions(&txns, limit.saturating_add(1));
+            let truncated = findings.len() > limit;
+            findings.truncate(limit);
             if json {
+                #[derive(Serialize)]
+                struct WebAuditCliOutput<'a> {
+                    file: String,
+                    limit: usize,
+                    truncated: bool,
+                    findings: &'a [futilewire_core::WebFinding],
+                }
+                let out = WebAuditCliOutput {
+                    file: file.display().to_string(),
+                    limit,
+                    truncated,
+                    findings: &findings,
+                };
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&findings).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
                 );
             } else {
-                println!("共命中 {} 条 Web 告警：", findings.len());
-                for f in findings {
+                println!(
+                    "Web 告警：显示 {} 条（limit={}，truncated={}）：",
+                    findings.len(),
+                    limit,
+                    truncated
+                );
+                if truncated {
+                    println!(
+                        "提示：Web 告警数量超过 --limit {limit}，仅显示前 {} 条。",
+                        findings.len()
+                    );
+                }
+                for f in &findings {
                     let ord = index
                         .proto_stream_ord_for(f.stream_id)
                         .unwrap_or(f.stream_id);
+                    let chain: Vec<String> = f
+                        .decode_chain
+                        .iter()
+                        .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                        .collect();
                     println!(
                         "  [{}] {} | 流 #{} 帧 {:?} | {} | {} | 链={:?} | {}",
                         f.severity.label(),
                         f.category.label(),
                         ord,
                         f.frame_number,
-                        f.location,
-                        f.rule,
-                        f.decode_chain,
+                        futilewire_core::sanitize_terminal_inline(&f.location),
+                        futilewire_core::sanitize_terminal_inline(&f.rule),
+                        chain,
                         futilewire_core::sanitize_terminal_inline(&f.decoded_excerpt)
                     );
                 }
@@ -1208,28 +1416,44 @@ fn run() -> Result<(), String> {
                         println!("检测到 {} 条 Webshell 记录：", webshells.len());
                     }
                     for w in &webshells {
+                        let key = w
+                            .matched_key
+                            .as_deref()
+                            .map(futilewire_core::sanitize_terminal_inline)
+                            .unwrap_or_else(|| "—".to_string());
                         println!(
-                            "  [{} | {}] 流 #{} 帧 {:?} | {} {}{} | 加密={} 密钥={:?}",
+                            "  [{} | {}] 流 #{} 帧 {:?} | {} {}{} | 加密={} 密钥={}",
                             w.confidence.label(),
-                            w.variant,
+                            futilewire_core::sanitize_terminal_inline(&w.variant),
                             w.stream_id,
                             w.frame_number,
-                            w.method,
-                            w.host,
-                            w.path,
-                            w.cipher,
-                            w.matched_key
+                            futilewire_core::sanitize_terminal_inline(&w.method),
+                            futilewire_core::sanitize_terminal_inline(&w.host),
+                            futilewire_core::sanitize_terminal_inline(&w.path),
+                            futilewire_core::sanitize_terminal_inline(&w.cipher),
+                            key
                         );
                         if !w.indicators.is_empty() {
-                            println!("      证据：{}", w.indicators.join("；"));
+                            let indicators: Vec<String> = w
+                                .indicators
+                                .iter()
+                                .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                                .collect();
+                            println!("      证据：{}", indicators.join("；"));
                         }
                         if let Some(ref dr) = w.decrypted_request {
                             let s: String = dr.chars().take(180).collect();
-                            println!("      解密请求：{s}");
+                            println!(
+                                "      解密请求：{}",
+                                futilewire_core::sanitize_terminal_inline(&s)
+                            );
                         }
                         if let Some(ref ds) = w.decrypted_response {
                             let s: String = ds.chars().take(180).collect();
-                            println!("      解密响应：{s}");
+                            println!(
+                                "      解密响应：{}",
+                                futilewire_core::sanitize_terminal_inline(&s)
+                            );
                         }
                     }
                 }
@@ -1248,10 +1472,15 @@ fn run() -> Result<(), String> {
                         tn.kind.label(),
                         tn.stream_id,
                         tn.frame_number,
-                        tn.endpoint
+                        futilewire_core::sanitize_terminal_inline(&tn.endpoint)
                     );
                     if !tn.indicators.is_empty() {
-                        println!("      证据：{}", tn.indicators.join("；"));
+                        let indicators: Vec<String> = tn
+                            .indicators
+                            .iter()
+                            .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                            .collect();
+                        println!("      证据：{}", indicators.join("；"));
                     }
                 }
             }
@@ -1349,7 +1578,7 @@ fn run() -> Result<(), String> {
                 );
             } else {
                 for note in intel.degradation_notes() {
-                    println!("提示：{note}");
+                    println!("提示：{}", futilewire_core::sanitize_terminal_inline(&note));
                 }
                 if !beacons_only {
                     println!(
@@ -1358,16 +1587,21 @@ fn run() -> Result<(), String> {
                         intel.total_endpoints
                     );
                     for ep in &intel.endpoints {
+                        let reasons: Vec<String> = ep
+                            .reasons
+                            .iter()
+                            .map(|r| futilewire_core::sanitize_terminal_inline(r))
+                            .collect();
                         println!(
                             "  [{} | {:>3}] {} | ↑{} ↓{} ({:.1}x) | 告警={} | {}",
                             ep.risk_level.label(),
                             ep.risk_score,
-                            ep.ip,
+                            futilewire_core::sanitize_terminal_inline(&ep.ip),
                             ep.bytes_sent,
                             ep.bytes_recv,
                             ep.upload_download_ratio,
                             ep.alerts.total(),
-                            ep.reasons.join("；")
+                            reasons.join("；")
                         );
                     }
                 }
@@ -1381,18 +1615,18 @@ fn run() -> Result<(), String> {
                         "  [{} | {:.2}] {} -> {}:{} ({}) | {} | 间隔={:.2}s 抖动={:.3} 样本={} ({}){}",
                         b.severity.label(),
                         b.score,
-                        b.src_ip,
-                        b.dst_ip,
+                        futilewire_core::sanitize_terminal_inline(&b.src_ip),
+                        futilewire_core::sanitize_terminal_inline(&b.dst_ip),
                         b.dst_port,
-                        b.proto,
+                        futilewire_core::sanitize_terminal_inline(&b.proto),
                         b.bucket.label(),
                         b.median_interval_ms / 1000.0,
                         b.jitter_ratio,
                         b.sample_count,
-                        b.source,
+                        futilewire_core::sanitize_terminal_inline(&b.source),
                         b.note
                             .as_deref()
-                            .map(|n| format!(" | {n}"))
+                            .map(|n| format!(" | {}", futilewire_core::sanitize_terminal_inline(n)))
                             .unwrap_or_default()
                     );
                 }
@@ -1412,9 +1646,9 @@ fn run() -> Result<(), String> {
                         println!(
                             "  [扫描 | {}] {} {} -> {} ({} 项, 包 #{})",
                             sc.severity.label(),
-                            sc.kind,
-                            sc.src_ip,
-                            sc.target,
+                            futilewire_core::sanitize_terminal_inline(&sc.kind),
+                            futilewire_core::sanitize_terminal_inline(&sc.src_ip),
+                            futilewire_core::sanitize_terminal_inline(&sc.target),
                             sc.distinct_count,
                             sc.first_frame
                         );
@@ -1422,15 +1656,18 @@ fn run() -> Result<(), String> {
                     for pm in &intel.port_mismatches {
                         println!(
                             "  [错配 | {}] {} ({}, 包 #{})",
-                            pm.detected_proto, pm.endpoint, pm.reason, pm.first_frame
+                            futilewire_core::sanitize_terminal_inline(&pm.detected_proto),
+                            futilewire_core::sanitize_terminal_inline(&pm.endpoint),
+                            futilewire_core::sanitize_terminal_inline(&pm.reason),
+                            pm.first_frame
                         );
                     }
                     for lc in &intel.long_conns {
                         println!(
                             "  [长连接] {:.1}s {} ({}, {} B, {} 包, 包 #{})",
                             lc.duration_ms as f64 / 1000.0,
-                            lc.endpoint,
-                            lc.proto,
+                            futilewire_core::sanitize_terminal_inline(&lc.endpoint),
+                            futilewire_core::sanitize_terminal_inline(&lc.proto),
                             lc.total_bytes,
                             lc.packet_count,
                             lc.first_frame
@@ -1439,12 +1676,12 @@ fn run() -> Result<(), String> {
                     for s in &intel.rare_snis {
                         println!(
                             "  [稀有SNI] {} ({} 次) {} -> {}:{} | {} (包 #{})",
-                            s.sni,
+                            futilewire_core::sanitize_terminal_inline(&s.sni),
                             s.count,
-                            s.src_ip,
-                            s.dst_ip,
+                            futilewire_core::sanitize_terminal_inline(&s.src_ip),
+                            futilewire_core::sanitize_terminal_inline(&s.dst_ip),
                             s.dst_port,
-                            s.reason,
+                            futilewire_core::sanitize_terminal_inline(&s.reason),
                             s.frame_number
                         );
                     }
@@ -1590,7 +1827,7 @@ fn run() -> Result<(), String> {
                         .unwrap_or_default();
                     println!(
                         "  {} | 次数={} | 首帧=#{} | SNI={}",
-                        row.value,
+                        futilewire_core::sanitize_terminal_inline(&row.value),
                         row.count,
                         row.first_frame,
                         if sni.is_empty() { "—" } else { &sni }
@@ -1603,7 +1840,9 @@ fn run() -> Result<(), String> {
                 for row in &summary.ja3s_top {
                     println!(
                         "  {} | 次数={} | 首帧=#{}",
-                        row.value, row.count, row.first_frame
+                        futilewire_core::sanitize_terminal_inline(&row.value),
+                        row.count,
+                        row.first_frame
                     );
                 }
                 if !summary.sni_top.is_empty() {
@@ -1634,7 +1873,9 @@ fn run() -> Result<(), String> {
                     println!(
                         "tshark 解密回灌：可用={} | 版本={} | keylog={} | DSB={} | TLS元数据={} | 解密HTTP={}",
                         rep.tshark_available,
-                        rep.tshark_version.as_deref().unwrap_or("—"),
+                        futilewire_core::sanitize_terminal_inline(
+                            rep.tshark_version.as_deref().unwrap_or("—")
+                        ),
                         rep.used_keylog,
                         rep.detected_dsb,
                         rep.tls_metadata.len(),
@@ -1982,12 +2223,21 @@ fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             let mut report: LanAnomalyReport = analyze_lan_anomalies(&index, None);
             let display_truncated = report.truncated
+                || report.arp_truncated
+                || report.dhcp_truncated
+                || report.dhcpv6_truncated
+                || report.icmp_truncated
+                || report.icmpv6_truncated
                 || report.arp_anomalies.len() > limit
                 || report.dhcp_servers.len() > limit
-                || report.icmp_redirects.len() > limit;
+                || report.dhcpv6_servers.len() > limit
+                || report.icmp_redirects.len() > limit
+                || report.icmpv6_redirects.len() > limit;
             report.arp_anomalies.truncate(limit);
             report.dhcp_servers.truncate(limit);
+            report.dhcpv6_servers.truncate(limit);
             report.icmp_redirects.truncate(limit);
+            report.icmpv6_redirects.truncate(limit);
 
             if json {
                 #[derive(Serialize)]
@@ -2008,13 +2258,19 @@ fn run() -> Result<(), String> {
                     serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
                 );
             } else {
+                if display_truncated {
+                    println!("提示：LAN 异常结果已按上限或 --limit {limit} 截断。");
+                }
                 println!(
-                    "内网 L2–L3 异常：ARP异常={}（跟踪IP {}） | DHCP服务器={}（伪造预警={}） | ICMP重定向={}",
+                    "内网 L2–L3 异常：ARP异常={}（跟踪IP {}） | DHCP服务器={}（伪造预警={}） | DHCPv6服务器={}（伪造预警={}） | ICMP重定向={} | ICMPv6重定向={}",
                     report.arp_spoof_count,
                     report.arp_ips_tracked,
                     report.dhcp_servers.len(),
                     report.rogue_dhcp_suspected,
-                    report.icmp_redirects.len()
+                    report.dhcpv6_servers.len(),
+                    report.rogue_dhcpv6_suspected,
+                    report.icmp_redirects.len(),
+                    report.icmpv6_redirects.len()
                 );
                 for a in &report.arp_anomalies {
                     println!(
@@ -2038,6 +2294,21 @@ fn run() -> Result<(), String> {
                         futilewire_core::sanitize_terminal_inline(&d.router_ips.join(", "))
                     );
                 }
+                for d in &report.dhcpv6_servers {
+                    let duid = futilewire_core::sanitize_terminal_inline(
+                        d.server_duid_hex.as_deref().unwrap_or("—"),
+                    );
+                    println!(
+                        "  [DHCPv6] {} ({}) DUID={} ADVERTISE={} REPLY={} 帧=#{}-#{}",
+                        futilewire_core::sanitize_terminal_inline(&d.server_ip),
+                        futilewire_core::sanitize_terminal_inline(&d.server_mac),
+                        duid,
+                        d.advertise_count,
+                        d.reply_count,
+                        d.first_frame,
+                        d.last_frame
+                    );
+                }
                 for r in &report.icmp_redirects {
                     println!(
                         "  [ICMP Redirect] code={} {} -> {} 网关={} 内层={} 次数={}",
@@ -2051,10 +2322,39 @@ fn run() -> Result<(), String> {
                         r.count
                     );
                 }
+                for r in &report.icmpv6_redirects {
+                    println!(
+                        "  [ICMPv6 Redirect] {} -> {} 目标={} 重定向到={} 次数={} 帧=#{}-#{}",
+                        futilewire_core::sanitize_terminal_inline(&r.src_ip),
+                        futilewire_core::sanitize_terminal_inline(&r.dst_ip),
+                        futilewire_core::sanitize_terminal_inline(&r.target_ip),
+                        futilewire_core::sanitize_terminal_inline(&r.redirect_dst_ip),
+                        r.count,
+                        r.first_frame,
+                        r.last_frame
+                    );
+                }
                 for n in &report.notes {
                     println!("  [说明] {}", futilewire_core::sanitize_terminal_inline(n));
                 }
             }
+        }
+        Commands::Ics {
+            file,
+            limit,
+            out,
+            json,
+        } => {
+            cmd_ics(&file, limit, out.as_deref(), json)?;
+        }
+        Commands::Iov {
+            file,
+            dbc,
+            limit,
+            out,
+            json,
+        } => {
+            cmd_iov(&file, dbc.as_deref(), limit, out.as_deref(), json)?;
         }
         Commands::Websocket { file, limit, json } => {
             cmd_websocket(&file, limit, json)?;
@@ -2316,7 +2616,7 @@ fn cmd_handoff(
     } else {
         println!(
             "已导出受控交接包（接口 B）：{}（文件 {} 个，导出产物 {} 个，跳过 {} 个{}）",
-            report.out_dir.display(),
+            futilewire_core::sanitize_terminal_inline(&report.out_dir.display().to_string()),
             report.files.len(),
             report.exported_artifacts,
             report.skipped_artifacts,
@@ -2326,8 +2626,16 @@ fn cmd_handoff(
                 String::new()
             }
         );
-        println!("  清单：{}", report.manifest_path.display());
-        println!("  校验：{}", report.sha256sums_path.display());
+        println!(
+            "  清单：{}",
+            futilewire_core::sanitize_terminal_inline(&report.manifest_path.display().to_string())
+        );
+        println!(
+            "  校验：{}",
+            futilewire_core::sanitize_terminal_inline(
+                &report.sha256sums_path.display().to_string()
+            )
+        );
         for w in &report.warnings {
             println!("  [警告] {}", futilewire_core::sanitize_terminal_inline(w));
         }
@@ -2370,9 +2678,15 @@ fn cmd_triage_dir(
     if let Some(out_path) = out {
         futilewire_core::write_triage_dir_output(dir, out_path, format!("{rendered}\n").as_bytes())
             .map_err(|e| e.to_string())?;
-        println!("已写入批量分诊报告：{}", out_path.display());
+        println!(
+            "已写入批量分诊报告：{}",
+            futilewire_core::sanitize_terminal_inline(&out_path.display().to_string())
+        );
     } else {
-        println!("{rendered}");
+        println!(
+            "{}",
+            futilewire_core::sanitize_terminal_text(&rendered, true)
+        );
     }
     Ok(())
 }
@@ -2396,7 +2710,8 @@ fn cmd_diff_pcap(baseline: &Path, target: &Path, limit: usize, json: bool) -> Re
     }
     println!(
         "双抓包基线对比：\n  基线：{}\n  目标：{}",
-        report.baseline.path, report.target.path
+        futilewire_core::sanitize_terminal_inline(&report.baseline.path),
+        futilewire_core::sanitize_terminal_inline(&report.target.path)
     );
     println!(
         "  包数：{} -> {} ({:+}) | 字节：{} -> {} ({:+}) | 流：{} -> {} ({:+}) | 时长(ms)：{} -> {} ({:+})",
@@ -2431,7 +2746,12 @@ fn cmd_diff_pcap(baseline: &Path, target: &Path, limit: usize, json: bool) -> Re
         report.endpoints.removed.len()
     );
     for e in report.endpoints.added.iter().take(20) {
-        println!("    + {} ({} 包 / {} B)", e.ip, e.packets, e.bytes);
+        println!(
+            "    + {} ({} 包 / {} B)",
+            futilewire_core::sanitize_terminal_inline(&e.ip),
+            e.packets,
+            e.bytes
+        );
     }
     println!(
         "  域名/SNI/Host：新增 {} / 消失 {}",
@@ -2458,14 +2778,20 @@ fn cmd_diff_pcap(baseline: &Path, target: &Path, limit: usize, json: bool) -> Re
     for p in report.ports.added.iter().take(20) {
         println!(
             "    + {}/{} ({} 流 / {} B)",
-            p.proto, p.port, p.stream_count, p.bytes
+            futilewire_core::sanitize_terminal_inline(&p.proto),
+            p.port,
+            p.stream_count,
+            p.bytes
         );
     }
     println!("  告警增量：");
     for a in &report.alert_deltas {
         println!(
             "    {:<14} {} -> {} ({:+})",
-            a.category, a.baseline_count, a.target_count, a.delta
+            futilewire_core::sanitize_terminal_inline(&a.category),
+            a.baseline_count,
+            a.target_count,
+            a.delta
         );
     }
     if !report.new_high_alerts.is_empty() {
@@ -2480,7 +2806,10 @@ fn cmd_diff_pcap(baseline: &Path, target: &Path, limit: usize, json: bool) -> Re
         }
     }
     for note in &report.notes {
-        println!("  提示：{note}");
+        println!(
+            "  提示：{}",
+            futilewire_core::sanitize_terminal_inline(note)
+        );
     }
     Ok(())
 }
@@ -2726,7 +3055,10 @@ fn cmd_triage(file: &Path, noise_rules: Option<&Path>, json: bool) -> Result<(),
             serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
         );
     } else {
-        println!("文件：{}", file.display());
+        println!(
+            "文件：{}",
+            futilewire_core::sanitize_terminal_inline(&file.display().to_string())
+        );
         println!(
             "格式：{:?} | 大小：{} 字节",
             index.format, index.stats.file_size
@@ -2764,10 +3096,350 @@ fn cmd_triage(file: &Path, noise_rules: Option<&Path>, json: bool) -> Result<(),
                 ns.ja3_exempt
             );
             for s in &ns.exempt_samples {
-                println!("  [豁免] {s}");
+                println!("  [豁免] {}", futilewire_core::sanitize_terminal_inline(s));
             }
         }
         println!("引擎：纯 Rust 内核（tshark 按需调用，可用 `env` 检查）");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_ics(file: &Path, limit: usize, out: Option<&Path>, json: bool) -> Result<(), String> {
+    let index =
+        index_capture(file, &ReassemblyConfig::default(), |_| {}).map_err(|e| e.to_string())?;
+    let mut report = analyze_ics(&index).map_err(|e| e.to_string())?;
+    if report.events.len() > limit {
+        report.events_truncated = true;
+    }
+    if report.anomalies.len() > limit {
+        report.anomalies_truncated = true;
+    }
+    if report.devices.len() > limit {
+        report.devices_truncated = true;
+    }
+    let display_truncated = report.events_truncated
+        || report.anomalies_truncated
+        || report.devices_truncated
+        || report.scan_truncated;
+    report.events.truncate(limit);
+    report.anomalies.truncate(limit);
+    report.devices.truncate(limit);
+
+    let content = if json {
+        #[derive(Serialize)]
+        struct IcsCliOutput<'a> {
+            file: String,
+            limit: usize,
+            truncated: bool,
+            #[serde(flatten)]
+            report: &'a futilewire_core::IcsReport,
+        }
+        let out_struct = IcsCliOutput {
+            file: file.display().to_string(),
+            limit,
+            truncated: display_truncated,
+            report: &report,
+        };
+        serde_json::to_string_pretty(&out_struct).map_err(|e| e.to_string())?
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "工控/OT 协议分析：事件={} | 异常={} | 设备={} | 截断={}",
+            report.total_events,
+            report.total_anomalies,
+            report.devices.len(),
+            display_truncated
+        );
+        text.push_str("协议统计：\n");
+        if report.protocol_summaries.is_empty() {
+            text.push_str("  （未发现工控协议流量）\n");
+        }
+        for s in &report.protocol_summaries {
+            let _ = writeln!(
+                text,
+                "  {} ({}): 事件={} 写/控制={} 异常={}",
+                s.protocol.label(),
+                s.protocol.short_name(),
+                s.event_count,
+                s.write_or_control_count,
+                s.anomaly_count
+            );
+        }
+        let _ = writeln!(text, "设备列表 ({}):", report.devices.len());
+        for d in &report.devices {
+            let protos: Vec<&str> = d.protocols.iter().map(|p| p.short_name()).collect();
+            let ports: Vec<String> = d.ports.iter().map(u16::to_string).collect();
+            let _ = writeln!(
+                text,
+                "  {} | 角色={} | 协议=[{}] | 端口=[{}] | 事件={} 写/控制={} 异常={}",
+                futilewire_core::sanitize_terminal_inline(&d.ip),
+                futilewire_core::sanitize_terminal_inline(&d.role),
+                protos.join(","),
+                ports.join(","),
+                d.event_count,
+                d.write_or_control_count,
+                d.anomaly_count
+            );
+        }
+        let _ = writeln!(
+            text,
+            "高危异常与 ATT&CK for ICS ({}/{}):",
+            report.anomalies.len(),
+            report.total_anomalies
+        );
+        for a in &report.anomalies {
+            let _ = writeln!(
+                text,
+                "  [{}] {} | {} | 规则={} | {} -> {}:{} | 帧=#{} 次数={} | ATT&CK for ICS: {} ({})",
+                a.severity.label(),
+                a.protocol.label(),
+                futilewire_core::sanitize_terminal_inline(&a.title),
+                a.rule_id,
+                futilewire_core::sanitize_terminal_inline(&a.src_ip),
+                futilewire_core::sanitize_terminal_inline(&a.dst_ip),
+                a.dst_port,
+                a.frame_number,
+                a.count,
+                a.attack_technique,
+                a.attack_tactic
+            );
+        }
+        let _ = writeln!(text, "事件明细 ({}):", report.events.len());
+        for e in &report.events {
+            let fc = e
+                .function_code
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let _ = writeln!(
+                text,
+                "  #{} [{}] {}:{} -> {}:{} | 操作={} FC={} 单元/地址={} 写/控制={} | {}",
+                e.frame_number,
+                e.protocol.label(),
+                futilewire_core::sanitize_terminal_inline(&e.src_ip),
+                e.src_port,
+                futilewire_core::sanitize_terminal_inline(&e.dst_ip),
+                e.dst_port,
+                futilewire_core::sanitize_terminal_inline(&e.operation),
+                fc,
+                futilewire_core::sanitize_terminal_inline(e.unit_or_addr.as_deref().unwrap_or("-")),
+                e.is_control_or_write,
+                futilewire_core::sanitize_terminal_inline(&e.detail)
+            );
+        }
+        for n in &report.notes {
+            let _ = writeln!(
+                text,
+                "  [说明] {}",
+                futilewire_core::sanitize_terminal_inline(n)
+            );
+        }
+        text
+    };
+
+    if let Some(out_path) = out {
+        safe_write_new_file(file, out_path, content.as_bytes())?;
+        println!(
+            "已写入工控分析报告：{}",
+            futilewire_core::sanitize_terminal_inline(&out_path.display().to_string())
+        );
+    } else {
+        println!(
+            "{}",
+            futilewire_core::sanitize_terminal_text(&content, true)
+        );
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn cmd_iov(
+    file: &Path,
+    dbc: Option<&Path>,
+    limit: usize,
+    out: Option<&Path>,
+    json: bool,
+) -> Result<(), String> {
+    let dbc_db = match dbc {
+        Some(dbc_path) => Some(load_dbc_file(dbc_path).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let index =
+        index_capture(file, &ReassemblyConfig::default(), |_| {}).map_err(|e| e.to_string())?;
+    let mut report = analyze_iov(&index, dbc_db.as_ref()).map_err(|e| e.to_string())?;
+    if report.events.len() > limit {
+        report.events_truncated = true;
+    }
+    if report.anomalies.len() > limit {
+        report.anomalies_truncated = true;
+    }
+    if report.can_ids.len() > limit {
+        report.can_ids_truncated = true;
+    }
+    if report.dbc_series.len() > limit {
+        report.dbc_series_truncated = true;
+    }
+    let display_truncated = report.events_truncated
+        || report.anomalies_truncated
+        || report.can_ids_truncated
+        || report.dbc_series_truncated
+        || report.scan_truncated;
+    report.events.truncate(limit);
+    report.anomalies.truncate(limit);
+    report.can_ids.truncate(limit);
+    report.dbc_series.truncate(limit);
+
+    let content = if json {
+        #[derive(Serialize)]
+        struct IovCliOutput<'a> {
+            file: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            dbc_path: Option<String>,
+            limit: usize,
+            truncated: bool,
+            #[serde(flatten)]
+            report: &'a futilewire_core::IovReport,
+        }
+        let out_struct = IovCliOutput {
+            file: file.display().to_string(),
+            dbc_path: dbc.map(|p| p.display().to_string()),
+            limit,
+            truncated: display_truncated,
+            report: &report,
+        };
+        serde_json::to_string_pretty(&out_struct).map_err(|e| e.to_string())?
+    } else {
+        use std::fmt::Write as _;
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "车联网/IoV 分析：CAN帧={} | CAN-FD帧={} | 事件={} | 异常={} | CAN ID={} | DBC={}（消息 {} / 信号 {}） | 截断={}",
+            report.total_can_frames,
+            report.total_can_fd_frames,
+            report.total_events,
+            report.total_anomalies,
+            report.can_ids.len(),
+            report.dbc_loaded,
+            report.dbc_message_count,
+            report.dbc_signal_count,
+            display_truncated
+        );
+        text.push_str("协议分布：\n");
+        if report.protocol_summaries.is_empty() {
+            text.push_str("  （未发现车联网协议流量）\n");
+        }
+        for s in &report.protocol_summaries {
+            let _ = writeln!(
+                text,
+                "  {} ({}): 事件={} 敏感={} 异常={}",
+                s.protocol.label(),
+                s.protocol.short_name(),
+                s.event_count,
+                s.sensitive_count,
+                s.anomaly_count
+            );
+        }
+        let _ = writeln!(text, "CAN ID 周期表 ({}):", report.can_ids.len());
+        for c in &report.can_ids {
+            let median = c
+                .median_interval_ms
+                .map(|v| format!("{v:.2}ms"))
+                .unwrap_or_else(|| "-".to_string());
+            let _ = writeln!(
+                text,
+                "  0x{:X} ext={} fd={} | 帧数={} DLC={}..{} 中位间隔={} | 首帧=#{} 尾帧=#{} DBC={}",
+                c.can_id,
+                c.is_extended,
+                c.is_fd,
+                c.frame_count,
+                c.min_dlc,
+                c.max_dlc,
+                median,
+                c.first_frame,
+                c.last_frame,
+                futilewire_core::sanitize_terminal_inline(c.dbc_message.as_deref().unwrap_or("-"))
+            );
+        }
+        if report.dbc_loaded {
+            let _ = writeln!(text, "DBC 信号波形摘要 ({}):", report.dbc_series.len());
+            for s in &report.dbc_series {
+                let _ = writeln!(
+                    text,
+                    "  0x{:X} ext={} {}::{} | 单位={} | 样本={} 点={} | 范围=[{:.3}, {:.3}] 最新={:.3}{}",
+                    s.can_id,
+                    s.is_extended,
+                    futilewire_core::sanitize_terminal_inline(&s.message_name),
+                    futilewire_core::sanitize_terminal_inline(&s.signal_name),
+                    futilewire_core::sanitize_terminal_inline(&s.unit),
+                    s.sample_count,
+                    s.points.len(),
+                    s.min_value,
+                    s.max_value,
+                    s.last_value,
+                    if s.truncated { " [截断]" } else { "" }
+                );
+            }
+        }
+        let _ = writeln!(
+            text,
+            "高危异常与 ATT&CK for ICS ({}/{}):",
+            report.anomalies.len(),
+            report.total_anomalies
+        );
+        for a in &report.anomalies {
+            let _ = writeln!(
+                text,
+                "  [{}] {} | {} | 规则={} | {} -> {} | 帧=#{} 次数={} | ATT&CK for ICS: {} ({})",
+                a.severity.label(),
+                a.protocol.label(),
+                futilewire_core::sanitize_terminal_inline(&a.title),
+                a.rule_id,
+                futilewire_core::sanitize_terminal_inline(&a.source),
+                futilewire_core::sanitize_terminal_inline(&a.target),
+                a.frame_number,
+                a.count,
+                a.attack_technique,
+                a.attack_tactic
+            );
+        }
+        let _ = writeln!(text, "事件明细 ({}):", report.events.len());
+        for e in &report.events {
+            let _ = writeln!(
+                text,
+                "  #{} [{}] {} -> {} | 操作={} 服务/上下文={:?} 敏感={} | {}",
+                e.frame_number,
+                e.protocol.label(),
+                futilewire_core::sanitize_terminal_inline(&e.source),
+                futilewire_core::sanitize_terminal_inline(&e.target),
+                futilewire_core::sanitize_terminal_inline(&e.operation),
+                e.service_or_pgn,
+                e.is_sensitive,
+                futilewire_core::sanitize_terminal_inline(&e.detail)
+            );
+        }
+        for n in &report.notes {
+            let _ = writeln!(
+                text,
+                "  [说明] {}",
+                futilewire_core::sanitize_terminal_inline(n)
+            );
+        }
+        text
+    };
+
+    if let Some(out_path) = out {
+        safe_write_new_file(file, out_path, content.as_bytes())?;
+        println!(
+            "已写入车联网分析报告：{}",
+            futilewire_core::sanitize_terminal_inline(&out_path.display().to_string())
+        );
+    } else {
+        println!(
+            "{}",
+            futilewire_core::sanitize_terminal_text(&content, true)
+        );
     }
     Ok(())
 }
@@ -2883,9 +3555,9 @@ fn cmd_mail(file: &Path, limit: usize, json: bool) -> Result<(), String> {
             );
             println!(
                 "      Auth: spf={} dkim={} dmarc={} | 跳数={} | URL={} | 附件={}",
-                m.auth.spf.as_deref().unwrap_or("—"),
-                m.auth.dkim.as_deref().unwrap_or("—"),
-                m.auth.dmarc.as_deref().unwrap_or("—"),
+                futilewire_core::sanitize_terminal_inline(m.auth.spf.as_deref().unwrap_or("—")),
+                futilewire_core::sanitize_terminal_inline(m.auth.dkim.as_deref().unwrap_or("—")),
+                futilewire_core::sanitize_terminal_inline(m.auth.dmarc.as_deref().unwrap_or("—")),
                 m.received_hops.len(),
                 m.urls.len(),
                 m.attachments.len()
@@ -3077,12 +3749,12 @@ fn cmd_ctf(
                 for r in res {
                     println!(
                         "  [{}] {} {} {} | 探针={} | {} | 还原={}",
-                        r.kind,
-                        r.method,
-                        r.host,
-                        r.path,
+                        futilewire_core::sanitize_terminal_inline(&r.kind),
+                        futilewire_core::sanitize_terminal_inline(&r.method),
+                        futilewire_core::sanitize_terminal_inline(&r.host),
+                        futilewire_core::sanitize_terminal_inline(&r.path),
                         r.probe_count,
-                        r.true_baseline,
+                        futilewire_core::sanitize_terminal_inline(&r.true_baseline),
                         futilewire_core::sanitize_terminal_inline(&r.recovered)
                     );
                 }
@@ -3120,9 +3792,9 @@ fn cmd_ctf(
                 } else {
                     println!(
                         "已导出 ICMP 载荷（索引={export_index}，模式={}，{} 字节）到 {}",
-                        target.mode,
+                        futilewire_core::sanitize_terminal_inline(&target.mode),
                         target.decoded_bytes.len(),
-                        out_path.display()
+                        futilewire_core::sanitize_terminal_inline(&out_path.display().to_string())
                     );
                 }
                 return Ok(());
@@ -3161,14 +3833,28 @@ fn cmd_ctf(
                     let body = if full {
                         format_full_body(&r.decoded_bytes)
                     } else {
-                        r.decoded_preview.clone()
+                        futilewire_core::sanitize_terminal_inline(&r.decoded_preview)
                     };
+                    let detected_mime = r
+                        .detected_mime
+                        .as_deref()
+                        .map(futilewire_core::sanitize_terminal_inline);
                     println!(
                         "  #{i} [{}] 包={} 编码={} {} B MIME={:?}{trunc_tag} | {}",
-                        r.mode, r.packet_count, r.encoding_guess, r.raw_len, r.detected_mime, body
+                        futilewire_core::sanitize_terminal_inline(&r.mode),
+                        r.packet_count,
+                        futilewire_core::sanitize_terminal_inline(&r.encoding_guess),
+                        r.raw_len,
+                        detected_mime,
+                        body
                     );
                     if !r.alt_candidates.is_empty() {
-                        println!("      备选解码：{}", r.alt_candidates.join(" | "));
+                        let alt: Vec<String> = r
+                            .alt_candidates
+                            .iter()
+                            .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                            .collect();
+                        println!("      备选解码：{}", alt.join(" | "));
                     }
                 }
             }
@@ -3205,9 +3891,9 @@ fn cmd_ctf(
                 } else {
                     println!(
                         "已导出 DNS 拼接载荷（索引={export_index}，域名={}，{} 字节）到 {}",
-                        target.base_domain,
+                        futilewire_core::sanitize_terminal_inline(&target.base_domain),
                         target.raw_bytes.len(),
-                        out_path.display()
+                        futilewire_core::sanitize_terminal_inline(&out_path.display().to_string())
                     );
                 }
                 return Ok(());
@@ -3246,19 +3932,24 @@ fn cmd_ctf(
                     let body = if full {
                         format_full_body(&r.raw_bytes)
                     } else {
-                        r.decoded_preview.clone()
+                        futilewire_core::sanitize_terminal_inline(&r.decoded_preview)
                     };
                     println!(
                         "  #{i} [{}] 查询={} 唯一={} 熵={:.2} 编码={}{trunc_tag} | {}",
-                        r.base_domain,
+                        futilewire_core::sanitize_terminal_inline(&r.base_domain),
                         r.query_count,
                         r.unique_labels,
                         r.avg_entropy,
-                        r.encoding_guess,
+                        futilewire_core::sanitize_terminal_inline(&r.encoding_guess),
                         body
                     );
                     if !r.alt_candidates.is_empty() {
-                        println!("      备选解码：{}", r.alt_candidates.join(" | "));
+                        let alt: Vec<String> = r
+                            .alt_candidates
+                            .iter()
+                            .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                            .collect();
+                        println!("      备选解码：{}", alt.join(" | "));
                     }
                 }
             }
@@ -3281,7 +3972,10 @@ fn cmd_ctf(
                     eprintln!("警告：USB HID 端点数达到上限，部分新端点未登记");
                 }
                 if !res.keyboard_text.is_empty() {
-                    println!("键盘文本：{}", res.keyboard_text);
+                    println!(
+                        "键盘文本：{}",
+                        futilewire_core::sanitize_terminal_text(&res.keyboard_text, true)
+                    );
                 }
                 if !res.mouse_points.is_empty() {
                     println!(
@@ -3344,6 +4038,8 @@ fn cmd_wireless(
     }
     if let Some(ref dec_out) = decrypted_out {
         ensure_output_outside_capture_tree(&file, dec_out)?;
+        ensure_existing_ancestors_are_real_dirs(dec_out)?;
+        reject_existing_output_file(dec_out)?;
     }
 
     struct TempFileGuard(Option<PathBuf>);
@@ -3370,12 +4066,30 @@ fn cmd_wireless(
                 bridge.summary_line()
             ));
         }
-        let mut is_ephemeral_temp = false;
+        let is_ephemeral_temp = decrypted_out.is_none();
         let target = if let Some(ref p) = decrypted_out {
             ensure_output_outside_capture_tree(&file, p)?;
+            ensure_existing_ancestors_are_real_dirs(p)?;
+            reject_existing_output_file(p)?;
             if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+                ensure_existing_ancestors_are_real_dirs(p)?;
                 ensure_output_outside_capture_tree(&file, p)?;
+            }
+            let tmp = create_sibling_temp_path(p)?;
+            if let Err(err) = bridge.decrypt_wifi_to_pcap(&file, &tmp, &wpa_pwds) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err.to_string());
+            }
+            let commit_res = (|| -> Result<(), String> {
+                ensure_existing_ancestors_are_real_dirs(p)?;
+                ensure_output_outside_capture_tree(&file, p)?;
+                reject_existing_output_file(p)?;
+                commit_temp_file_exclusive(&tmp, p)
+            })();
+            if let Err(err) = commit_res {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
             }
             p.clone()
         } else {
@@ -3409,21 +4123,20 @@ fn cmd_wireless(
                 db.create(&dir)
                     .map_err(|e| format!("创建临时目录失败：{e}"))?;
             }
-            is_ephemeral_temp = true;
             dir.join("decrypted.pcap")
         };
-        ensure_output_outside_capture_tree(&file, &target)?;
-        let dec_res = bridge
-            .decrypt_wifi_to_pcap(&file, &target, &wpa_pwds)
-            .map_err(|e| e.to_string());
-        if let Err(err) = dec_res {
-            if is_ephemeral_temp && let Some(dir) = target.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
-            return Err(err);
-        }
-        // Arm cleanup guard ONLY after this invocation successfully created the file (DS3-02).
         if is_ephemeral_temp {
+            ensure_output_outside_capture_tree(&file, &target)?;
+            let dec_res = bridge
+                .decrypt_wifi_to_pcap(&file, &target, &wpa_pwds)
+                .map_err(|e| e.to_string());
+            if let Err(err) = dec_res {
+                if let Some(dir) = target.parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                return Err(err);
+            }
+            // Arm cleanup guard ONLY after this invocation successfully created the file (DS3-02).
             _temp_decrypt_guard.0 = Some(target.clone());
         }
         decrypted_path = Some(target.clone());
@@ -3526,7 +4239,7 @@ fn cmd_wireless(
         if rendered.is_empty() {
             eprintln!(
                 "提示：未提取到有效 PMKID 或 EAPOL 握手，跳过写入空文件 {}",
-                out_hc.display()
+                futilewire_core::sanitize_terminal_inline(&out_hc.display().to_string())
             );
         } else {
             safe_write_new_file(&file, out_hc, rendered.as_bytes())?;
@@ -3541,7 +4254,7 @@ fn cmd_wireless(
         if b.obex_files.is_empty() {
             eprintln!(
                 "提示：未提取到可导出的蓝牙 OBEX 文件，跳过创建目录 {}",
-                out_dir.display()
+                futilewire_core::sanitize_terminal_inline(&out_dir.display().to_string())
             );
         } else {
             std::fs::create_dir_all(out_dir).map_err(|e| format!("创建 OBEX 导出目录失败：{e}"))?;
@@ -3597,11 +4310,17 @@ fn cmd_wireless(
             serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
         );
     } else {
-        println!("文件：{}", file.display());
+        println!(
+            "文件：{}",
+            futilewire_core::sanitize_terminal_inline(&file.display().to_string())
+        );
         if decrypted_out.is_some()
             && let Some(p) = &decrypted_path
         {
-            println!("已保存解密回灌抓包：{}", p.display());
+            println!(
+                "已保存解密回灌抓包：{}",
+                futilewire_core::sanitize_terminal_inline(&p.display().to_string())
+            );
         }
         if let Some(ref w) = wifi {
             println!(
@@ -3658,7 +4377,7 @@ fn cmd_wireless(
                 };
                 println!(
                     "  [AP] {} SSID={ssid} ch={} enc={:?} beacon={} cli={} deauth={}",
-                    ap.bssid,
+                    futilewire_core::sanitize_terminal_inline(&ap.bssid),
                     ap.channel
                         .map(|c| c.to_string())
                         .unwrap_or_else(|| "-".to_string()),
@@ -3669,16 +4388,24 @@ fn cmd_wireless(
                 );
             }
             for r in &w.rogue_aps {
+                let bssids: Vec<String> = r
+                    .bssids
+                    .iter()
+                    .map(|s| futilewire_core::sanitize_terminal_inline(s))
+                    .collect();
                 println!(
                     "  [伪AP | {}] SSID={} BSSIDs={} ({})",
                     r.severity,
                     futilewire_core::sanitize_terminal_inline(&r.ssid),
-                    r.bssids.join(", "),
+                    bssids.join(", "),
                     futilewire_core::sanitize_terminal_inline(&r.detail)
                 );
             }
             if let Some(out_hc) = &exported_hc_path {
-                println!("  已导出 .hc22000：{out_hc} ({exported_hc_lines} 行)");
+                println!(
+                    "  已导出 .hc22000：{} ({exported_hc_lines} 行)",
+                    futilewire_core::sanitize_terminal_inline(out_hc)
+                );
             }
         }
         if let Some(ref b) = bt {
@@ -3743,7 +4470,7 @@ fn cmd_wireless(
                     .unwrap_or_else(|| "-".to_string());
                 println!(
                     "  [设备] {} {name} ({}) adv={} rssi={}",
-                    d.address,
+                    futilewire_core::sanitize_terminal_inline(&d.address),
                     if d.is_ble { "BLE" } else { "Classic" },
                     d.adv_count,
                     d.rssi_last
@@ -3776,7 +4503,7 @@ fn cmd_wireless(
                     "  [OBEX] {} ({} B, {}, sha256={}...)",
                     futilewire_core::sanitize_terminal_inline(&f.artifact.filename),
                     f.artifact.size,
-                    f.artifact.detected_mime,
+                    futilewire_core::sanitize_terminal_inline(&f.artifact.detected_mime),
                     &f.artifact.sha256[..f.artifact.sha256.len().min(16)]
                 );
             }
@@ -3825,19 +4552,28 @@ fn main() -> ExitCode {
                 } else {
                     "未知 panic 载荷".to_string()
                 };
-                eprintln!("错误：CLI 主执行线程发生内部 panic：{msg}");
+                eprintln!(
+                    "错误：CLI 主执行线程发生内部 panic：{}",
+                    futilewire_core::sanitize_terminal_text(&msg, true)
+                );
                 return ExitCode::from(101);
             }
         },
         Err(err) => {
-            eprintln!("警告：无法创建 8 MiB 执行线程（{err}），回退到当前线程运行");
+            eprintln!(
+                "警告：无法创建 8 MiB 执行线程（{}），回退到当前线程运行",
+                futilewire_core::sanitize_terminal_text(&err.to_string(), true)
+            );
             run()
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("错误：{msg}");
+            eprintln!(
+                "错误：{}",
+                futilewire_core::sanitize_terminal_text(&msg, true)
+            );
             ExitCode::FAILURE
         }
     }
@@ -3845,8 +4581,34 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::format_decrypted_http_row_line;
+    use super::{
+        commit_temp_file_exclusive, format_decrypted_http_row_line, reject_existing_output_file,
+    };
     use futilewire_tshark::TlsDecryptedHttpRow;
+
+    #[test]
+    fn exclusive_temp_commit_refuses_overwrite_and_reject_existing_works() {
+        let dir = std::env::temp_dir().join(format!(
+            "futilewire_cli_commit_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("out.pcap");
+        std::fs::write(&dest, b"existing-evidence").unwrap();
+        assert!(reject_existing_output_file(&dest).is_err());
+        let tmp = dir.join("tmp.pcap");
+        std::fs::write(&tmp, b"new-data").unwrap();
+        let err = commit_temp_file_exclusive(&tmp, &dest).expect_err("must refuse overwrite");
+        assert!(err.contains("已存在"), "err={err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing-evidence");
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&dest);
+        let _ = std::fs::remove_dir(&dir);
+    }
 
     #[test]
     fn tls_decrypted_http_line_uses_stream_label_and_sanitizes_fields() {

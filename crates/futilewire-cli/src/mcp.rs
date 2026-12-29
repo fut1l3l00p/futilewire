@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 
 use futilewire_core::{
     FilterError, MAX_IOC_RULE_FILES, ReassemblyConfig, Redactor, WebshellKeyConfig,
-    analyze_auth_lateral, analyze_dns_covert, analyze_dns_deep, analyze_icmp_covert, analyze_intel,
-    analyze_lan_anomalies, analyze_mail, analyze_proxy_tunnels, analyze_sql_blind,
-    analyze_tls_summary, analyze_webshells, analyze_websocket, audit_http_transactions,
-    build_storyline, diff_captures_cancellable, extend_storyline_with_m4, extract_artifacts,
-    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
-    load_ioc_rule_files, load_noise_whitelist_file, match_ioc_rules_cancellable,
-    redact_storyline_report, search_clues, search_clues_decoded,
+    analyze_auth_lateral, analyze_dns_covert, analyze_dns_deep, analyze_icmp_covert, analyze_ics,
+    analyze_intel, analyze_iov, analyze_lan_anomalies, analyze_mail, analyze_proxy_tunnels,
+    analyze_sql_blind, analyze_tls_summary, analyze_webshells, analyze_websocket,
+    audit_http_transactions, build_storyline, diff_captures_cancellable, extend_storyline_with_m4,
+    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
+    index_capture, is_yara_enabled, load_dbc_file, load_ioc_rule_files, load_noise_whitelist_file,
+    match_ioc_rules_cancellable, redact_storyline_report, search_clues, search_clues_decoded,
 };
 use serde_json::{Map, Value, json};
 
@@ -114,13 +114,35 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
+const MAX_MCP_ERROR_ECHO_BYTES: usize = 256;
+const MAX_MCP_ERROR_MESSAGE_BYTES: usize = 4096;
+
+fn truncate_utf8_owned(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    const SUFFIX: &str = "...(truncated)";
+    if max_bytes <= SUFFIX.len() {
+        let (prefix, _) = truncate_utf8(s, max_bytes);
+        return prefix.to_string();
+    }
+    let (prefix, _) = truncate_utf8(s, max_bytes - SUFFIX.len());
+    format!("{prefix}{SUFFIX}")
+}
+
 fn jsonrpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
+    let message = truncate_utf8_owned(&message.into(), MAX_MCP_ERROR_MESSAGE_BYTES);
+    let id = match serde_json::to_string(&id) {
+        Ok(serialized) if serialized.len() > MAX_MCP_ERROR_ECHO_BYTES => Value::Null,
+        Ok(_) => id,
+        Err(_) => Value::Null,
+    };
     json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": {
             "code": code,
-            "message": message.into(),
+            "message": message,
         },
     })
 }
@@ -136,10 +158,11 @@ fn tool_text_ok(text: String) -> Value {
 }
 
 fn tool_text_err(message: impl Into<String>) -> Value {
+    let message = truncate_utf8_owned(&message.into(), MAX_MCP_ERROR_MESSAGE_BYTES);
     json!({
         "content": [{
             "type": "text",
-            "text": message.into(),
+            "text": message,
         }],
         "isError": true,
     })
@@ -484,6 +507,35 @@ fn tool_definitions() -> Value {
                     "required": ["path", "rules"],
                     "additionalProperties": false
                 }
+            },
+            {
+                "name": "query_ics",
+                "description": "只读分析工控/OT 协议（Modbus/S7comm/IEC-104/DNP3/EtherNet-IP/BACnet/OPC UA）事件、设备与 ATT&CK for ICS 异常。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "抓包文件路径" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "query_iov",
+                "description": "只读分析车联网/IoV 协议（CAN/CAN-FD/UDS/OBD-II/DoIP/SOME/IP/J1939）与可选 DBC 信号波形摘要。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "抓包文件路径" },
+                        "dbc_path": { "type": "string", "description": "可选 DBC 信号数据库文件路径" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
             }
         ]
     })
@@ -791,17 +843,60 @@ fn call_query_auth_lan(args: &Map<String, Value>) -> Result<String, String> {
     let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
     let mut auth = analyze_auth_lateral(&index, &txns, None);
     let mut lan = analyze_lan_anomalies(&index, None);
-    auth.events.truncate(limit);
-    auth.groups.truncate(limit);
-    auth.lateral_hints.truncate(limit);
-    lan.arp_anomalies.truncate(limit);
-    lan.dhcp_servers.truncate(limit);
-    lan.dhcpv6_servers.truncate(limit);
-    lan.icmp_redirects.truncate(limit);
-    lan.icmpv6_redirects.truncate(limit);
+    let mut auth_truncated =
+        auth.events_truncated || auth.groups_truncated || auth.lateral_truncated;
+    if auth.events.len() > limit {
+        auth.events.truncate(limit);
+        auth.events_truncated = true;
+        auth_truncated = true;
+    }
+    if auth.groups.len() > limit {
+        auth.groups.truncate(limit);
+        auth.groups_truncated = true;
+        auth_truncated = true;
+    }
+    if auth.lateral_hints.len() > limit {
+        auth.lateral_hints.truncate(limit);
+        auth.lateral_truncated = true;
+        auth_truncated = true;
+    }
+    let mut lan_truncated = lan.truncated
+        || lan.arp_truncated
+        || lan.dhcp_truncated
+        || lan.dhcpv6_truncated
+        || lan.icmp_truncated
+        || lan.icmpv6_truncated;
+    if lan.arp_anomalies.len() > limit {
+        lan.arp_anomalies.truncate(limit);
+        lan.arp_truncated = true;
+        lan_truncated = true;
+    }
+    if lan.dhcp_servers.len() > limit {
+        lan.dhcp_servers.truncate(limit);
+        lan.dhcp_truncated = true;
+        lan_truncated = true;
+    }
+    if lan.dhcpv6_servers.len() > limit {
+        lan.dhcpv6_servers.truncate(limit);
+        lan.dhcpv6_truncated = true;
+        lan_truncated = true;
+    }
+    if lan.icmp_redirects.len() > limit {
+        lan.icmp_redirects.truncate(limit);
+        lan.icmp_truncated = true;
+        lan_truncated = true;
+    }
+    if lan.icmpv6_redirects.len() > limit {
+        lan.icmpv6_redirects.truncate(limit);
+        lan.icmpv6_truncated = true;
+        lan_truncated = true;
+    }
+    lan.truncated = lan_truncated;
+    let truncated = auth_truncated || lan.truncated;
     let val = json!({
         "auth_lateral": auth,
         "lan_anomaly": lan,
+        "truncated": truncated,
     });
     Ok(format_bounded_value(val, None))
 }
@@ -812,11 +907,16 @@ fn call_query_websocket_mail(args: &Map<String, Value>) -> Result<String, String
     let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
         .map_err(|e| format!("索引抓包失败：{e}"))?;
     let mut ws = analyze_websocket(&index);
+    let mut any_session_messages_truncated = false;
     for s in &mut ws.sessions {
         if s.messages.len() > limit {
             s.messages.truncate(limit);
             s.truncated = true;
+            any_session_messages_truncated = true;
         }
+    }
+    if any_session_messages_truncated {
+        ws.truncated = true;
     }
     if ws.sessions.len() > limit {
         ws.sessions.truncate(limit);
@@ -853,6 +953,7 @@ fn call_search_clues(args: &Map<String, Value>) -> Result<String, String> {
         Some(pat) => {
             search_clues(&index, &txns, pat, limit).map_err(|e| format!("线索搜索失败：{e}"))?
         }
+        None if decoded => crate::search_default_clues_with_decoded(&index, &txns, limit),
         None => find_default_clues(&index, &txns, limit),
     };
     let val = json!({
@@ -925,6 +1026,69 @@ fn call_match_ioc(args: &Map<String, Value>) -> Result<String, String> {
     Ok(format_bounded_value(val, None))
 }
 
+fn call_query_ics(args: &Map<String, Value>) -> Result<String, String> {
+    let path = validate_readonly_file(req_str(args, "path")?, "抓包文件")?;
+    let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
+    let redact = opt_bool(args, "redact", false)?;
+
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
+        .map_err(|e| format!("索引抓包失败：{e}"))?;
+    let mut report = analyze_ics(&index).map_err(|e| format!("ICS 分析失败：{e}"))?;
+    if report.events.len() > limit {
+        report.events.truncate(limit);
+        report.events_truncated = true;
+    }
+    if report.anomalies.len() > limit {
+        report.anomalies.truncate(limit);
+        report.anomalies_truncated = true;
+    }
+    if report.devices.len() > limit {
+        report.devices.truncate(limit);
+        report.devices_truncated = true;
+    }
+    let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    let mut redactor = make_redactor_for_capture(redact, &path);
+    Ok(format_bounded_value(val, redactor.as_mut()))
+}
+
+fn call_query_iov(args: &Map<String, Value>) -> Result<String, String> {
+    let path = validate_readonly_file(req_str(args, "path")?, "抓包文件")?;
+    let dbc_path = match args.get("dbc_path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_readonly_file(s, "DBC 文件")?),
+        Some(_) => return Err("参数 `dbc_path` 必须是字符串".to_string()),
+    };
+    let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
+    let redact = opt_bool(args, "redact", false)?;
+
+    let dbc = match dbc_path.as_ref() {
+        Some(p) => Some(load_dbc_file(p).map_err(|e| format!("加载 DBC 文件失败：{e}"))?),
+        None => None,
+    };
+    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
+        .map_err(|e| format!("索引抓包失败：{e}"))?;
+    let mut report = analyze_iov(&index, dbc.as_ref()).map_err(|e| format!("IoV 分析失败：{e}"))?;
+    if report.events.len() > limit {
+        report.events.truncate(limit);
+        report.events_truncated = true;
+    }
+    if report.anomalies.len() > limit {
+        report.anomalies.truncate(limit);
+        report.anomalies_truncated = true;
+    }
+    if report.can_ids.len() > limit {
+        report.can_ids.truncate(limit);
+        report.can_ids_truncated = true;
+    }
+    if report.dbc_series.len() > limit {
+        report.dbc_series.truncate(limit);
+        report.dbc_series_truncated = true;
+    }
+    let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+    let mut redactor = make_redactor_for_capture(redact, &path);
+    Ok(format_bounded_value(val, redactor.as_mut()))
+}
+
 fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, (i64, String)> {
     let res = match name {
         "env_status" => call_env_status(),
@@ -939,7 +1103,12 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, (i64, S
         "search_clues" => call_search_clues(args),
         "diff_pcaps" => call_diff_pcaps(args),
         "match_ioc" => call_match_ioc(args),
-        _ => return Err((-32602, format!("未知工具：{name}"))),
+        "query_ics" => call_query_ics(args),
+        "query_iov" => call_query_iov(args),
+        _ => {
+            let echo = truncate_utf8_owned(name, MAX_MCP_ERROR_ECHO_BYTES);
+            return Err((-32602, format!("未知工具：{echo}")));
+        }
     };
     Ok(match res {
         Ok(text) => tool_text_ok(text),
@@ -1027,11 +1196,10 @@ fn handle_request_line(line: &[u8]) -> Option<Value> {
                 Err((code, msg)) => Some(jsonrpc_err(id, code, msg)),
             }
         }
-        _ => Some(jsonrpc_err(
-            id,
-            -32601,
-            format!("Method not found: {method}"),
-        )),
+        _ => {
+            let echo = truncate_utf8_owned(method, MAX_MCP_ERROR_ECHO_BYTES);
+            Some(jsonrpc_err(id, -32601, format!("Method not found: {echo}")))
+        }
     }
 }
 
@@ -1131,7 +1299,7 @@ mod tests {
     }
 
     #[test]
-    fn initialize_and_tools_list_have_expected_12_tools() {
+    fn initialize_and_tools_list_have_expected_14_tools() {
         let init =
             handle_request_line(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
                 .expect("init response");
@@ -1147,7 +1315,13 @@ mod tests {
         let list = handle_request_line(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .expect("list response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 14);
+        for name in ["query_ics", "query_iov"] {
+            assert!(
+                tools.iter().any(|t| t["name"] == name),
+                "missing tool definition {name}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -1220,5 +1394,443 @@ mod tests {
             via_junc.is_err(),
             "expected junction/reparse parent directory to be rejected"
         );
+    }
+
+    fn mcp_test_pcap(network: u32, packets: &[Vec<u8>]) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&0i32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&65535u32.to_le_bytes());
+        data.extend_from_slice(&network.to_le_bytes());
+        for (i, pkt) in packets.iter().enumerate() {
+            let sec = 1_700_000_000u32 + i as u32;
+            data.extend_from_slice(&sec.to_le_bytes());
+            data.extend_from_slice(&(i as u32 * 1000).to_le_bytes());
+            data.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            data.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            data.extend_from_slice(pkt);
+        }
+        data
+    }
+
+    fn mcp_tcp_packet(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sport: u16,
+        dport: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = Vec::with_capacity(20 + payload.len());
+        tcp.extend_from_slice(&sport.to_be_bytes());
+        tcp.extend_from_slice(&dport.to_be_bytes());
+        tcp.extend_from_slice(&1000u32.to_be_bytes());
+        tcp.extend_from_slice(&0u32.to_be_bytes());
+        tcp.push(0x50);
+        tcp.push(0x18);
+        tcp.extend_from_slice(&0xffffu16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(&0u16.to_be_bytes());
+        tcp.extend_from_slice(payload);
+        let mut p = Vec::with_capacity(14 + 20 + tcp.len());
+        p.extend_from_slice(&[0x02, 0, 0, 0, 0, 2]);
+        p.extend_from_slice(&[0x02, 0, 0, 0, 0, 1]);
+        p.extend_from_slice(&0x0800u16.to_be_bytes());
+        p.push(0x45);
+        p.push(0x00);
+        p.extend_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
+        p.extend_from_slice(&0x0001u16.to_be_bytes());
+        p.extend_from_slice(&0x4000u16.to_be_bytes());
+        p.push(64);
+        p.push(6);
+        p.extend_from_slice(&0u16.to_be_bytes());
+        p.extend_from_slice(&src);
+        p.extend_from_slice(&dst);
+        p.extend_from_slice(&tcp);
+        p
+    }
+
+    fn mcp_modbus_frame(tid: u16, unit: u8, pdu: &[u8]) -> Vec<u8> {
+        let len = (1 + pdu.len()) as u16;
+        let mut f = Vec::with_capacity(6 + len as usize);
+        f.extend_from_slice(&tid.to_be_bytes());
+        f.extend_from_slice(&0u16.to_be_bytes());
+        f.extend_from_slice(&len.to_be_bytes());
+        f.push(unit);
+        f.extend_from_slice(pdu);
+        f
+    }
+
+    fn mcp_socketcan(id: u32, data: &[u8]) -> Vec<u8> {
+        let mut v = Vec::with_capacity(8 + data.len());
+        v.extend_from_slice(&id.to_be_bytes());
+        v.push(data.len() as u8);
+        v.push(0);
+        v.push(0);
+        v.push(0);
+        v.extend_from_slice(data);
+        v
+    }
+
+    #[test]
+    fn query_ics_truncates_and_redacts() {
+        let mut payload = mcp_modbus_frame(1, 1, &[0x03, 0x00, 0x00, 0x00, 0x01]);
+        payload.extend_from_slice(&mcp_modbus_frame(2, 1, &[0x06, 0x00, 0x0A, 0x12, 0x34]));
+        let pkt = mcp_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 502, &payload);
+
+        let dir = std::env::temp_dir().join(format!(
+            "futilewire_mcp_ics_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ics.pcap");
+        std::fs::write(&path, mcp_test_pcap(1, &[pkt])).unwrap();
+
+        let args = json!({ "path": path.to_str().unwrap() })
+            .as_object()
+            .unwrap()
+            .clone();
+        let text = call_query_ics(&args).expect("query_ics");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert!(!parsed["events"].as_array().unwrap().is_empty());
+        assert!(
+            parsed["anomalies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["rule_id"] == "ICS-MODBUS-WRITE")
+        );
+        assert!(!parsed["devices"].as_array().unwrap().is_empty());
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "limit": 1,
+            "redact": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_query_ics(&args).expect("query_ics redacted");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(parsed["events"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["events_truncated"], true);
+        assert!(!text.contains("10.0.0.1"), "redaction leaked IP: {text}");
+        assert!(!text.contains("10.0.0.2"), "redaction leaked IP: {text}");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn query_iov_loads_dbc_truncates_and_redacts() {
+        let mut packets = Vec::new();
+        let mut t = 0u32;
+        for _ in 0..4 {
+            packets.push((mcp_socketcan(0x7E0, &[0x02, 0x27, 0x01, 0, 0, 0, 0, 0]), t));
+            t += 1000;
+            packets.push((
+                mcp_socketcan(0x7E8, &[0x03, 0x7F, 0x27, 0x35, 0, 0, 0, 0]),
+                t,
+            ));
+            t += 1000;
+        }
+        packets.push((mcp_socketcan(0x100, &[0xE8, 0x03, 0, 0, 0, 0, 0, 0]), t));
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        let network = u32::from(futilewire_core::linktype::CAN_SOCKETCAN);
+        pcap.extend_from_slice(&network.to_le_bytes());
+        for (i, (pkt, ts_us)) in packets.iter().enumerate() {
+            let sec = 1_700_000_000u32 + (ts_us / 1_000_000);
+            let usec = ts_us % 1_000_000 + i as u32;
+            pcap.extend_from_slice(&sec.to_le_bytes());
+            pcap.extend_from_slice(&usec.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(pkt);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "futilewire_mcp_iov_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iov.pcap");
+        std::fs::write(&path, &pcap).unwrap();
+        let dbc_path = dir.join("test.dbc");
+        std::fs::write(
+            &dbc_path,
+            "BO_ 256 Engine: 8 ECU\n SG_ RPM : 0|16@1+ (0.25,0) [0|16383.75] \"RPM\" ECU\n",
+        )
+        .unwrap();
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "dbc_path": dbc_path.to_str().unwrap(),
+            "limit": 100
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_query_iov(&args).expect("query_iov");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(parsed["dbc_loaded"], true);
+        assert!(!parsed["can_ids"].as_array().unwrap().is_empty());
+        assert!(!parsed["dbc_series"].as_array().unwrap().is_empty());
+        assert!(!parsed["events"].as_array().unwrap().is_empty());
+        assert!(
+            parsed["anomalies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["rule_id"] == "IOV-UDS-SECACCESS-BRUTE")
+        );
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "dbc_path": dbc_path.to_str().unwrap(),
+            "limit": 1,
+            "redact": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_query_iov(&args).expect("query_iov redacted");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert!(parsed["events"].as_array().unwrap().len() <= 1);
+        assert!(parsed["anomalies"].as_array().unwrap().len() <= 1);
+        assert!(parsed["can_ids"].as_array().unwrap().len() <= 1);
+        assert!(parsed["dbc_series"].as_array().unwrap().len() <= 1);
+        assert_eq!(parsed["events_truncated"], true);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&dbc_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    fn mcp_temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "futilewire_mcp_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mcp_arp_frame(mac: [u8; 6], ip: [u8; 4]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&[0xff; 6]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&0x0806u16.to_be_bytes());
+        f.extend_from_slice(&1u16.to_be_bytes());
+        f.extend_from_slice(&0x0800u16.to_be_bytes());
+        f.extend_from_slice(&[6, 4, 0, 2]);
+        f.extend_from_slice(&mac);
+        f.extend_from_slice(&ip);
+        f.extend_from_slice(&[0; 6]);
+        f.extend_from_slice(&[10, 0, 0, 5]);
+        f
+    }
+
+    #[test]
+    fn mcp_error_responses_are_utf8_safely_bounded() {
+        let huge_method = "方法".repeat(5000);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": huge_method,
+        });
+        let line = serde_json::to_vec(&req).unwrap();
+        let resp = handle_request_line(&line).expect("error response");
+        let serialized = serde_json::to_string(&resp).unwrap();
+        assert!(serialized.len() <= MAX_MCP_RESULT_BYTES);
+        let msg = resp["error"]["message"].as_str().expect("message");
+        assert!(msg.len() <= MAX_MCP_ERROR_MESSAGE_BYTES);
+        assert!(msg.contains("Method not found"), "msg={msg}");
+        assert!(std::str::from_utf8(msg.as_bytes()).is_ok());
+
+        let huge_tool = "工具".repeat(5000);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": huge_tool, "arguments": {}},
+        });
+        let line = serde_json::to_vec(&req).unwrap();
+        let resp = handle_request_line(&line).expect("unknown tool error");
+        assert_eq!(resp["error"]["code"], -32602);
+        let msg = resp["error"]["message"].as_str().expect("message");
+        assert!(msg.len() <= MAX_MCP_ERROR_MESSAGE_BYTES);
+        assert!(msg.contains("未知工具"), "msg={msg}");
+        assert!(serde_json::to_string(&resp).unwrap().len() <= MAX_MCP_RESULT_BYTES);
+
+        let huge_error = jsonrpc_err(Value::Null, -32603, "错".repeat(10_000));
+        assert!(serde_json::to_string(&huge_error).unwrap().len() <= MAX_MCP_RESULT_BYTES);
+    }
+
+    #[test]
+    fn query_auth_lan_writes_truncated_flags_for_arrays_and_lan() {
+        let dir = mcp_temp_dir("auth_trunc");
+        let path = dir.join("auth_lan.pcap");
+        // Two ARP spoofed IPs -> two ARP anomaly entries.
+        let mut pkts = vec![
+            mcp_arp_frame([0x02, 0, 0, 0, 0, 1], [10, 0, 0, 50]),
+            mcp_arp_frame([0x02, 0, 0, 0, 0, 2], [10, 0, 0, 50]),
+            mcp_arp_frame([0x02, 0, 0, 0, 0, 3], [10, 0, 0, 51]),
+            mcp_arp_frame([0x02, 0, 0, 0, 0, 4], [10, 0, 0, 51]),
+        ];
+        // Two HTTP Basic auth exchanges with distinct users.
+        let req1 = b"GET /admin HTTP/1.1\r\nHost: srv\r\nAuthorization: Basic YWxpY2U6cHc=\r\n\r\n";
+        let resp1 = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        let req2 = b"GET /api HTTP/1.1\r\nHost: srv\r\nAuthorization: Basic Ym9iOnB3\r\n\r\n";
+        let resp2 = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        pkts.push(mcp_tcp_packet(
+            [10, 0, 0, 5],
+            [10, 0, 0, 20],
+            50100,
+            80,
+            req1,
+        ));
+        pkts.push(mcp_tcp_packet(
+            [10, 0, 0, 20],
+            [10, 0, 0, 5],
+            80,
+            50100,
+            resp1,
+        ));
+        pkts.push(mcp_tcp_packet(
+            [10, 0, 0, 5],
+            [10, 0, 0, 20],
+            50101,
+            80,
+            req2,
+        ));
+        pkts.push(mcp_tcp_packet(
+            [10, 0, 0, 20],
+            [10, 0, 0, 5],
+            80,
+            50101,
+            resp2,
+        ));
+        std::fs::write(&path, mcp_test_pcap(1, &pkts)).unwrap();
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "limit": 1,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_query_auth_lan(&args).expect("query_auth_lan");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["auth_lateral"]["events_truncated"], true);
+        assert_eq!(parsed["auth_lateral"]["groups_truncated"], true);
+        assert!(parsed["auth_lateral"]["events"].as_array().unwrap().len() <= 1);
+        assert!(parsed["auth_lateral"]["groups"].as_array().unwrap().len() <= 1);
+        assert_eq!(parsed["lan_anomaly"]["truncated"], true);
+        assert_eq!(parsed["lan_anomaly"]["arp_truncated"], true);
+        assert_eq!(
+            parsed["lan_anomaly"]["arp_anomalies"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn query_websocket_mail_sets_top_level_ws_truncated_on_session_message_truncation() {
+        let dir = mcp_temp_dir("ws_trunc");
+        let path = dir.join("ws.pcap");
+        let req = b"GET /ws HTTP/1.1\r\nHost: srv\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+        let mut resp = Vec::new();
+        resp.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n");
+        // Two unmasked server text frames: "hi", "yo".
+        resp.extend_from_slice(&[0x81, 0x02, b'h', b'i']);
+        resp.extend_from_slice(&[0x81, 0x02, b'y', b'o']);
+        let pkts = vec![
+            mcp_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, req),
+            mcp_tcp_packet([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, &resp),
+        ];
+        std::fs::write(&path, mcp_test_pcap(1, &pkts)).unwrap();
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "limit": 1,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_query_websocket_mail(&args).expect("query_websocket_mail");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        let sessions = parsed["websocket"]["sessions"]
+            .as_array()
+            .expect("sessions");
+        assert_eq!(sessions.len(), 1, "expected 1 ws session: {parsed}");
+        assert_eq!(sessions[0]["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(sessions[0]["truncated"], true);
+        assert_eq!(parsed["websocket"]["truncated"], true);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn search_clues_decoded_without_regex_searches_decoded_text() {
+        let dir = mcp_temp_dir("search_decoded");
+        let path = dir.join("decoded.pcap");
+        let req = b"GET / HTTP/1.1\r\nHost: ex.test\r\n\r\n";
+        let body = "noise flag%7Bmcp_decoded%7D end";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let pkts = vec![
+            mcp_tcp_packet([10, 0, 0, 1], [10, 0, 0, 2], 40000, 80, req),
+            mcp_tcp_packet([10, 0, 0, 2], [10, 0, 0, 1], 80, 40000, resp.as_bytes()),
+        ];
+        std::fs::write(&path, mcp_test_pcap(1, &pkts)).unwrap();
+
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "decoded": true,
+            "limit": 10,
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let text = call_search_clues(&args).expect("search_clues");
+        let parsed: Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(parsed["decoded"], true);
+        let hits = parsed["hits"].as_array().expect("hits");
+        assert!(
+            hits.iter().any(|h| h["matched"] == "flag{mcp_decoded}"),
+            "decoded flag not found: {parsed}"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

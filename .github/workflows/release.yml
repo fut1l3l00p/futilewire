@@ -214,5 +214,6 @@ jobs:
         shell: bash
         run: |
           gh release create "${GITHUB_REF_NAME}" release-dist/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "futilewire ${GITHUB_REF_NAME}" \
             --generate-notes

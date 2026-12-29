@@ -12,7 +12,7 @@
 `futilewire` 是一款基于 **Rust + `egui`** 的原生离线网络流量分析工具（**双二进制：无黑框桌面 GUI + 原生控制台 CLI，共享无头内核**），定位为 **“面向 CTF 与蓝队实战的 Wireshark 优化版”**：
 
 - 保留 Wireshark 的包列表、会话聚合、流追踪、Hex/文本对照与显示过滤习惯；
-- 解决手工排查耗时、缺乏线索聚合的核心痛点：开包自动分诊、低信噪比安全降噪、Web 渗透全位置剥壳检测、Webshell 与代理隧道识别解密、多层解码流水线、端点/会话心跳周期与失陷画像、攻击线（Storyline）梳理、多协议文件提取（含图片藏木马/夹带初筛）以及 WiFi/蓝牙无线流量分析。
+- 解决手工排查耗时、缺乏线索聚合的核心痛点：开包自动分诊、低信噪比安全降噪、Web 渗透全位置剥壳检测、Webshell 与代理隧道识别解密、多层解码流水线、端点/会话心跳周期与失陷画像、攻击线（Storyline）梳理、多协议文件提取（含图片藏木马/夹带初筛）、WiFi/蓝牙无线流量分析，以及工控 ICS/OT 与车联网 IoV/CAN 专项分析。
 
 ### 1.2 处理规模与核心约束
 - **目标文件规模**：**几十 KB ～ 5GB** 离线 `.pcap` / `.pcapng`（及 Android 蓝牙 `.log` / `btsnoop_hci.log`）。
@@ -67,6 +67,8 @@
 |  - 多协议文件提取 + 魔数/图种夹带初筛 (infer + aho-corasick + yara-x)|
 |  - CTF 专项 (SQL 盲注 / DNS & ICMP 隐蔽信道 / USB HID)              |
 |  - 无线专项 (纯 Rust .hc22000 导出 + WiFi / BLE / btsnoop 解析)     |
+|  - 工控 ICS/OT (7 大协议只读解析 + ATT&CK for ICS 异常映射)         |
+|  - 车联网 IoV/CAN (SocketCAN/CAN-FD + .dbc 波形 + UDS/DoIP/J1939)  |
 +-------------------------------------------------------------------+
 |                      底层双引擎解析层                               |
 |  主引擎：纯 Rust (零依赖、高速)   |  增强桥接：可选本机 tshark       |
@@ -77,7 +79,7 @@
 ```
 
 ### 3.2 混合双引擎与 `tshark` 3.4 ～ 5.0+ 动态兼容策略
-1. **默认纯 Rust 主引擎零依赖启动**：不依赖本机安装 Wireshark 即可完成 PCAP/PCAPNG/btsnoop 读取、有界 IP 分片与 TCP/UDP 流重组、HTTP/1.x（含 `chunked` 与 `gzip/deflate/br/zstd`）、DNS、ICMP、FTP、SMTP、TLS 握手元数据与证书、Web 渗透检测、Webshell 解密、多层解码、文件提取、纯 Rust `.hc22000` 生成、端点/心跳/攻击线与常用 Wireshark 过滤。
+1. **默认纯 Rust 主引擎零依赖启动**：不依赖本机安装 Wireshark 即可完成 PCAP/PCAPNG/btsnoop 读取、有界 IP 分片与 TCP/UDP 流重组、HTTP/1.x（含 `chunked` 与 `gzip/deflate/br/zstd`）、DNS、ICMP、FTP、SMTP、TLS 握手元数据与证书、Web 渗透检测、Webshell 解密、多层解码、文件提取、纯 Rust `.hc22000` 生成、端点/心跳/攻击线、工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP + CIP / BACnet/IP / OPC UA）、车联网 IoV/CAN（SocketCAN/CAN-FD、安全只读 `.dbc` 信号波形、ISO-TP + UDS、OBD-II、DoIP、SOME/IP + SD、SAE J1939）与常用 Wireshark 过滤（含 ICS/IoV 字段）。
 2. **可选 `tshark` 增强桥接**：按 **「用户设置手动路径 → `PATH` 检索 → OS 常见默认安装目录」** 探测（如 Windows 下 `<Wireshark 安装目录>\tshark.exe`、Linux `/usr/bin/tshark`）。探测成功后解锁 TLS `--keylog`/DSB 解密、WiFi 802.11（含 `wpa-pwd`）、蓝牙深度解析、USB HID/SMB/HTTP2–3 长尾协议与生僻过滤字段兜底。
 3. **动态字段探测与跨版本映射（覆盖 3.4+ ～ 5.0.x）**：
    - 按 `(tshark_path, version)` 首次执行 `tshark -v` 与 `tshark -G fields`，缓存实际可用字段集合；
@@ -128,7 +130,7 @@
 
 - **双层 Wireshark 显示过滤**：纯 Rust 高频字段毫秒级解析（含 `ip`/`ipv6`/`frame`/`wlan`/`bthci`）+ 未覆盖字段自动走 `tshark -Y` 兜底；`!=` 对多值字段采用 Wireshark 3.6+ 的 `all_ne` 语义（与 3.4/3.5 旧 `any_ne` 语义存在差异）。
 - **智能安全降噪**：一键折叠静态资源、全 404 路径、自定义白名单；折叠前校验方法、真实魔数、尾随夹带与响应熵/大小异常，命中即强制豁免并标红置顶。
-- **GUI 十一个一级视图（`ActiveTab`）**：总览与统计 / 包与会话 / 流追踪 / 文件与线索（Artifacts / HTTP 路径树 / 线索 / 书签）/ 解码工作台 / 检测与专项 / 端点与心跳 / 攻击线 / TLS / JA3 / 认证 / 内网 / 无线专项（WiFi 802.11 与蓝牙 / BLE）。
+- **GUI 十二个一级视图（`ActiveTab`）**：总览与统计 / 包与会话 / 流追踪 / 文件与线索（Artifacts / HTTP 路径树 / 线索 / 书签）/ 解码工作台 / 检测与专项（WebSocket / 邮件 / DNS 等）/ 端点与心跳 / 攻击线 / TLS / JA3 / 认证 / 内网 / 无线专项（WiFi 802.11 与蓝牙 / BLE）/ 工控 / 车联（工控 ICS/OT 与车联网 IoV/CAN，含离线 `.dbc` 波形视图）。
 
 ### 支柱 2：Web 渗透全位置剥壳检测
 - 先重组 `chunked` 并解压 `gzip / deflate / br / zstd`，覆盖 URI、Query、全部请求头、POST Body 与异常响应体（含 HTML 注释与伪造 404 隐藏回显）。
@@ -151,6 +153,11 @@
 ### 支柱 6：无线流量专项（WiFi 802.11 + 蓝牙 BLE / 经典蓝牙）
 - WiFi：AP/客户端清单、隐藏 SSID 反推、同名多 BSSID 预警、Deauth 统计、**纯 Rust 导出 `.hc22000`（PMKID / EAPOL M1–M2）**、已知 `wpa-pwd` 经 `tshark` 解密回灌主分析流水线。
 - 蓝牙：纯 Rust `btsnoop_hci.log` 读取；BLE ATT/GATT Handle 分组汇总、OBEX（`obex.*`）文件提取、RFCOMM/SPP 串口流、蓝牙 HID 与 BLE 广播包解析。
+
+### 支柱 7：工控 ICS/OT 与车联网 IoV/CAN 专项（`v0.4.0`）
+- **工控 ICS/OT（`futilewire-core::ics`）**：纯 Rust 解析 Modbus TCP (`502`)、S7comm (`102`)、IEC-104 (`2404`)、DNP3 (`20000`，含 CRC-16 校验)、EtherNet/IP + CIP (`44818`/`2222`)、BACnet/IP (`47808`)、OPC UA Binary (`4840`)；输出协议统计、设备画像、事件明细与 ATT&CK for ICS 高危异常（写操作、PLC Stop/控制、复位进程、重启、ReinitializeDevice、`SecurityPolicy#None` 等），所有流重组与列表设硬上限。
+- **车联网 IoV/CAN（`futilewire-core::iov` + `dbc`）**：支持 SocketCAN `linktype 227` 经典 CAN / CAN-FD 与 SLL/SLL2 CAN 封装；`.dbc` 安全单句柄只读加载（拒 symlink/reparse、祖先真目录与句柄身份复核、4 MiB 上限）并解码 Intel/Motorola 物理波形（有界采样点）；解析 ISO-TP 有界重组、UDS (`0x27`/`0x34`/`0x36`/`0x10 0x02` 等异常)、OBD-II、DoIP (`13400`)、SOME/IP + SD (`30490`)、SAE J1939 (29-bit PGN 与 TP.CM/TP.DT 重组)，并检测 CAN 泛洪与周期抖动/注入。
+- **全链路接入**：显示过滤 ICS/IoV 字段、Storyline/Evidence 与 `--redact`、CLI `ics` / `iov`（别名 `can`，UTF-8 安全直写）、GUI `工控 / 车联` 视图与 MCP 14 个只读工具（新增 `query_ics` / `query_iov`）。
 
 ---
 
@@ -175,6 +182,8 @@ futilewire-cli export-pcap <FILE> -o <OUT> [--filter <EXPR> | --frames 1,3-5] [-
 futilewire-cli evidence <FILE> -o <DIR> [--filter <EXPR>] [--redact] [--redact-config <JSON>] [--json]  # 一键离线证据包（HTML/JSON/CSV/MD + SHA256SUMS.txt）、派生过滤与可配置脱敏
 futilewire-cli auth <FILE> [--tshark-enrich] [--limit 100] [--json]  # 认证爆破与内网横向移动线索（零明文口令/令牌存储）
 futilewire-cli lan <FILE> [--limit 100] [--json]  # 纯 Rust L2–L3 内网异常（ARP 欺骗/Rogue DHCPv4-v6/ICMPv4-v6 Redirect，支持 SLL/SLL2）
+futilewire-cli ics <FILE> [--limit 100] [-o <OUT>] [--json]  # 工控 ICS/OT 7 大协议分析（ATT&CK for ICS；-o 无 BOM UTF-8 安全直写）
+futilewire-cli iov <FILE> [--dbc <DBC>] [--limit 100] [-o <OUT>] [--json]  # 车联网 IoV/CAN + .dbc 波形分析（可见别名 can；-o 无 BOM UTF-8 安全直写）
 futilewire-cli websocket <FILE> [--limit 100] [--json]  # 纯 Rust RFC 6455 WebSocket 帧重组
 futilewire-cli mail <FILE> [--limit 50] [--json]  # SMTP/POP3/IMAP 邮件正文/头提取与钓鱼特征初筛
 futilewire-cli dns <FILE> [--limit 50] [--json]  # 深度 DNS 专项（NXDOMAIN 爆破/DGA/DoH-DoT/Fast-Flux）
@@ -183,7 +192,7 @@ futilewire-cli merge-pcap <FILE1> <FILE2> ... -o <OUT> [--offset IDX=MS]... [--j
 futilewire-cli ioc <FILE> --rules <PATH>... [--limit 200] [--json]  # 离线 IOC / Sigma-like / Suricata EVE 规则匹配（接口 A）
 futilewire-cli handoff <FILE> -o <DIR> [--rules <PATH>...] [--redact] [--json]  # 受控交接包导出（接口 B）
 futilewire-cli triage-dir <DIR> [--recursive] [--max-files N] [--timeout-per-file S] [--rules <PATH>...] [--format text|md|json] [-o <OUT>]  # 批量只读目录分诊
-futilewire-cli mcp  # 本地只读 stdio JSON-RPC 2.0 / MCP 服务（12 个工具、零写盘、有界输出）
+futilewire-cli mcp  # 本地只读 stdio JSON-RPC 2.0 / MCP 服务（14 个工具，含 query_ics/query_iov；零写盘、有界输出）
 ```
 
 ---
@@ -221,8 +230,8 @@ futilewire/
 | **`v0.3.0`（应急响应核心版，已交付，`c6b991b`）** | TLS `--keylog` / PCAPNG DSB 解密回灌（`tshark` 增强）、纯 Rust JA3/JA3S 指纹、认证/登录爆破与横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis、可选 `tshark` NTLM/Kerberos/SMB2-3 & HTTP/2-QUIC 元数据）、L2–L3 内网异常（ARP 欺骗/网关 MAC 变化、Rogue DHCP、ICMP Redirect）、过滤结果导出子 PCAP/PCAPNG、证据包一键固定（离线纯文本转义 HTML + JSON + CSV + MD + `SHA256SUMS.txt`）+ `--redact` 脱敏导出、`Storyline` 对齐 ATT&CK 战术编号、Artifact 内联预览（图/文本/Hex/PE 节熵）、Webshell `--key-file` 字典与 `--auto-keys` 候选密钥提取、GUI 接入可选 `yara-x`、防误关确认、隔离区退出清理提示、便携同级 `data/` 目录 | 离线单包完成“解密回灌 → 排查 → ATT&CK 攻击线 → 证据固定”闭环；HTML 零外链/零 XSS；所有导出与隔离操作不触碰原始抓包目录 |
 | **`v0.3.1`（CI 绿灯与体验修补，已交付，`ed090f5`）** | Rust `1.101` `clippy::needless_bool` 修复、`deny.toml` 字体许可白名单（`OFL-1.1` / `Ubuntu-font-1.0`）、`THIRD_PARTY_NOTICES.md`、CI 补 `futilewire-gui --features yara` 校验与测试、消除 `release-check` R6 误报、路线图重排 | 双平台 CI 与 `cargo-deny` 全绿；`cargo clippy`/`test`（含 GUI `yara`）与 Release 构建通过且 `--version` 为 `0.3.1` |
 | **`v0.3.2`（Linux CI 跨平台修复，已交付，`55946fe`）** | 修复 `Redactor::redact_capture_path` 在 POSIX 下解析 Windows 反斜杠抓包路径 basename 失败的问题；为 `extract.rs` 3 个预建 `qdir` 的隔离区单测补齐 Unix `0o700` 权限 | Linux 与 Windows 双平台单测/Clippy（含 GUI `yara`）与 Release 构建全绿且 `--version` 为 `0.3.2` |
-| **`v0.3.5`（应急专项 + 生态联动与 MCP 版，实现完成待终审）** | 合并应急专项、生态联动/MCP 与底层改良：WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、深度 DNS 专项视图（NXDOMAIN 爆破/DGA 初筛/DoH-DoT 识别/Fast-Flux 抖动）、自定义降噪白名单规则；总览/攻击线时间轴直方图与框选时间窗过滤、有界拓扑关联图视图、`diff-pcap` 双抓包基线对比、`merge-pcap` 多分片抓包时钟偏移流式合并；离线 Sigma-like/Suricata EVE/CSV-JSON IOC 批量匹配器、松耦合外部接口 A/B/C、`triage-dir` 批量目录分诊；`futilewire-cli mcp` 只读 stdio MCP 服务；全部 10 项底层改良项（`storyline --with-m4 --redact`、可配置脱敏规则与含空格用户名脱敏、`evidence --filter` 派生裁剪、`lan_anomaly` SLL/SLL2 & DHCPv6/ICMPv6 Redirect、`auth_lateral` 有界乱序重组、`subpcap` 流式 `All` 选择器与 SPB 保留、WebP 预览、GUI YARA 磁盘回读、Windows keylog `(volume, file_index)` + 私有 DACL、真实合成 TLS 1.3 `keylog`/DSB & `tshark` 端到端实测）；双平台 GitHub Release 便携包发布（含带/不带 YARA 双变体、`SHA256SUMS.txt`、CycloneDX 1.5 `SBOM` 与字体完整许可文本）。（明确裁剪：不做 CTF 题解辅助报告） | 外部接口零强依赖、零硬编码路径、可独立运行；MCP 全程只读有界零写盘；双二进制便携发布附带 SHA-256、SBOM 与完整许可证清单 |
-| **`v0.4.0`（工控与车联网专项版，前移）** | 工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP / BACnet / OPC UA）与车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` / 可选只读 DBC 信号波形解析 / DoIP / SOME/IP+SD / UDS / OBD-II / J1939）纯 Rust 只读解析与常见异常检测 | 合成工控与车联网抓包回归测试通过；零外部依赖、有界流式解析 |
+| **`v0.3.5`（应急专项 + 生态联动与 MCP 版，已交付，`8d32472`）** | 合并应急专项、生态联动/MCP 与底层改良：WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、深度 DNS 专项视图（NXDOMAIN 爆破/DGA 初筛/DoH-DoT 识别/Fast-Flux 抖动）、自定义降噪白名单规则；总览/攻击线时间轴直方图与框选时间窗过滤、有界拓扑关联图视图、`diff-pcap` 双抓包基线对比、`merge-pcap` 多分片抓包时钟偏移流式合并；离线 Sigma-like/Suricata EVE/CSV-JSON IOC 批量匹配器、松耦合外部接口 A/B/C、`triage-dir` 批量目录分诊；`futilewire-cli mcp` 只读 stdio MCP 服务；全部 10 项底层改良项（`storyline --with-m4 --redact`、可配置脱敏规则与含空格用户名脱敏、`evidence --filter` 派生裁剪、`lan_anomaly` SLL/SLL2 & DHCPv6/ICMPv6 Redirect、`auth_lateral` 有界乱序重组、`subpcap` 流式 `All` 选择器与 SPB 保留、WebP 预览、GUI YARA 磁盘回读、Windows keylog `(volume, file_index)` + 私有 DACL、真实合成 TLS 1.3 `keylog`/DSB & `tshark` 端到端实测）；双平台 GitHub Release 便携包发布（含带/不带 YARA 双变体、`SHA256SUMS.txt`、CycloneDX 1.5 `SBOM` 与字体完整许可文本）。（明确裁剪：不做 CTF 题解辅助报告） | 外部接口零强依赖、零硬编码路径、可独立运行；MCP 全程只读有界零写盘；双二进制便携发布附带 SHA-256、SBOM 与完整许可证清单 |
+| **`v0.4.0`（工控 ICS/OT 与车联网 IoV/CAN 专项版，实现完成待统一 3 轮终审）** | 工控 ICS/OT 7 大协议（Modbus TCP / S7comm / IEC-104 / DNP3 含 CRC-16 / EtherNet/IP + CIP / BACnet/IP / OPC UA）纯 Rust 只读解析与 ATT&CK for ICS 异常检测；车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` 与 SLL/SLL2 / 安全只读单句柄 `.dbc` 信号波形 / ISO-TP + UDS / OBD-II / DoIP / SOME/IP + SD / SAE J1939）；显示过滤、Storyline/Evidence `--redact`、CLI `ics`/`iov`(别名 `can`)、GUI `工控 / 车联` 视图（含离线波形图）与 MCP 14 只读工具（`query_ics`/`query_iov`）；并入 Linux/Windows CI、Release `--repo`、WinRM `/wsman` 降噪与 `-o` 无 BOM UTF-8 安全直写修复 | 本地 11 项校验基线（fmt/clippy/test/release 等）与 `cli_v040` 端到端集成测试通过；零新增外部依赖、有界流式解析；待用户确认后统一执行 3 轮独立盲审并零缺陷 PASS |
 | **`v0.4.5`（VoIP 与物联网/特种无线专项版）** | VoIP / SIP / RTP 专项（SIP 信令摘要、通话会话还原、RTP 抖动/丢包统计与离线音频导出）；物联网与特种无线扩展（MQTT / CoAP / AMQP 主题树与未授权发布订阅审计，Zigbee / 802.15.4、LoRaWAN / NFC 离线 PCAP 只读解析）。（明确裁剪：不做 `.fwproj` 工作区快照） | 合成 VoIP 与 IoT/特种无线抓包回归测试通过；零外部强依赖、有界流式解析 |
 | **`v0.5.0+`（预留）** | 待后续评估（如跨抓包会话关联、工控/车联网深度行为建模及后续选定的扩展方向） | 暂不排期，仅保留扩展位 |
 

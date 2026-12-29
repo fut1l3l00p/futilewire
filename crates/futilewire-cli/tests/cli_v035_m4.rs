@@ -651,7 +651,7 @@ fn mcp_stdio_end_to_end_readonly_and_bounds() {
     assert_eq!(lines[0]["id"], 1);
     assert_eq!(lines[0]["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(lines[1]["id"], 2);
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 14);
 
     // triage_capture redacted
     assert_eq!(lines[2]["id"], 3);

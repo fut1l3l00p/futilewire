@@ -10,6 +10,7 @@ pub enum IconKind {
     Endpoints,
     Timeline,
     Wireless,
+    Industrial,
     Search,
 }
 
@@ -137,6 +138,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
                 for w in pts.windows(2) {
                     painter.line_segment([w[0], w[1]], stroke);
                 }
+            }
+        }
+        IconKind::Industrial => {
+            let pts: [Pos2; 8] = [
+                pos2(c.x - r, c.y + r * 0.35),
+                pos2(c.x - r * 0.55, c.y + r * 0.35),
+                pos2(c.x - r * 0.55, c.y - r * 0.55),
+                pos2(c.x - r * 0.05, c.y - r * 0.55),
+                pos2(c.x - r * 0.05, c.y + r * 0.35),
+                pos2(c.x + r * 0.4, c.y + r * 0.35),
+                pos2(c.x + r * 0.4, c.y - r * 0.75),
+                pos2(c.x + r, c.y - r * 0.75),
+            ];
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], stroke);
             }
         }
         IconKind::Search => {

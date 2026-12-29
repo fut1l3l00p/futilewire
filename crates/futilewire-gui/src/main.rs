@@ -7,6 +7,7 @@ mod fonts;
 mod graph_ui;
 mod hex;
 mod icons;
+mod ics_iov_ui;
 mod intel_ui;
 mod lateral_ui;
 mod overview;
@@ -32,7 +33,7 @@ fn pick_renderer() -> (eframe::Renderer, bool) {
 }
 
 fn main() -> eframe::Result {
-    let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let initial_file = std::env::args_os().nth(1).map(PathBuf::from);
     let user_prefs = prefs::UserPrefs::load();
     let initial_theme = user_prefs.theme_kind();
     let (renderer, explicit_renderer) = pick_renderer();
@@ -64,17 +65,21 @@ fn main() -> eframe::Result {
 
     // If default Wgpu initialization fails (e.g. VM/RDP without DX12/Vulkan),
     // re-launch once in Glow/OpenGL mode so Winit gets a clean EventLoop.
-    if res.is_err()
+    if let Err(ref err) = res
         && !explicit_renderer
         && renderer == eframe::Renderer::Wgpu
+        && matches!(err, eframe::Error::Wgpu(_))
         && let Ok(exe) = std::env::current_exe()
     {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-        let _ = std::process::Command::new(exe)
+        if std::process::Command::new(exe)
             .args(args)
             .env("FUTILEWIRE_RENDERER", "glow")
-            .spawn();
-        return Ok(());
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
     }
 
     res

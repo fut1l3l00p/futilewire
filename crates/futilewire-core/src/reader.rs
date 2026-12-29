@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::CoreError;
 use crate::model::{
     CaptureFormat, CaptureIndex, CaptureStats, DecryptionSecret, IndexProgress, NO_STREAM,
-    PacketMeta, PacketRecord, ReassemblyConfig, StreamSummary, TransportProto, proto,
+    PacketMeta, PacketRecord, ReassemblyConfig, StreamSummary, TransportProto, linktype, proto,
 };
 use crate::protocols;
 use crate::reassembly::{FragmentKey, FragmentOutcome, IpFragmentReassembler};
@@ -142,6 +142,13 @@ impl FlowKey {
 
 const MAX_INDEX_STREAMS: usize = 500_000;
 const MAX_INDEX_META_ENTRIES: usize = 500_000;
+/// Hard cap on indexed packets regardless of capture file size.
+const MAX_INDEX_PACKETS: usize = 2_000_000;
+/// Hard cap on total entries retained in `stream_packets`.
+const MAX_INDEX_STREAM_PACKET_ENTRIES: usize = 2_000_000;
+/// Conservative per-packet index memory estimate used with `max_global_bytes`.
+const INDEX_PACKET_ESTIMATE_BYTES: usize = 64;
+const MAX_INDEX_WARNINGS: usize = 16;
 
 struct FlowState {
     stream_id: u32,
@@ -178,6 +185,10 @@ struct IndexBuilder<'a, F> {
     btsnoop_datalink: u32,
     btsnoop_flags: Vec<u32>,
     cancel_tick: u32,
+    max_index_packets: usize,
+    max_stream_packet_entries: usize,
+    stream_packet_entries: usize,
+    packet_limit_reached: bool,
 }
 
 impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
@@ -187,6 +198,8 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         on_progress: F,
         cancel: Option<&'a AtomicBool>,
     ) -> Self {
+        let max_index_packets =
+            MAX_INDEX_PACKETS.min((config.max_global_bytes / INDEX_PACKET_ESTIMATE_BYTES).max(1));
         Self {
             config: config.clone(),
             file_size,
@@ -218,6 +231,18 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             cancel_tick: 0,
+            max_index_packets,
+            max_stream_packet_entries: MAX_INDEX_STREAM_PACKET_ENTRIES.min(max_index_packets),
+            stream_packet_entries: 0,
+            packet_limit_reached: false,
+        }
+    }
+
+    fn push_warning(&mut self, warning: &str) {
+        if self.stats.warnings.len() < MAX_INDEX_WARNINGS
+            && !self.stats.warnings.iter().any(|w| w == warning)
+        {
+            self.stats.warnings.push(warning.to_string());
         }
     }
 
@@ -247,8 +272,18 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         ts_us: Option<i64>,
         bytes_read: u64,
         b2a_override: Option<bool>,
-    ) {
+    ) -> bool {
         let packet_index = self.packets.len();
+        if packet_index >= self.max_index_packets {
+            self.packet_limit_reached = true;
+            self.push_warning("索引包数达到上限，已截断后续抓包记录。");
+            return false;
+        }
+        let Ok(packet_index_u32) = u32::try_from(packet_index) else {
+            self.packet_limit_reached = true;
+            self.push_warning("包序号超出 u32 范围，已截断后续抓包记录。");
+            return false;
+        };
         let missing_ts = ts_us.is_none();
         if let Some(ts) = ts_us {
             if self.base_ts_us.is_none() {
@@ -286,7 +321,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                         {
                             self.frag_cache_bytes += full.len();
                             self.reassembled_frags
-                                .insert(packet_index as u32, (frag.protocol, full.clone()));
+                                .insert(packet_index_u32, (frag.protocol, full.clone()));
                         } else {
                             self.stats.frag_cache_dropped =
                                 self.stats.frag_cache_dropped.saturating_add(1);
@@ -357,8 +392,8 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                         packet_count: 0,
                         bytes_a2b: 0,
                         bytes_b2a: 0,
-                        first_pkt: packet_index as u32,
-                        last_pkt: packet_index as u32,
+                        first_pkt: packet_index_u32,
+                        last_pkt: packet_index_u32,
                         truncated: false,
                         app_proto: None,
                     });
@@ -396,14 +431,19 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     state.seen_fin_or_rst = true;
                 }
                 stream_id = id;
-                if let Some(list) = self.stream_packets.get_mut(id as usize) {
-                    list.push(packet_index as u32);
+                if self.stream_packet_entries < self.max_stream_packet_entries {
+                    if let Some(list) = self.stream_packets.get_mut(id as usize) {
+                        list.push(packet_index_u32);
+                        self.stream_packet_entries = self.stream_packet_entries.saturating_add(1);
+                    }
+                } else {
+                    self.push_warning("每流包索引总条目达到上限，已截断流包列表。");
                 }
                 let summary = &mut self.streams[id as usize];
                 is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
                 let payload_len = parsed.l4_payload_len as u64;
                 summary.packet_count = summary.packet_count.saturating_add(1);
-                summary.last_pkt = packet_index as u32;
+                summary.last_pkt = packet_index_u32;
                 if is_b2a {
                     summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
                 } else {
@@ -430,7 +470,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         {
             if self.non_stream_endpoints.len() < 200_000 {
                 self.non_stream_endpoints
-                    .insert(packet_index as u32, (src, dst));
+                    .insert(packet_index_u32, (src, dst));
             } else {
                 self.stats.non_stream_endpoints_dropped =
                     self.stats.non_stream_endpoints_dropped.saturating_add(1);
@@ -439,7 +479,8 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
 
         if flags & proto::MALFORMED != 0 {
             self.stats.malformed_count = self.stats.malformed_count.saturating_add(1);
-            if parsed.summary.starts_with("Unsupported link type ") {
+            if parsed.summary.starts_with("Unsupported link type ") && !linktype::is_can(link_type)
+            {
                 self.stats.unsupported_linktype_count =
                     self.stats.unsupported_linktype_count.saturating_add(1);
             }
@@ -452,6 +493,9 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         }
         if flags & proto::BLUETOOTH != 0 {
             self.stats.has_bluetooth = true;
+        }
+        if linktype::is_can(link_type) || parsed.can.is_some() {
+            self.stats.has_can = true;
         }
         if missing_ts {
             self.stats.no_ts_count = self.stats.no_ts_count.saturating_add(1);
@@ -495,7 +539,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     tcp_flags: parsed.tcp_flags,
                     is_b2a,
                 };
-                self.meta.insert(packet_index as u32, meta);
+                self.meta.insert(packet_index_u32, meta);
             }
         }
 
@@ -525,9 +569,14 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         if missing_ts {
             self.ts_missing[byte_idx] |= 1 << (packet_index & 7);
         }
-        self.tcp_flags_per_pkt.push(parsed.tcp_flags);
+        let mut tcp_flags_cached = parsed.tcp_flags;
+        if parsed.can.is_some() && flags & proto::TCP == 0 {
+            tcp_flags_cached |= crate::model::CAN_PACKET_MARKER;
+        }
+        self.tcp_flags_per_pkt.push(tcp_flags_cached);
         self.packets.push(record);
         self.emit_progress(bytes_read);
+        true
     }
 
     fn finish(mut self, path: &Path, format: CaptureFormat) -> CaptureIndex {
@@ -609,7 +658,8 @@ where
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(CoreError::Malformed("已取消索引".to_string()));
     }
-    let mut file = File::open(path)?;
+    let (mut file, file_identity) = crate::model::open_capture_readonly(path)?;
+    let canonical_path = std::fs::canonicalize(path)?;
     let file_size = file.metadata()?.len();
     let mut head = [0u8; 16];
     let head_len = loop {
@@ -649,7 +699,8 @@ where
     }
 
     builder.emit_progress(file_size);
-    Ok(builder.finish(path, format))
+    crate::model::register_capture_identity(path, &canonical_path, file_identity);
+    Ok(builder.finish(&canonical_path, format))
 }
 
 fn parse_pcap<F: FnMut(IndexProgress)>(
@@ -667,6 +718,9 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
     let link_type = (link_type_raw & 0x0fff_ffff).min(u16::MAX as u32) as u16;
 
     loop {
+        if builder.packet_limit_reached {
+            break;
+        }
         if builder.is_cancelled() {
             return Err(CoreError::Malformed("已取消索引".to_string()));
         }
@@ -707,7 +761,7 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             ts_sub
         });
         let bytes_read = tf.pos;
-        builder.process_packet(
+        if !builder.process_packet(
             &data,
             link_type,
             caplen,
@@ -716,7 +770,9 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             Some(ts_us),
             bytes_read,
             None,
-        );
+        ) {
+            break;
+        }
     }
     Ok(())
 }
@@ -746,16 +802,19 @@ impl PcapNgInterface {
     fn convert_ts(&self, ticks: u64) -> i64 {
         let exp = (self.tsresol & 0x7f) as u32;
         let us: u128 = if self.binary_res {
-            if exp >= 64 {
+            if exp >= 128 {
                 0
             } else {
                 ((ticks as u128).saturating_mul(1_000_000)) >> exp
             }
-        } else if exp <= 18 {
-            let denom = 10u128.pow(exp);
-            (ticks as u128).saturating_mul(1_000_000) / denom
         } else {
-            0
+            match 10u128.checked_pow(exp) {
+                Some(denom) if denom != 0 => match (ticks as u128).checked_mul(1_000_000) {
+                    Some(numer) => numer / denom,
+                    None => 0,
+                },
+                _ => 0,
+            }
         };
         let total = us as i128 + (self.tsoffset_sec as i128) * 1_000_000i128;
         total.clamp(i64::MIN as i128, i64::MAX as i128) as i64
@@ -809,6 +868,9 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
     let mut interfaces: Vec<PcapNgInterface> = Vec::new();
 
     loop {
+        if builder.packet_limit_reached {
+            break;
+        }
         if builder.is_cancelled() {
             return Err(CoreError::Malformed("已取消索引".to_string()));
         }
@@ -1005,7 +1067,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                     let ts_us = iface.convert_ts(ticks);
                     let data = &body[20..20 + caplen as usize];
                     let bytes_read = tf.pos;
-                    builder.process_packet(
+                    if !builder.process_packet(
                         data,
                         iface.link_type,
                         caplen,
@@ -1014,7 +1076,9 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         Some(ts_us),
                         bytes_read,
                         None,
-                    );
+                    ) {
+                        break;
+                    }
                 }
             }
             3 => {
@@ -1043,7 +1107,7 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                     }
                     let file_offset = block_start + 8 + 4;
                     let bytes_read = tf.pos;
-                    builder.process_packet(
+                    if !builder.process_packet(
                         &avail[..cap],
                         iface.link_type,
                         cap as u32,
@@ -1052,7 +1116,9 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                         None,
                         bytes_read,
                         None,
-                    );
+                    ) {
+                        break;
+                    }
                 }
             }
             _ => {}
@@ -1105,6 +1171,9 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
     builder.btsnoop_datalink = datalink;
 
     loop {
+        if builder.packet_limit_reached {
+            break;
+        }
         if builder.is_cancelled() {
             return Err(CoreError::Malformed("已取消索引".to_string()));
         }
@@ -1143,9 +1212,8 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
         }
         let ts_us = ts_raw.saturating_sub(BTSNOOP_EPOCH_DELTA);
         let bytes_read = tf.pos;
-        builder.btsnoop_flags.push(flags);
         let normalized = protocols::normalize_btsnoop_record(datalink, flags, &data);
-        builder.process_packet(
+        if !builder.process_packet(
             normalized.as_ref(),
             link_type,
             caplen,
@@ -1154,7 +1222,10 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             Some(ts_us),
             bytes_read,
             Some(is_recv),
-        );
+        ) {
+            break;
+        }
+        builder.btsnoop_flags.push(flags);
     }
     Ok(())
 }
@@ -2246,5 +2317,84 @@ mod tests {
         assert_eq!(index.stats.pcapng_dsb_count, 0);
         assert_eq!(index.stats.tls_dsb_count, 0);
         assert!(index.stats.malformed_count >= 1);
+    }
+
+    #[test]
+    fn sll_wrapped_can_frame_gets_can_protocol_label() {
+        let mut sll = vec![0u8; 16];
+        sll[14] = 0x00;
+        sll[15] = 0x0c;
+        sll.extend_from_slice(&0x123u32.to_be_bytes());
+        sll.push(4);
+        sll.extend_from_slice(&[0, 0, 0]);
+        sll.extend_from_slice(&[1, 2, 3, 4]);
+        let pcap = build_pcap(
+            true,
+            false,
+            linktype::LINUX_SLL as u32,
+            &[(1_000_000, sll.len() as u32, sll)],
+        );
+        let temp = TempCapture::new("sll_can", &pcap);
+        let index = index_capture(temp.path(), &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert_eq!(index.packets.len(), 1);
+        assert!(index.stats.has_can);
+        assert!(index.packet_is_can(0));
+        assert_eq!(index.packet_protocol_label(0), "CAN");
+    }
+
+    #[test]
+    fn pcapng_high_precision_timestamp_conversion() {
+        let binary = PcapNgInterface {
+            binary_res: true,
+            tsresol: 64,
+            ..PcapNgInterface::default()
+        };
+        assert_eq!(binary.convert_ts(1u64 << 60), 62_500);
+
+        let decimal = PcapNgInterface {
+            binary_res: false,
+            tsresol: 20,
+            ..PcapNgInterface::default()
+        };
+        assert_eq!(decimal.convert_ts(1_000_000_000_000_000_000), 10_000);
+
+        let decimal_max = PcapNgInterface {
+            binary_res: false,
+            tsresol: 38,
+            ..PcapNgInterface::default()
+        };
+        assert_eq!(decimal_max.convert_ts(u64::MAX), 0);
+
+        let decimal_too_large = PcapNgInterface {
+            binary_res: false,
+            tsresol: 39,
+            ..PcapNgInterface::default()
+        };
+        assert_eq!(decimal_too_large.convert_ts(u64::MAX), 0);
+    }
+
+    #[test]
+    fn index_packet_cap_truncates_with_warning() {
+        let packets: Vec<(i64, u32, Vec<u8>)> = (0..10)
+            .map(|i| (1_000_000 + i * 1000, 0, Vec::new()))
+            .collect();
+        let pcap = build_pcap(true, false, 1, &packets);
+        let temp = TempCapture::new("packet_cap", &pcap);
+        let cfg = ReassemblyConfig {
+            max_global_bytes: 64 * 5,
+            ..Default::default()
+        };
+        let index = index_capture(temp.path(), &cfg, |_| {}).unwrap();
+        assert_eq!(index.packets.len(), 5);
+        assert_eq!(index.stats.packet_count, 5);
+        assert!(
+            index
+                .stats
+                .warnings
+                .iter()
+                .any(|w| w.contains("上限") && w.contains("截断")),
+            "warnings: {:?}",
+            index.stats.warnings
+        );
     }
 }

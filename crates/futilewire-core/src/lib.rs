@@ -3,6 +3,7 @@
 pub mod auth_lateral;
 pub mod bluetooth;
 pub mod ctf;
+pub mod dbc;
 pub mod decode;
 pub mod diff_pcap;
 pub mod dns_deep;
@@ -13,8 +14,10 @@ pub mod filter;
 pub mod graph;
 pub mod handoff;
 pub mod http;
+pub mod ics;
 pub mod intel;
 pub mod ioc;
+pub mod iov;
 pub mod lan_anomaly;
 pub mod mail;
 pub mod merge_pcap;
@@ -55,6 +58,11 @@ pub use ctf::{
     SqlBlindResult, UsbHidResult, analyze_dns_covert, analyze_dns_covert_cancellable,
     analyze_icmp_covert, analyze_icmp_covert_cancellable, analyze_sql_blind,
     analyze_sql_blind_cancellable, analyze_usb_hid, analyze_usb_hid_cancellable,
+};
+pub use dbc::{
+    DbcByteOrder, DbcDatabase, DbcMessage, DbcMux, DbcSignal, DecodedDbcSignal, MAX_DBC_FILE_BYTES,
+    MAX_DBC_MESSAGES, MAX_DBC_SIGNALS, decode_can_signals, extract_signal_raw, load_dbc_file,
+    parse_dbc_str,
 };
 pub use decode::{
     DEFAULT_AUTO_MAX_DEPTH, DEFAULT_MAX_EXPANSION_RATIO, DEFAULT_MAX_STEP_BYTES,
@@ -108,6 +116,12 @@ pub use http::{
     decompress_body, extract_http_transactions, extract_http_transactions_budgeted,
     extract_http_transactions_budgeted_cancellable,
 };
+pub use ics::{
+    IcsAnomaly, IcsDevice, IcsEvent, IcsProtocol, IcsProtocolSummary, IcsReport, MAX_ICS_ANOMALIES,
+    MAX_ICS_DEVICES, MAX_ICS_EVENTS, MAX_ICS_STREAM_BYTES, MAX_ICS_TOTAL_SCAN_BYTES,
+    MAX_ICS_TRACKED_FLOWS, PacketIcsMatch, analyze_ics, analyze_ics_cancellable, dnp3_crc16,
+    probe_ics_packet,
+};
 pub use intel::{
     AlertBreakdown, AttackMapping, BEACON_FILTER_LEN, BEACON_PACKET_MIN_SAMPLES,
     BEACON_STREAM_MIN_SAMPLES, BeaconBucket, BeaconCandidate, BeaconPulse, EndpointRisk,
@@ -117,7 +131,7 @@ pub use intel::{
     MAX_STORYLINE_CLUES, MAX_STORYLINE_EVENTS, MAX_STORYLINE_TOP_LIST, MAX_TRACKED_SNIS,
     PortMismatchFinding, RareSniFinding, ScanFinding, StorylineEvent, StorylineReport,
     StorylineStage, analyze_intel, analyze_intel_cancellable, build_storyline,
-    extend_storyline_with_m4, render_storyline_markdown,
+    extend_storyline_with_ics_iov, extend_storyline_with_m4, render_storyline_markdown,
 };
 pub use ioc::{
     EveAlertEntry, IocEntry, IocFormat, IocMatch, IocMatchKind, IocMatchReport, IocMatchTarget,
@@ -125,6 +139,14 @@ pub use ioc::{
     MAX_IOC_RULE_FILES, MAX_SIGMA_RULES, SigmaBlock, SigmaCondition, SigmaMatcher, SigmaModifier,
     SigmaRule, extend_storyline_with_ioc, load_ioc_rule_files, match_ioc_rules_cancellable,
     parse_ioc_str,
+};
+pub use iov::{
+    CanIdSummary, DbcSignalPoint, DbcSignalSeries, IovAnomaly, IovEvent, IovProtocol,
+    IovProtocolSummary, IovReport, MAX_IOV_ANOMALIES, MAX_IOV_CAN_IDS,
+    MAX_IOV_CAN_TIMESTAMPS_PER_ID, MAX_IOV_DBC_POINTS_PER_SERIES, MAX_IOV_DBC_SERIES,
+    MAX_IOV_EVENTS, MAX_IOV_ISOTP_CHANNELS, MAX_IOV_ISOTP_PDU_BYTES, MAX_IOV_J1939_SESSIONS,
+    MAX_IOV_TCP_STREAM_BYTES, MAX_IOV_TOTAL_SCAN_BYTES, PacketIovMatch, analyze_iov,
+    analyze_iov_cancellable, probe_iov_packet,
 };
 pub use lan_anomaly::{
     ArpAnomalyEntry, DhcpServerEntry, Dhcpv6ServerEntry, GRATUITOUS_ARP_FLOOD_THRESHOLD,

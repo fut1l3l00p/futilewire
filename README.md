@@ -5,8 +5,8 @@
 - **双二进制形态**：
   - `futilewire`（GUI）：无黑框桌面工作台（LovelyMem 风格 + Wireshark 三栏 + 双维统计仪表盘；默认 `wgpu`，支持 `FUTILEWIRE_RENDERER=glow` 及失败自动回退 OpenGL）
   - `futilewire-cli`（CLI）：原生控制台入口，支持管道、重定向与 JSON 输出
-- **核心引擎**：纯 Rust 零外部读取依赖启动（`futilewire-core`），内置流式 PCAP / PCAPNG（含 DSB / SPB）与 `btsnoop` 读取、32 字节定长索引 + 按需 `seek` 读取、有界 IP/TCP/UDP 重组（单包 16 MB 硬上限 / 512 MB 全局内存预算）、零 I/O 过滤快路径；可选桥接本机 `tshark`（`>= 3.4` 动态 `-G fields` 探测，带 `-n` 与超时保护）解锁长尾协议过滤与 `-V` 协议树展开。
-- **Linktype 与过滤兼容**：显式支持 `101`（RAW IP）、`228`（IPv4）、`229`（IPv6），其他未知 `linktype` 计入 `malformed` / `unsupported_linktype_count`；`!=` 对多值字段采用 Wireshark 3.6+ 的 `all_ne` 语义（与 3.4/3.5 旧 `any_ne` 语义不同）。
+- **核心引擎**：纯 Rust 零外部读取依赖启动（`futilewire-core`），内置流式 PCAP / PCAPNG（含 DSB / SPB）与 `btsnoop` 读取、32 字节定长索引 + 按需 `seek` 读取、有界 IP/TCP/UDP 重组（单包 16 MB 硬上限 / 512 MB 全局内存预算）、零 I/O 过滤快路径；新增纯 Rust 工控 ICS/OT 7 大协议与车联网 IoV/CAN（SocketCAN/CAN-FD、安全只读 `.dbc` 信号波形、ISO-TP/UDS、OBD-II、DoIP、SOME/IP+SD、SAE J1939）解析与异常检测；可选桥接本机 `tshark`（`>= 3.4` 动态 `-G fields` 探测，带 `-n` 与超时保护）解锁长尾协议过滤与 `-V` 协议树展开。
+- **Linktype 与过滤兼容**：显式支持 `101`（RAW IP）、`228`（IPv4）、`229`（IPv6）、`113`/`276`（Linux SLL/SLL2）、`227`（SocketCAN CAN/CAN-FD）及无线/蓝牙 linktype，其他未知 `linktype` 计入 `malformed` / `unsupported_linktype_count`；`!=` 对多值字段采用 Wireshark 3.6+ 的 `all_ne` 语义（与 3.4/3.5 旧 `any_ne` 语义不同）。
 
 ## 目录结构
 
@@ -63,6 +63,9 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe evidence <path-to-capture.pcapng> -o <out-dir> [--filter <expr>] [--redact] [--redact-config <json>] [--json]
 .\target\release\futilewire-cli.exe auth <path-to-capture.pcap> [--tshark-enrich] [--limit 100] [--json]
 .\target\release\futilewire-cli.exe lan <path-to-capture.pcap> [--limit 100] [--json]
+.\target\release\futilewire-cli.exe ics <path-to-capture.pcap> [--limit 100] [-o <out-file>] [--json]
+.\target\release\futilewire-cli.exe iov <path-to-capture.pcap> [--dbc <file.dbc>] [--limit 100] [-o <out-file>] [--json]
+.\target\release\futilewire-cli.exe can <path-to-capture.pcap> [--dbc <file.dbc>] [--limit 100] [-o <out-file>] [--json]
 .\target\release\futilewire-cli.exe websocket <path-to-capture.pcap> [--limit 100] [--json]
 .\target\release\futilewire-cli.exe mail <path-to-capture.pcap> [--limit 50] [--json]
 .\target\release\futilewire-cli.exe dns <path-to-capture.pcap> [--limit 50] [--json]
@@ -71,11 +74,11 @@ cargo test --workspace
 .\target\release\futilewire-cli.exe ioc <path-to-capture.pcap> --rules <rule-file>... [--limit 200] [--json]
 .\target\release\futilewire-cli.exe handoff <path-to-capture.pcap> -o <out-dir> [--rules <rule-file>...] [--redact] [--json]
 .\target\release\futilewire-cli.exe triage-dir <dir> [--recursive] [--max-files 128] [--timeout-per-file 60] [--rules <rule-file>...] [--format text|md|json] [-o <out>]
-.\target\release\futilewire-cli.exe mcp
+.\target\release\futilewire-cli.exe mcp   # 只读 stdio MCP 服务（14 个只读工具，含 query_ics / query_iov）
 ```
 
 - **双变体便携发布**：`.github/workflows/release.yml` 在打 `v*.*.*` 标签时自动构建 Windows/Linux 标准版与 `--features yara` 便携压缩包，附带 `licenses/`、`THIRD_PARTY_NOTICES.md`、离线 CycloneDX 1.5 `SBOM` 与汇总 `SHA256SUMS.txt`。
-- **桌面 GUI 视图**：覆盖 `总览与统计`、`包与会话`、`流追踪`、`文件与线索`、`解码工作台`、`检测与专项`、`端点与心跳`、`攻击线`、`TLS / JA3`、`认证 / 内网`、`无线专项`、`WebSocket / 邮件 / DNS`、`拓扑关联图` 等模块；偏好与缓存支持便携模式同级 `data/` 目录识别（拒绝符号链接与抓包目录树）。
+- **桌面 GUI 视图（共 12 个一级视图）**：`总览与统计`、`包与会话`、`流追踪`、`文件与线索`、`解码工作台`、`检测与专项`（含 WebSocket / 邮件 / DNS 等面板）、`端点与心跳`、`攻击线`、`TLS / JA3`、`认证 / 内网`、`无线专项`、`工控 / 车联`（工控 ICS/OT 与车联网 IoV/CAN，含离线 `.dbc` 波形视图）；偏好与缓存支持便携模式同级 `data/` 目录识别（拒绝符号链接与抓包目录树）。
 
 ## 安全默认值
 
@@ -100,10 +103,14 @@ cargo test --workspace
   - **M3（`f82a4e2`）**：工作台「文件与线索」只读有界内联预览（文本 UTF-8 安全截断与控制字符转义、16 KiB 分页 Hex、受限尺寸/像素 PNG/JPEG/GIF/BMP 图片预览、纯 Rust PE32/PE32+ 节表与香农熵解析）；`webshell` CLI/GUI 有界 `--key-file`（≤2 MiB、≤4096 条、拒绝符号链接）与 `--auto-keys`（≤256 条候选密钥）；GUI 可选 `--features yara` 接入 `yara-x`（默认关闭，无 `protoc`）；防误关确认、退出清理临时隔离文件提示、便携同级 `data/` 目录识别及 `write_quarantined_artifact` `hard_link` 优先防覆盖加固；
   - **M4（`bd70b87`）**：纯 Rust 认证事件/爆破/横向移动聚合（HTTP Basic/Bearer/JWT、FTP/SMTP/POP3/IMAP/Telnet/MySQL/Redis，严禁存储口令/令牌/哈希）、L2–L3 内网异常检测（ARP 欺骗/网关 MAC 变更/无偿 ARP 洪泛、Rogue DHCP、ICMP Redirect）、可选 `tshark` `--tshark-enrich` NTLM/Kerberos/SMB2-3/HTTP2-QUIC 元数据增强、攻击线/证据包联动、CLI `auth` / `lan` 子命令与 GUI `认证 / 内网` 视图。
 - **`v0.3.1`（CI 绿灯与体验修补，已交付，`ed090f5`）**：修复 Rust `1.101` `clippy::needless_bool`、`deny.toml` 补齐 `OFL-1.1` / `Ubuntu-font-1.0` 许可白名单、新增 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、CI 补 `futilewire-gui --features yara` 检查与测试、调整 CLI 文档文案并重排后续路线图，详见 [CHANGELOG.md](CHANGELOG.md)。
-- **当前版本：`v0.3.5`（应急专项 + 生态联动与只读 MCP 版，M1–M5 实现完成待终审）**：在 `v0.3.2` 基础上交付 WebSocket RFC 6455 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单与安全豁免、时间轴直方图与框选过滤、有界拓扑关联图、`diff-pcap`/`merge-pcap`、离线 IOC/Sigma/EVE 匹配与接口 A/B/C、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、全部 10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP 预览、SLL/SLL2+DHCPv6/ICMPv6、乱序 TCP 认证重组、SPB 保留、GUI YARA 磁盘回读、Windows keylog 句柄标识 + 私有 DACL、可配置脱敏与 `evidence --filter` 派生裁剪），以及双平台 Release 工作流（标准/YARA 双变体、CycloneDX 1.5 `SBOM`、`SHA256SUMS.txt`、`licenses/`），详见 [CHANGELOG.md](CHANGELOG.md)。
+- **`v0.3.5`（应急专项 + 生态联动与只读 MCP 版，已交付，`8d32472`）**：在 `v0.3.2` 基础上交付 WebSocket RFC 6455 帧重组、邮件钓鱼视图、深度 DNS 专项、自定义降噪白名单与安全豁免、时间轴直方图与框选过滤、有界拓扑关联图、`diff-pcap`/`merge-pcap`、离线 IOC/Sigma/EVE 匹配与接口 A/B/C、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务（12 工具）、全部 10 项底层改良（含真实合成 TLS 1.3 + `tshark` 端到端测试、WebP 预览、SLL/SLL2+DHCPv6/ICMPv6、乱序 TCP 认证重组、SPB 保留、GUI YARA 磁盘回读、Windows keylog 句柄标识 + 私有 DACL、可配置脱敏与 `evidence --filter` 派生裁剪），以及双平台 Release 工作流（标准/YARA 双变体、CycloneDX 1.5 `SBOM`、`SHA256SUMS.txt`、`licenses/`），详见 [CHANGELOG.md](CHANGELOG.md)。
+- **当前版本：`v0.4.0`（工控 ICS/OT 与车联网 IoV/CAN 专项版，整版开发完成，待统一 3 轮终审）**：
+  - **工控 ICS/OT**：Modbus TCP / S7comm / IEC-104 / DNP3 (CRC-16) / EtherNet/IP + CIP / BACnet/IP / OPC UA 纯 Rust 只读解析与异常检测，映射 ATT&CK for ICS；
+  - **车联网 IoV/CAN**：SocketCAN/CAN-FD（`linktype 227` 与 SLL/SLL2）、安全只读 `.dbc` 单句柄加载与 Intel/Motorola 信号波形、ISO-TP + UDS、OBD-II、DoIP、SOME/IP + SD、SAE J1939，以及总线/诊断异常检测；
+  - **全链路集成**：显示过滤字段、Storyline / Evidence（含 `--redact`）、`futilewire-cli ics` / `iov`（别名 `can`，均支持 `-o` 无 BOM UTF-8 安全直写）、GUI `工控 / 车联` 一级视图（含离线 `.dbc` 波形图）与 MCP 14 个只读工具（新增 `query_ics` / `query_iov`）；
+  - **跨平台与实战改良**：Linux Rust `1.101` Clippy、Windows CI SDDL `LA` 兼容、Release `--repo`、WinRM `/wsman` 高熵 Webshell 降噪、`storyline`/`ics`/`iov` `-o` 无 BOM UTF-8 安全直写，详见 [CHANGELOG.md](CHANGELOG.md)。
 - **后续版本规划（SemVer `0.X.Y`）**：
-  - **`v0.3.5`（应急专项 + 生态联动与 MCP 版）**：合并原应急专项与生态联动/MCP——WebSocket 帧重组、邮件正文/头钓鱼视图（SMTP/POP3/IMAP）、总览/攻击线时间轴直方图与框选时间窗过滤、自定义降噪白名单规则、外部工具松耦合 A/B/C 接口、`triage-dir` 批量目录分诊、`futilewire-cli mcp` 只读 stdio MCP 服务、双平台 GitHub Release 便携包与 `SBOM` 发布，以及 TLS/M4/`subpcap`/预览/脱敏等改良项；
-  - **`v0.4.0`（工控与车联网专项版，前移）**：工控 ICS/OT（Modbus TCP / S7comm / IEC-104 / DNP3 / EtherNet/IP / BACnet / OPC UA）与车联网 IoV/CAN（SocketCAN/CAN 2.0/CAN-FD `linktype 227` / DoIP / SOME/IP / UDS / OBD-II / J1939）纯 Rust 只读解析与异常检测；
-  - **`v0.5.0+`（预留）**：待后续评估（如跨抓包会话关联、VoIP/SIP/RTP、工控/车联网深度行为建模等）。
+  - **`v0.4.5`（VoIP 与物联网/特种无线专项版）**：VoIP/SIP/RTP 与 MQTT/CoAP/AMQP、Zigbee/802.15.4、LoRaWAN/NFC 等离线只读解析；
+  - **`v0.5.0+`（预留）**：待后续评估（如跨抓包会话关联、工控/车联网深度行为建模等）。
 
 完整设计与接口分界见 [DESIGN.md](DESIGN.md)，版本变更明细见 [CHANGELOG.md](CHANGELOG.md)。

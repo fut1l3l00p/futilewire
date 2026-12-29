@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +41,16 @@ pub mod linktype {
     pub const IPV6: u16 = 229;
     pub const IEEE802_11: u16 = 105;
     pub const IEEE802_11_RADIOTAP: u16 = 127;
+    /// Linux cooked capture v1 (SLL).
+    pub const LINUX_SLL: u16 = 113;
+    /// Linux cooked capture v2 (SLL2).
+    pub const LINUX_SLL2: u16 = 276;
+    /// SocketCAN classic CAN / CAN-FD virtual device frames.
+    pub const CAN_SOCKETCAN: u16 = 227;
+
+    pub fn is_can(lt: u16) -> bool {
+        lt == CAN_SOCKETCAN
+    }
     /// Unencapsulated H4 Bluetooth HCI UART (no 4-byte direction pseudo-header).
     pub const BLUETOOTH_HCI_H4: u16 = 187;
     /// H4 Bluetooth HCI UART with 4-byte big-endian direction pseudo-header.
@@ -129,9 +140,14 @@ pub struct CaptureStats {
     pub tls_dsb_count: u64,
     pub has_wireless: bool,
     pub has_bluetooth: bool,
+    #[serde(default)]
+    pub has_can: bool,
     pub duration_ms: u64,
     #[serde(default)]
     pub no_ts_count: u64,
+    /// Non-fatal indexing warnings (for example, bounded index truncation).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// Sparse metadata attached to application-relevant packets.
@@ -278,7 +294,240 @@ pub struct CaptureIndex {
     pub max_global_bytes: usize,
 }
 
+/// Marker stored in [`CaptureIndex::tcp_flags_per_pkt`] to remember that a
+/// non-TCP packet decoded as CAN (including SLL/SLL2-wrapped frames).
+pub(crate) const CAN_PACKET_MARKER: u8 = 0x80;
+
+const MAX_TRACKED_CAPTURE_IDENTITIES: usize = 4096;
+
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+#[cfg(not(any(unix, windows)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity;
+
+#[derive(Clone, Debug)]
+struct CaptureIdentityRecord {
+    canonical: PathBuf,
+    identity: FileIdentity,
+}
+
+fn capture_identity_registry() -> &'static Mutex<HashMap<PathBuf, CaptureIdentityRecord>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, CaptureIdentityRecord>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(unix)]
+fn open_readonly_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "linux")]
+    const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NOFOLLOW: i32 = 0x0100;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(O_NOFOLLOW);
+    opts.open(path)
+}
+
+#[cfg(unix)]
+fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok(FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinFileTime {
+    low: u32,
+    high: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: WinFileTime,
+    last_access_time: WinFileTime,
+    last_write_time: WinFileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(
+        file: *mut core::ffi::c_void,
+        info: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn handle_file_information(file: &std::fs::File) -> std::io::Result<ByHandleFileInformation> {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = ByHandleFileInformation {
+        file_attributes: 0,
+        creation_time: WinFileTime { low: 0, high: 0 },
+        last_access_time: WinFileTime { low: 0, high: 0 },
+        last_write_time: WinFileTime { low: 0, high: 0 },
+        volume_serial_number: 0,
+        file_size_high: 0,
+        file_size_low: 0,
+        number_of_links: 0,
+        file_index_high: 0,
+        file_index_low: 0,
+    };
+    // SAFETY: the handle is valid for the lifetime of `file` and `info` points
+    // to a properly sized BY_HANDLE_FILE_INFORMATION buffer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
+#[cfg(windows)]
+fn open_readonly_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = opts.open(path)?;
+    let info = handle_file_information(&file)?;
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "拒绝打开重解析点或符号链接形式的抓包文件",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    let info = handle_file_information(file)?;
+    if info.file_attributes & 0x0400 != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "拒绝重解析点或符号链接形式的抓包文件",
+        ));
+    }
+    let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok(FileIdentity {
+        volume_serial: info.volume_serial_number,
+        file_index,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_readonly_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    Ok(FileIdentity)
+}
+
+/// Open a capture read-only while rejecting symlinks / reparse points and
+/// capture the underlying file identity at open time.
+pub(crate) fn open_capture_readonly(path: &Path) -> std::io::Result<(std::fs::File, FileIdentity)> {
+    let file = open_readonly_no_follow(path)?;
+    let identity = file_identity(&file)?;
+    Ok((file, identity))
+}
+
+/// Record the canonical absolute path and open-time file identity for a capture
+/// index so later re-opens can detect replacement or symlink swaps.
+pub(crate) fn register_capture_identity(
+    input_path: &Path,
+    canonical_path: &Path,
+    identity: FileIdentity,
+) {
+    let record = CaptureIdentityRecord {
+        canonical: canonical_path.to_path_buf(),
+        identity,
+    };
+    let mut registry = capture_identity_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if registry.len() >= MAX_TRACKED_CAPTURE_IDENTITIES {
+        let evict = registry
+            .keys()
+            .find(|key| key.as_path() != canonical_path)
+            .cloned();
+        if let Some(key) = evict {
+            registry.remove(&key);
+        }
+    }
+    registry.insert(canonical_path.to_path_buf(), record.clone());
+    if input_path != canonical_path {
+        registry.insert(input_path.to_path_buf(), record);
+    }
+}
+
+fn lookup_capture_identity(path: &Path) -> Option<CaptureIdentityRecord> {
+    let registry = capture_identity_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(record) = registry.get(path) {
+        return Some(record.clone());
+    }
+    if let Ok(canonical) = std::fs::canonicalize(path)
+        && let Some(record) = registry.get(&canonical)
+    {
+        return Some(record.clone());
+    }
+    None
+}
+
 impl CaptureIndex {
+    /// Re-open the underlying capture read-only with TOCTOU protections.
+    ///
+    /// When this index was produced by [`crate::index_capture`], the path is
+    /// re-opened without following symlinks / reparse points and the file
+    /// identity is compared against the identity recorded at index time. For
+    /// manually constructed test indexes without a recorded identity, this
+    /// falls back to a plain read-only open.
+    pub fn open_verified_capture_file(&self) -> std::io::Result<std::fs::File> {
+        let Some(record) = lookup_capture_identity(&self.path) else {
+            return std::fs::File::open(&self.path);
+        };
+        let (file, identity) = open_capture_readonly(&record.canonical)?;
+        if identity != record.identity {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "抓包文件身份与索引记录不一致，拒绝二次读取",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Non-fatal indexing warnings recorded while building this index.
+    pub fn warnings(&self) -> &[String] {
+        &self.stats.warnings
+    }
     /// Read payload bytes using an already-open read-only file handle.
     pub(crate) fn read_packet_bytes_from(
         &self,
@@ -299,7 +548,7 @@ impl CaptureIndex {
 
     /// Read the original captured payload bytes for a packet, strictly read-only.
     pub fn read_packet_bytes(&self, index: usize) -> Result<Vec<u8>, CoreError> {
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = self.open_verified_capture_file()?;
         self.read_packet_bytes_from(&mut file, index)
     }
 
@@ -394,7 +643,7 @@ impl CaptureIndex {
             .get(stream_id as usize)
             .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
 
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = self.open_verified_capture_file()?;
 
         match summary.proto {
             TransportProto::Tcp => {
@@ -519,7 +768,7 @@ impl CaptureIndex {
             return self.follow_stream(stream_id, max_bytes);
         }
 
-        let mut file = std::fs::File::open(&self.path)?;
+        let mut file = self.open_verified_capture_file()?;
         let mut segments: Vec<StreamSegment> = Vec::new();
         let mut first_seq: [Option<u32>; 2] = [None, None];
         let mut next_seq: [Option<u32>; 2] = [None, None];
@@ -716,6 +965,8 @@ impl CaptureIndex {
             "Bluetooth"
         } else if f & proto::WIRELESS_80211 != 0 {
             "802.11"
+        } else if self.packet_is_can(index) {
+            "CAN"
         } else if f & proto::MALFORMED != 0 {
             "Malformed"
         } else if f & proto::TRUNCATED != 0 {
@@ -746,6 +997,22 @@ impl CaptureIndex {
         } else {
             format!("{label} · {} bytes", rec.origlen)
         }
+    }
+
+    /// Whether the packet at `index` decoded as a CAN / CAN-FD frame, including
+    /// frames wrapped by Linux SLL/SLL2 or other non-CAN link types.
+    pub fn packet_is_can(&self, index: usize) -> bool {
+        let Some(rec) = self.packets.get(index) else {
+            return false;
+        };
+        if linktype::is_can(rec.link_type) {
+            return true;
+        }
+        rec.proto_flags & proto::TCP == 0
+            && self
+                .tcp_flags_per_pkt
+                .get(index)
+                .is_some_and(|flags| flags & CAN_PACKET_MARKER != 0)
     }
 
     /// Fast zero-I/O TCP flags lookup (returns `Some(flags)` for TCP packets when indexed).
@@ -813,7 +1080,7 @@ impl CaptureIndex {
         if rec.file_offset < 24 {
             return std::borrow::Cow::Borrowed(raw);
         }
-        let Ok(mut f) = std::fs::File::open(&self.path) else {
+        let Ok(mut f) = self.open_verified_capture_file() else {
             return std::borrow::Cow::Borrowed(raw);
         };
         let mut header = [0u8; 16];
@@ -985,5 +1252,100 @@ mod tests {
             !dup.truncated,
             "duplicate retransmit must not set truncated"
         );
+    }
+
+    fn minimal_pcap_with_eth_packet() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&65535u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        let frame = [0u8; 14];
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&frame);
+        buf
+    }
+
+    #[test]
+    fn verified_capture_open_detects_file_replacement() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("fw_model_toc_{}_{}.pcap", std::process::id(), seq));
+        let pcap = minimal_pcap_with_eth_packet();
+        std::fs::write(&path, &pcap).unwrap();
+        let index = crate::index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        assert!(index.path.is_absolute());
+        assert_eq!(index.read_packet_bytes(0).unwrap().len(), 14);
+        index.open_verified_capture_file().unwrap();
+
+        let replacement = std::env::temp_dir().join(format!(
+            "fw_model_toc_new_{}_{}.pcap",
+            std::process::id(),
+            seq
+        ));
+        std::fs::write(&replacement, &pcap).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(index.open_verified_capture_file().is_err());
+        assert!(index.read_packet_bytes(0).is_err());
+
+        #[cfg(unix)]
+        {
+            let target = std::env::temp_dir().join(format!(
+                "fw_model_toc_target_{}_{}.pcap",
+                std::process::id(),
+                seq
+            ));
+            std::fs::write(&target, &pcap).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            assert!(index.open_verified_capture_file().is_err());
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(&target);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn dummy_index_without_recorded_identity_still_opens() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "fw_model_dummy_{}_{}.bin",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, b"dummy").unwrap();
+        let index = CaptureIndex {
+            path: path.clone(),
+            format: CaptureFormat::Pcap,
+            base_ts_us: 0,
+            packets: Vec::new(),
+            dir_b2a: Vec::new(),
+            streams: Vec::new(),
+            meta: HashMap::new(),
+            secrets: Vec::new(),
+            stats: CaptureStats::default(),
+            stream_packets: Vec::new(),
+            ts_missing: Vec::new(),
+            reassembled_frags: HashMap::new(),
+            non_stream_endpoints: HashMap::new(),
+            tcp_flags_per_pkt: Vec::new(),
+            btsnoop_datalink: 0,
+            btsnoop_flags: Vec::new(),
+            max_global_bytes: 1024 * 1024,
+        };
+        assert!(index.open_verified_capture_file().is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 }

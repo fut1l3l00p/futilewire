@@ -32,6 +32,9 @@ pub const MAX_BEACON_SAMPLES_PER_KEY: usize = 512;
 pub const MAX_BEACON_STREAM_KEYS: usize = 131_072;
 pub const MAX_PACKET_FALLBACK_PACKETS: usize = 200_000;
 pub const MAX_TRACKED_SNIS: usize = 65_536;
+pub const MAX_INTEL_ENDPOINTS: usize = 16_384;
+pub const MAX_SCAN_TRACKERS: usize = 16_384;
+pub const MAX_TRACKER_ITEMS: usize = 4_096;
 pub const BEACON_FILTER_LEN: usize = 131_072;
 pub const BEACON_STREAM_MIN_SAMPLES: u8 = 4;
 pub const BEACON_PACKET_MIN_SAMPLES: u8 = 6;
@@ -48,6 +51,9 @@ struct IntelLimits {
     beacon_stream_min_samples: u8,
     beacon_packet_min_samples: u8,
     max_tracked_snis: usize,
+    max_intel_endpoints: usize,
+    max_scan_trackers: usize,
+    max_tracker_items: usize,
 }
 
 impl IntelLimits {
@@ -59,6 +65,9 @@ impl IntelLimits {
         beacon_stream_min_samples: BEACON_STREAM_MIN_SAMPLES,
         beacon_packet_min_samples: BEACON_PACKET_MIN_SAMPLES,
         max_tracked_snis: MAX_TRACKED_SNIS,
+        max_intel_endpoints: MAX_INTEL_ENDPOINTS,
+        max_scan_trackers: MAX_SCAN_TRACKERS,
+        max_tracker_items: MAX_TRACKER_ITEMS,
     };
 }
 
@@ -333,6 +342,14 @@ pub struct IntelReport {
     pub rare_snis_truncated: bool,
     #[serde(default)]
     pub sni_truncated: bool,
+    #[serde(default)]
+    pub endpoint_accumulator_truncated: bool,
+    #[serde(default)]
+    pub stream_tracker_truncated: bool,
+    #[serde(default)]
+    pub scan_accumulator_truncated: bool,
+    #[serde(default)]
+    pub tracker_items_truncated: bool,
     pub port_mismatches: Vec<PortMismatchFinding>,
     #[serde(default)]
     pub total_port_mismatches: usize,
@@ -343,13 +360,34 @@ pub struct IntelReport {
 impl IntelReport {
     /// Returns all active detection/capping degradation notices using core constants (M13-04).
     pub fn degradation_notes(&self) -> Vec<String> {
-        collect_degradation_notes(
+        let mut notes = collect_degradation_notes(
             self.packet_fallback_skipped,
             self.beacon_samples_truncated,
             self.beacon_keys_truncated,
             self.beacons_truncated,
             self.sni_truncated,
-        )
+        );
+        if self.endpoint_accumulator_truncated {
+            notes.push(format!(
+                "端点累加器达到 {MAX_INTEL_ENDPOINTS} 上限，后续新端点未纳入统计"
+            ));
+        }
+        if self.stream_tracker_truncated {
+            notes.push(format!(
+                "流端点映射达到 {MAX_INTEL_ENDPOINTS} 上限，后续新流未纳入关联统计"
+            ));
+        }
+        if self.scan_accumulator_truncated {
+            notes.push(format!(
+                "扫描跟踪器达到 {MAX_SCAN_TRACKERS} 上限，后续新扫描聚合未纳入检测"
+            ));
+        }
+        if self.tracker_items_truncated {
+            notes.push(format!(
+                "端点/扫描内部集合达到 {MAX_TRACKER_ITEMS} 上限，部分目标/端口已截断"
+            ));
+        }
+        notes
     }
 
     /// Returns only beacon-related degradation notices (for the Beacons GUI sub-tab).
@@ -679,6 +717,59 @@ fn host_only(host: &str) -> &str {
 // Core intel analyzer
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct EpAcc {
+    bytes_sent: u64,
+    bytes_recv: u64,
+    stream_count: usize,
+    peers: HashSet<IpAddr>,
+    dst_ports: HashSet<u16>,
+    http_total: usize,
+    http_4xx: usize,
+    http_5xx: usize,
+    long_conn_count: usize,
+    alerts: AlertBreakdown,
+    reasons: Vec<String>,
+    sample_stream_id: Option<u32>,
+    first_frame: Option<u32>,
+    max_alert_sev: u8, // 0=none, 1=med, 2=high, 3=crit
+}
+
+fn ep_entry<'a>(
+    eps: &'a mut HashMap<IpAddr, EpAcc>,
+    ip: IpAddr,
+    cap: usize,
+    truncated: &mut bool,
+) -> Option<&'a mut EpAcc> {
+    if eps.contains_key(&ip) {
+        eps.get_mut(&ip)
+    } else if eps.len() < cap {
+        Some(eps.entry(ip).or_default())
+    } else {
+        *truncated = true;
+        None
+    }
+}
+
+fn insert_tracker_item<T: Eq + std::hash::Hash>(
+    set: &mut HashSet<T>,
+    value: T,
+    cap: usize,
+    truncated: &mut bool,
+) {
+    if set.contains(&value) {
+        return;
+    }
+    if set.len() < cap {
+        set.insert(value);
+    } else {
+        *truncated = true;
+    }
+}
+
+type VScanEntry = (HashSet<u16>, usize, usize, u32, u32);
+type HScanEntry = (HashSet<IpAddr>, usize, usize, u32, u32);
+
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_intel(
     index: &CaptureIndex,
@@ -748,30 +839,10 @@ fn analyze_intel_with_limits(
     }
 
     // 1. Stream-level aggregation for endpoints, scans, long conns, port mismatches, beacons.
-    #[derive(Default)]
-    struct EpAcc {
-        bytes_sent: u64,
-        bytes_recv: u64,
-        stream_count: usize,
-        peers: HashSet<IpAddr>,
-        dst_ports: HashSet<u16>,
-        http_total: usize,
-        http_4xx: usize,
-        http_5xx: usize,
-        long_conn_count: usize,
-        alerts: AlertBreakdown,
-        reasons: Vec<String>,
-        sample_stream_id: Option<u32>,
-        first_frame: Option<u32>,
-        max_alert_sev: u8, // 0=none, 1=med, 2=high, 3=crit
-    }
-
     let mut eps: HashMap<IpAddr, EpAcc> = HashMap::new();
     let mut stream_src_dst: HashMap<u32, (IpAddr, IpAddr)> = HashMap::new();
-    type VScanEntry = (HashSet<u16>, usize, usize, u32, u32);
     // Vertical scan: (src, dst) -> (distinct dst_ports, total flows, small/unanswered flows, sample stream, first frame)
     let mut vscan: HashMap<(IpAddr, IpAddr), VScanEntry> = HashMap::new();
-    type HScanEntry = (HashSet<IpAddr>, usize, usize, u32, u32);
     // Horizontal scan: (src, dst_port) -> (distinct dsts, total flows, small/unanswered flows, sample stream, first frame)
     let mut hscan: HashMap<(IpAddr, u16), HScanEntry> = HashMap::new();
     type BeaconKey = (IpAddr, IpAddr, u16, TransportProto);
@@ -833,27 +904,59 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        stream_src_dst.insert(st.id, (st.src_ip, st.dst_ip));
-
-        let src_acc = eps.entry(st.src_ip).or_default();
-        src_acc.bytes_sent = src_acc.bytes_sent.saturating_add(st.bytes_a2b);
-        src_acc.bytes_recv = src_acc.bytes_recv.saturating_add(st.bytes_b2a);
-        src_acc.stream_count += 1;
-        src_acc.peers.insert(st.dst_ip);
-        src_acc.dst_ports.insert(st.dst_port);
-        if src_acc.sample_stream_id.is_none() {
-            src_acc.sample_stream_id = Some(st.id);
-            src_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+        if stream_src_dst.contains_key(&st.id) || stream_src_dst.len() < limits.max_intel_endpoints
+        {
+            stream_src_dst.insert(st.id, (st.src_ip, st.dst_ip));
+        } else {
+            report.stream_tracker_truncated = true;
         }
 
-        let dst_acc = eps.entry(st.dst_ip).or_default();
-        dst_acc.bytes_sent = dst_acc.bytes_sent.saturating_add(st.bytes_b2a);
-        dst_acc.bytes_recv = dst_acc.bytes_recv.saturating_add(st.bytes_a2b);
-        dst_acc.stream_count += 1;
-        dst_acc.peers.insert(st.src_ip);
-        if dst_acc.sample_stream_id.is_none() {
-            dst_acc.sample_stream_id = Some(st.id);
-            dst_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+        if let Some(src_acc) = ep_entry(
+            &mut eps,
+            st.src_ip,
+            limits.max_intel_endpoints,
+            &mut report.endpoint_accumulator_truncated,
+        ) {
+            src_acc.bytes_sent = src_acc.bytes_sent.saturating_add(st.bytes_a2b);
+            src_acc.bytes_recv = src_acc.bytes_recv.saturating_add(st.bytes_b2a);
+            src_acc.stream_count += 1;
+            insert_tracker_item(
+                &mut src_acc.peers,
+                st.dst_ip,
+                limits.max_tracker_items,
+                &mut report.tracker_items_truncated,
+            );
+            insert_tracker_item(
+                &mut src_acc.dst_ports,
+                st.dst_port,
+                limits.max_tracker_items,
+                &mut report.tracker_items_truncated,
+            );
+            if src_acc.sample_stream_id.is_none() {
+                src_acc.sample_stream_id = Some(st.id);
+                src_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+            }
+        }
+
+        if let Some(dst_acc) = ep_entry(
+            &mut eps,
+            st.dst_ip,
+            limits.max_intel_endpoints,
+            &mut report.endpoint_accumulator_truncated,
+        ) {
+            dst_acc.bytes_sent = dst_acc.bytes_sent.saturating_add(st.bytes_b2a);
+            dst_acc.bytes_recv = dst_acc.bytes_recv.saturating_add(st.bytes_a2b);
+            dst_acc.stream_count += 1;
+            insert_tracker_item(
+                &mut dst_acc.peers,
+                st.src_ip,
+                limits.max_tracker_items,
+                &mut report.tracker_items_truncated,
+            );
+            if dst_acc.sample_stream_id.is_none() {
+                dst_acc.sample_stream_id = Some(st.id);
+                dst_acc.first_frame = Some(st.first_pkt.saturating_add(1));
+            }
         }
 
         let total_stream_bytes = st.bytes_a2b.saturating_add(st.bytes_b2a);
@@ -864,23 +967,43 @@ fn analyze_intel_with_limits(
         let is_reversed_reply =
             is_reversed_server_reply(st.app_proto.as_deref(), st.src_port, st.dst_port);
         if !is_established_bulk_data && !is_reversed_reply {
-            let vs = vscan
-                .entry((st.src_ip, st.dst_ip))
-                .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
-            vs.0.insert(st.dst_port);
-            vs.1 += 1;
-            if is_small_or_unanswered {
-                vs.2 += 1;
+            let vkey = (st.src_ip, st.dst_ip);
+            if vscan.contains_key(&vkey) || vscan.len() < limits.max_scan_trackers {
+                let vs = vscan.entry(vkey).or_insert_with(|| {
+                    (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1))
+                });
+                insert_tracker_item(
+                    &mut vs.0,
+                    st.dst_port,
+                    limits.max_tracker_items,
+                    &mut report.tracker_items_truncated,
+                );
+                vs.1 += 1;
+                if is_small_or_unanswered {
+                    vs.2 += 1;
+                }
+            } else {
+                report.scan_accumulator_truncated = true;
             }
         }
 
-        let hs = hscan
-            .entry((st.src_ip, st.dst_port))
-            .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
-        hs.0.insert(st.dst_ip);
-        hs.1 += 1;
-        if is_small_or_unanswered {
-            hs.2 += 1;
+        let hkey = (st.src_ip, st.dst_port);
+        if hscan.contains_key(&hkey) || hscan.len() < limits.max_scan_trackers {
+            let hs = hscan
+                .entry(hkey)
+                .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
+            insert_tracker_item(
+                &mut hs.0,
+                st.dst_ip,
+                limits.max_tracker_items,
+                &mut report.tracker_items_truncated,
+            );
+            hs.1 += 1;
+            if is_small_or_unanswered {
+                hs.2 += 1;
+            }
+        } else {
+            report.scan_accumulator_truncated = true;
         }
 
         // Long connection detection
@@ -889,7 +1012,14 @@ fn analyze_intel_with_limits(
         if let (Some(a), Some(b)) = (t0, t1) {
             let dur = b.saturating_sub(a).max(0) as u64;
             if dur >= LONG_CONN_THRESHOLD_MS {
-                eps.entry(st.src_ip).or_default().long_conn_count += 1;
+                if let Some(acc) = ep_entry(
+                    &mut eps,
+                    st.src_ip,
+                    limits.max_intel_endpoints,
+                    &mut report.endpoint_accumulator_truncated,
+                ) {
+                    acc.long_conn_count += 1;
+                }
                 top_long_conns.push(LongConnFinding {
                     stream_id: st.id,
                     endpoint: format!(
@@ -933,7 +1063,14 @@ fn analyze_intel_with_limits(
             && !is_standard_port(app, st.dst_port)
             && !is_reversed_reply
         {
-            eps.entry(st.src_ip).or_default().alerts.port_mismatch += 1;
+            if let Some(acc) = ep_entry(
+                &mut eps,
+                st.src_ip,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc.alerts.port_mismatch += 1;
+            }
             top_port_mismatches.push(PortMismatchFinding {
                 stream_id: st.id,
                 endpoint: format!(
@@ -959,7 +1096,10 @@ fn analyze_intel_with_limits(
     report.port_mismatches_truncated = pm_trunc;
 
     // Rare SNI extraction from sparse packet metadata
-    for (&pkt_idx, meta) in &index.meta {
+    for (ord, (&pkt_idx, meta)) in index.meta.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if let Some(ref sni) = meta.tls_sni {
             let sni_low = sni.trim().to_ascii_lowercase();
             if sni_low.is_empty() {
@@ -992,7 +1132,10 @@ fn analyze_intel_with_limits(
         }
     }
     let distinct_snis = sni_counts.len();
-    for (sni, (cnt, src, dst, dport, sid, frame)) in sni_counts {
+    for (ord, (sni, (cnt, src, dst, dport, sid, frame))) in sni_counts.into_iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         let is_ip_sni = sni.parse::<IpAddr>().is_ok();
         let is_susp_tld = [
             ".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".onion",
@@ -1026,7 +1169,12 @@ fn analyze_intel_with_limits(
     report.rare_snis_truncated = sni_trunc;
 
     // 2. Port & host scan detection (count all alerts deterministically with bounded Top-K details)
-    for ((src, dst), (ports, total_flows, small_flows, sid, frame)) in vscan {
+    for (ord, ((src, dst), (ports, total_flows, small_flows, sid, frame))) in
+        vscan.into_iter().enumerate()
+    {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         let small_ratio = if total_flows > 0 {
             small_flows as f32 / total_flows as f32
         } else {
@@ -1038,7 +1186,14 @@ fn analyze_intel_with_limits(
             } else {
                 Severity::Medium
             };
-            eps.entry(src).or_default().alerts.scan += 1;
+            if let Some(acc) = ep_entry(
+                &mut eps,
+                src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc.alerts.scan += 1;
+            }
             top_scans.push(ScanFinding {
                 src_ip: src.to_string(),
                 kind: "垂直端口扫描".to_string(),
@@ -1050,7 +1205,12 @@ fn analyze_intel_with_limits(
             });
         }
     }
-    for ((src, port), (dsts, total_flows, small_flows, sid, frame)) in hscan {
+    for (ord, ((src, port), (dsts, total_flows, small_flows, sid, frame))) in
+        hscan.into_iter().enumerate()
+    {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         let small_ratio = if total_flows > 0 {
             small_flows as f32 / total_flows as f32
         } else {
@@ -1069,7 +1229,14 @@ fn analyze_intel_with_limits(
             } else {
                 Severity::Medium
             };
-            eps.entry(src).or_default().alerts.scan += 1;
+            if let Some(acc) = ep_entry(
+                &mut eps,
+                src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc.alerts.scan += 1;
+            }
             top_scans.push(ScanFinding {
                 src_ip: src.to_string(),
                 kind: "水平主机扫描".to_string(),
@@ -1088,7 +1255,10 @@ fn analyze_intel_with_limits(
 
     // 3. Improved RITA Beacon / Heartbeat detection (stream-level first, packet-level fallback for single/few long TCP/UDP flows)
     let mut beacon_pairs_seen: HashSet<(IpAddr, IpAddr, u16, TransportProto)> = HashSet::new();
-    for (key, mut samples) in beacon_streams {
+    for (ord, (key, mut samples)) in beacon_streams.into_iter().enumerate() {
+        if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if is_broadcast_or_multicast(key.1)
             || samples.len() < limits.beacon_stream_min_samples as usize
         {
@@ -1097,8 +1267,15 @@ fn analyze_intel_with_limits(
         samples.sort_by_key(|s| s.0);
         if let Some(bc) = evaluate_beacon_samples(key, &samples, "stream") {
             beacon_pairs_seen.insert(key);
-            if bc.severity != Severity::Low {
-                eps.entry(key.0).or_default().alerts.beacon += 1;
+            if bc.severity != Severity::Low
+                && let Some(acc) = ep_entry(
+                    &mut eps,
+                    key.0,
+                    limits.max_intel_endpoints,
+                    &mut report.endpoint_accumulator_truncated,
+                )
+            {
+                acc.alerts.beacon += 1;
             }
             top_beacons.push(bc);
         }
@@ -1188,14 +1365,24 @@ fn analyze_intel_with_limits(
                 report.beacon_keys_truncated = true;
             }
         }
-        for (key, mut samples) in pkt_flows {
+        for (ord, (key, mut samples)) in pkt_flows.into_iter().enumerate() {
+            if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return report;
+            }
             if samples.len() < limits.beacon_packet_min_samples as usize {
                 continue;
             }
             samples.sort_by_key(|s| s.0);
             if let Some(bc) = evaluate_beacon_samples(key, &samples, "packet") {
-                if bc.severity != Severity::Low {
-                    eps.entry(key.0).or_default().alerts.beacon += 1;
+                if bc.severity != Severity::Low
+                    && let Some(acc) = ep_entry(
+                        &mut eps,
+                        key.0,
+                        limits.max_intel_endpoints,
+                        &mut report.endpoint_accumulator_truncated,
+                    )
+                {
+                    acc.alerts.beacon += 1;
                 }
                 top_beacons.push(bc);
             }
@@ -1209,9 +1396,18 @@ fn analyze_intel_with_limits(
     report.beacons_truncated = bc_trunc;
 
     // 4. HTTP status & alert stacking
-    for txn in txns {
-        if let Some((src, _)) = stream_src_dst.get(&txn.stream_id) {
-            let acc = eps.entry(*src).or_default();
+    for (ord, txn) in txns.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
+        if let Some((src, _)) = stream_src_dst.get(&txn.stream_id)
+            && let Some(acc) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            )
+        {
             acc.http_total += 1;
             if let Some(code) = txn.status {
                 if (400..500).contains(&code) {
@@ -1235,44 +1431,86 @@ fn analyze_intel_with_limits(
         }
     };
 
-    for wf in web_findings {
-        if let Some((src, _)) = stream_src_dst.get(&wf.stream_id) {
-            let acc = eps.entry(*src).or_default();
+    for (ord, wf) in web_findings.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
+        if let Some((src, _)) = stream_src_dst.get(&wf.stream_id)
+            && let Some(acc) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            )
+        {
             acc.alerts.web += 1;
             bump_sev(&mut acc.max_alert_sev, wf.severity);
         }
     }
-    for ws in webshell_findings {
+    for (ord, ws) in webshell_findings.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if let Some((src, dst)) = stream_src_dst.get(&ws.stream_id) {
             let sev = match ws.confidence {
                 WebshellConfidence::Confirmed => Severity::Critical,
                 WebshellConfidence::High => Severity::High,
                 WebshellConfidence::Medium => Severity::Medium,
             };
-            let acc_s = eps.entry(*src).or_default();
-            acc_s.alerts.webshell += 1;
-            bump_sev(&mut acc_s.max_alert_sev, sev);
-            let acc_d = eps.entry(*dst).or_default();
-            acc_d.alerts.webshell += 1;
-            bump_sev(&mut acc_d.max_alert_sev, sev);
+            if let Some(acc_s) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc_s.alerts.webshell += 1;
+                bump_sev(&mut acc_s.max_alert_sev, sev);
+            }
+            if let Some(acc_d) = ep_entry(
+                &mut eps,
+                *dst,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc_d.alerts.webshell += 1;
+                bump_sev(&mut acc_d.max_alert_sev, sev);
+            }
         }
     }
-    for tn in tunnel_findings {
+    for (ord, tn) in tunnel_findings.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if let Some((src, dst)) = stream_src_dst.get(&tn.stream_id) {
             let sev = match tn.confidence {
                 WebshellConfidence::Confirmed => Severity::Critical,
                 WebshellConfidence::High => Severity::High,
                 WebshellConfidence::Medium => Severity::Medium,
             };
-            let acc_s = eps.entry(*src).or_default();
-            acc_s.alerts.tunnel += 1;
-            bump_sev(&mut acc_s.max_alert_sev, sev);
-            let acc_d = eps.entry(*dst).or_default();
-            acc_d.alerts.tunnel += 1;
-            bump_sev(&mut acc_d.max_alert_sev, sev);
+            if let Some(acc_s) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc_s.alerts.tunnel += 1;
+                bump_sev(&mut acc_s.max_alert_sev, sev);
+            }
+            if let Some(acc_d) = ep_entry(
+                &mut eps,
+                *dst,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc_d.alerts.tunnel += 1;
+                bump_sev(&mut acc_d.max_alert_sev, sev);
+            }
         }
     }
-    for sb in sql_blinds {
+    for (ord, sb) in sql_blinds.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         let mut credited = false;
         let resolved_sid = sb.stream_id.or_else(|| {
             sb.first_frame
@@ -1284,33 +1522,63 @@ fn analyze_intel_with_limits(
         if let Some(sid) = resolved_sid
             && let Some((src, dst)) = stream_src_dst.get(&sid)
         {
-            let acc_s = eps.entry(*src).or_default();
-            acc_s.alerts.sqli_blind += 1;
-            bump_sev(&mut acc_s.max_alert_sev, Severity::High);
-            if dst != src {
-                let acc_d = eps.entry(*dst).or_default();
+            if let Some(acc_s) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            ) {
+                acc_s.alerts.sqli_blind += 1;
+                bump_sev(&mut acc_s.max_alert_sev, Severity::High);
+            }
+            if dst != src
+                && let Some(acc_d) = ep_entry(
+                    &mut eps,
+                    *dst,
+                    limits.max_intel_endpoints,
+                    &mut report.endpoint_accumulator_truncated,
+                )
+            {
                 acc_d.alerts.sqli_blind += 1;
                 bump_sev(&mut acc_d.max_alert_sev, Severity::High);
             }
             credited = true;
         }
-        if !credited && let Ok(ip) = host_only(&sb.host).parse::<IpAddr>() {
-            let acc = eps.entry(ip).or_default();
+        if !credited
+            && let Ok(ip) = host_only(&sb.host).parse::<IpAddr>()
+            && let Some(acc) = ep_entry(
+                &mut eps,
+                ip,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            )
+        {
             acc.alerts.sqli_blind += 1;
             bump_sev(&mut acc.max_alert_sev, Severity::High);
         }
     }
-    for dc in dns_coverts {
+    for (ord, dc) in dns_coverts.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if let Some(frame_1b) = dc.first_frame
             && let Some(rec) = index.packets.get(frame_1b.saturating_sub(1) as usize)
             && let Some((src, _)) = stream_src_dst.get(&rec.stream_id)
+            && let Some(acc) = ep_entry(
+                &mut eps,
+                *src,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            )
         {
-            let acc = eps.entry(*src).or_default();
             acc.alerts.dns_covert += 1;
             bump_sev(&mut acc.max_alert_sev, Severity::High);
         }
     }
-    for ic in icmp_coverts {
+    for (ord, ic) in icmp_coverts.iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         if ic.packet_count == 0 {
             continue;
         }
@@ -1319,8 +1587,14 @@ fn analyze_intel_with_limits(
             .as_deref()
             .and_then(|s| s.parse::<IpAddr>().ok())
             .or_else(|| parse_icmp_mode_ips(&ic.mode).map(|(s, _)| s));
-        if let Some(src_ip) = src_ip {
-            let acc = eps.entry(src_ip).or_default();
+        if let Some(src_ip) = src_ip
+            && let Some(acc) = ep_entry(
+                &mut eps,
+                src_ip,
+                limits.max_intel_endpoints,
+                &mut report.endpoint_accumulator_truncated,
+            )
+        {
             acc.alerts.icmp_covert += 1;
             bump_sev(&mut acc.max_alert_sev, Severity::High);
         }
@@ -1346,7 +1620,10 @@ fn analyze_intel_with_limits(
                 .then_with(|| a.ip.cmp(&b.ip))
         },
     );
-    for (ip, acc) in eps {
+    for (ord, (ip, acc)) in eps.into_iter().enumerate() {
+        if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return report;
+        }
         let ratio = if acc.bytes_recv > 0 {
             (acc.bytes_sent as f64 / acc.bytes_recv as f64).min(999.0) as f32
         } else if acc.bytes_sent > 0 {
@@ -2084,7 +2361,11 @@ pub fn build_storyline(
     let has_degradation = intel.packet_fallback_skipped
         || intel.beacon_samples_truncated
         || intel.beacon_keys_truncated
-        || intel.sni_truncated;
+        || intel.sni_truncated
+        || intel.endpoint_accumulator_truncated
+        || intel.stream_tracker_truncated
+        || intel.scan_accumulator_truncated
+        || intel.tracker_items_truncated;
     let degrade_suffix = if has_degradation {
         "（部分检测受上限影响已降级，详见提示）"
     } else {
@@ -2135,6 +2416,231 @@ pub fn build_storyline(
         beacon_keys_truncated: intel.beacon_keys_truncated,
         sni_truncated: intel.sni_truncated,
     }
+}
+
+/// Map ATT&CK for ICS tactic names emitted by the ICS/IoV analyzers to their
+/// ICS tactic IDs and localized labels. Unknown tactics are preserved verbatim.
+fn ics_tactic_mapping(tactic: &str) -> (&'static str, String) {
+    let key = tactic.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "initial access" => ("TA0108", "初始访问 (Initial Access)".to_string()),
+        "execution" => ("TA0104", "执行 (Execution)".to_string()),
+        "persistence" => ("TA0110", "持久化 (Persistence)".to_string()),
+        "privilege escalation" => ("TA0111", "权限提升 (Privilege Escalation)".to_string()),
+        "evasion" | "defense evasion" => ("TA0103", "规避 (Evasion)".to_string()),
+        "discovery" => ("TA0102", "发现 (Discovery)".to_string()),
+        "lateral movement" => ("TA0109", "横向移动 (Lateral Movement)".to_string()),
+        "collection" => ("TA0100", "收集 (Collection)".to_string()),
+        "command and control" => ("TA0101", "命令与控制 (Command and Control)".to_string()),
+        "inhibit response function" => (
+            "TA0107",
+            "抑制响应功能 (Inhibit Response Function)".to_string(),
+        ),
+        "impair process control" => (
+            "TA0106",
+            "破坏过程控制 (Impair Process Control)".to_string(),
+        ),
+        "impact" => ("TA0105", "影响 (Impact)".to_string()),
+        "credential access" => ("TA0110", "持久化 (Persistence)".to_string()),
+        _ => ("", tactic.to_string()),
+    }
+}
+
+fn ics_attack_mapping(tactic: &str, technique: &str) -> (&'static str, String) {
+    if technique
+        .split('.')
+        .next()
+        .unwrap_or(technique)
+        .eq_ignore_ascii_case("T0859")
+    {
+        return ("TA0110", "持久化 (Persistence)".to_string());
+    }
+    ics_tactic_mapping(tactic)
+}
+
+fn ics_technique_name(technique_id: &str) -> String {
+    let base = technique_id.split('.').next().unwrap_or(technique_id);
+    let name = match base {
+        "T0831" => "操纵控制 (Manipulation of Control)",
+        "T0832" => "操纵视图 (Manipulation of View)",
+        "T0836" => "修改参数 (Modify Parameter)",
+        "T0840" => "网络连接枚举 (Network Connection Enumeration)",
+        "T0843" => "程序下载 (Program Download)",
+        "T0846" => "远程系统发现 (Remote System Discovery)",
+        "T0814" => "拒绝服务 (Denial of Service)",
+        "T0816" => "设备重启/关机 (Device Restart/Shutdown)",
+        "T0855" => "未授权命令消息 (Unauthorized Command Message)",
+        "T0859" => "有效账户 (Valid Accounts)",
+        _ => return format!("ATT&CK for ICS 技术 {technique_id}"),
+    };
+    name.to_string()
+}
+
+fn storyline_stage_for_ics_tactic(attack_tactic: &str, rule_id: &str) -> StorylineStage {
+    let tactic = attack_tactic.to_ascii_lowercase();
+    if tactic.contains("discovery") || rule_id.contains("SCAN") {
+        StorylineStage::Recon
+    } else if tactic.contains("credential") || tactic.contains("persistence") {
+        StorylineStage::Persistence
+    } else if tactic.contains("initial access") {
+        StorylineStage::InitialAccess
+    } else if tactic.contains("exfiltration") {
+        StorylineStage::Exfiltration
+    } else if tactic.contains("command and control") {
+        StorylineStage::C2
+    } else {
+        StorylineStage::Execution
+    }
+}
+
+fn storyline_ts_ms_for_frame(index: &CaptureIndex, frame_1b: u32) -> Option<i64> {
+    let frame_idx = frame_1b.checked_sub(1)?;
+    ts_ms_for_packet(index, frame_idx)
+}
+
+/// Extend an existing [`StorylineReport`] with ICS/OT and automotive/IoV
+/// high-risk anomalies mapped to MITRE ATT&CK for ICS.
+///
+/// Keeps [`build_storyline`] and [`extend_storyline_with_m4`] 100% backward-compatible.
+pub fn extend_storyline_with_ics_iov(
+    report: &mut StorylineReport,
+    index: &CaptureIndex,
+    ics: Option<&crate::ics::IcsReport>,
+    iov: Option<&crate::iov::IovReport>,
+) {
+    let mut added = 0usize;
+    let mut ics_count = 0usize;
+    let mut iov_count = 0usize;
+
+    if let Some(ics) = ics {
+        for an in &ics.anomalies {
+            let (tactic_id, tactic) = ics_attack_mapping(&an.attack_tactic, &an.attack_technique);
+            let confidence = match an.severity {
+                Severity::Critical | Severity::High => "高",
+                Severity::Medium => "中",
+                Severity::Low => "低",
+            };
+            let stage = storyline_stage_for_ics_tactic(&an.attack_tactic, &an.rule_id);
+            report.events.push(StorylineEvent {
+                id: 0,
+                stage,
+                severity: an.severity,
+                title: format!("[ICS][{}] {}", an.protocol.label(), an.title),
+                detail: format!(
+                    "规则={} | {} | {} -> {}:{} | 帧=#{} 次数={} | ATT&CK for ICS: {} ({})",
+                    an.rule_id,
+                    an.detail,
+                    an.src_ip,
+                    an.dst_ip,
+                    an.dst_port,
+                    an.frame_number,
+                    an.count,
+                    an.attack_tactic,
+                    an.attack_technique
+                ),
+                src_ip: Some(an.src_ip.clone()),
+                dst_ip: Some(an.dst_ip.clone()),
+                stream_id: an.stream_id,
+                frame_number: Some(an.frame_number),
+                ts_rel_ms: storyline_ts_ms_for_frame(index, an.frame_number),
+                source_module: "ics".to_string(),
+                attack_mappings: vec![AttackMapping {
+                    tactic,
+                    tactic_id: tactic_id.to_string(),
+                    technique_id: an.attack_technique.clone(),
+                    technique_name: ics_technique_name(&an.attack_technique),
+                    confidence: confidence.to_string(),
+                    evidence: format!(
+                        "{} | {} | 规则 {}（{} 次）",
+                        an.protocol.label(),
+                        an.title,
+                        an.rule_id,
+                        an.count
+                    ),
+                }],
+            });
+            ics_count += 1;
+            added += 1;
+        }
+    }
+
+    if let Some(iov) = iov {
+        for an in &iov.anomalies {
+            let (tactic_id, tactic) = ics_attack_mapping(&an.attack_tactic, &an.attack_technique);
+            let confidence = match an.severity {
+                Severity::Critical | Severity::High => "高",
+                Severity::Medium => "中",
+                Severity::Low => "低",
+            };
+            let stage = storyline_stage_for_ics_tactic(&an.attack_tactic, &an.rule_id);
+            report.events.push(StorylineEvent {
+                id: 0,
+                stage,
+                severity: an.severity,
+                title: format!("[IoV][{}] {}", an.protocol.label(), an.title),
+                detail: format!(
+                    "规则={} | {} | {} -> {} | 帧=#{} 次数={} | ATT&CK for ICS: {} ({})",
+                    an.rule_id,
+                    an.detail,
+                    an.source,
+                    an.target,
+                    an.frame_number,
+                    an.count,
+                    an.attack_tactic,
+                    an.attack_technique
+                ),
+                src_ip: Some(an.source.clone()),
+                dst_ip: Some(an.target.clone()),
+                stream_id: an.stream_id,
+                frame_number: Some(an.frame_number),
+                ts_rel_ms: storyline_ts_ms_for_frame(index, an.frame_number),
+                source_module: "iov".to_string(),
+                attack_mappings: vec![AttackMapping {
+                    tactic,
+                    tactic_id: tactic_id.to_string(),
+                    technique_id: an.attack_technique.clone(),
+                    technique_name: ics_technique_name(&an.attack_technique),
+                    confidence: confidence.to_string(),
+                    evidence: format!(
+                        "{} | {} | 规则 {}（{} 次）",
+                        an.protocol.label(),
+                        an.title,
+                        an.rule_id,
+                        an.count
+                    ),
+                }],
+            });
+            iov_count += 1;
+            added += 1;
+        }
+    }
+
+    if added == 0 {
+        return;
+    }
+
+    report.events.sort_by(|a, b| {
+        a.frame_number
+            .unwrap_or(u32::MAX)
+            .cmp(&b.frame_number.unwrap_or(u32::MAX))
+            .then_with(|| a.stage.cmp(&b.stage))
+            .then_with(|| {
+                a.stream_id
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.stream_id.unwrap_or(u32::MAX))
+            })
+    });
+    report.total_events = report.total_events.saturating_add(added);
+    if report.events.len() > MAX_STORYLINE_EVENTS {
+        report.events.truncate(MAX_STORYLINE_EVENTS);
+        report.truncated = true;
+    }
+    for (i, ev) in report.events.iter_mut().enumerate() {
+        ev.id = i + 1;
+    }
+    report.summary.push_str(&format!(
+        " 附加 ICS/IoV 事件 {added} 条（工控异常 {ics_count}，车联网异常 {iov_count}）。"
+    ));
 }
 
 /// Extend an existing [`StorylineReport`] with M4 authentication/brute-force,
@@ -3793,6 +4299,7 @@ mod tests {
             beacon_stream_min_samples: 4,
             beacon_packet_min_samples: 6,
             max_tracked_snis: 64,
+            ..IntelLimits::DEFAULT
         };
         let rep = analyze_intel_with_limits(
             &mk_empty_index(packets, streams),
@@ -3852,6 +4359,7 @@ mod tests {
             beacon_stream_min_samples: 4,
             beacon_packet_min_samples: 6,
             max_tracked_snis: 64,
+            ..IntelLimits::DEFAULT
         };
         let pkt_rep = analyze_intel_with_limits(
             &pkt_idx,
@@ -4312,5 +4820,196 @@ mod tests {
         assert_eq!(trunc_sl.total_events, MAX_STORYLINE_EVENTS + 47);
         assert_eq!(trunc_sl.events.len(), MAX_STORYLINE_EVENTS);
         assert!(trunc_sl.truncated);
+    }
+
+    #[test]
+    fn extend_storyline_with_ics_iov_maps_attack_and_redacts() {
+        use crate::evidence::{Redactor, redact_storyline_report};
+        use crate::ics::{IcsAnomaly, IcsProtocol, IcsReport};
+        use crate::iov::{IovAnomaly, IovProtocol, IovReport};
+        use std::path::Path;
+
+        let index = mk_empty_index(Vec::new(), Vec::new());
+        let mut sl = StorylineReport {
+            file: "ics_iov.pcap".to_string(),
+            format: "Pcap".to_string(),
+            stats: CaptureStats::default(),
+            summary: "基础摘要。".to_string(),
+            top_endpoints: Vec::new(),
+            beacons: Vec::new(),
+            scans: Vec::new(),
+            events: Vec::new(),
+            total_events: 0,
+            truncated: false,
+            total_clues: 0,
+            clues_truncated: false,
+            top_lists_truncated: false,
+            packet_fallback_skipped: false,
+            beacon_samples_truncated: false,
+            beacon_keys_truncated: false,
+            sni_truncated: false,
+        };
+        let ics = IcsReport {
+            total_anomalies: 1,
+            anomalies: vec![IcsAnomaly {
+                protocol: IcsProtocol::ModbusTcp,
+                severity: Severity::Critical,
+                rule_id: "ICS-MODBUS-BROADCAST-WRITE".to_string(),
+                title: "Modbus 广播写操作".to_string(),
+                detail: "Modbus 写操作 10.20.30.40 -> 10.20.30.50".to_string(),
+                src_ip: "10.20.30.40".to_string(),
+                dst_ip: "10.20.30.50".to_string(),
+                dst_port: 502,
+                frame_number: 1,
+                stream_id: None,
+                count: 1,
+                attack_tactic: "Impair Process Control".to_string(),
+                attack_technique: "T0855".to_string(),
+            }],
+            ..Default::default()
+        };
+        let iov = IovReport {
+            total_anomalies: 1,
+            anomalies: vec![IovAnomaly {
+                protocol: IovProtocol::Uds,
+                severity: Severity::High,
+                rule_id: "IOV-UDS-SECACCESS-BRUTE".to_string(),
+                title: "UDS 0x27 SecurityAccess 爆破".to_string(),
+                detail: "通道 10.20.30.99 出现 4 次 0x27 请求".to_string(),
+                source: "10.20.30.99:40000".to_string(),
+                target: "10.20.30.60:13400".to_string(),
+                frame_number: 2,
+                stream_id: None,
+                count: 4,
+                attack_tactic: "Credential Access".to_string(),
+                attack_technique: "T0859".to_string(),
+            }],
+            ..Default::default()
+        };
+
+        extend_storyline_with_ics_iov(&mut sl, &index, Some(&ics), Some(&iov));
+        assert_eq!(sl.events.len(), 2);
+        assert_eq!(sl.total_events, 2);
+        assert!(sl.summary.contains("ICS/IoV"));
+        let ics_ev = sl
+            .events
+            .iter()
+            .find(|e| e.source_module == "ics")
+            .expect("ICS event");
+        assert_eq!(ics_ev.stage, StorylineStage::Execution);
+        assert_eq!(ics_ev.severity, Severity::Critical);
+        assert_eq!(ics_ev.attack_mappings[0].tactic_id, "TA0106");
+        assert_eq!(ics_ev.attack_mappings[0].technique_id, "T0855");
+        assert!(
+            ics_ev.attack_mappings[0]
+                .tactic
+                .contains("Impair Process Control")
+        );
+        let iov_ev = sl
+            .events
+            .iter()
+            .find(|e| e.source_module == "iov")
+            .expect("IoV event");
+        assert_eq!(iov_ev.stage, StorylineStage::Persistence);
+        assert_eq!(iov_ev.attack_mappings[0].tactic_id, "TA0110");
+        assert_eq!(iov_ev.attack_mappings[0].technique_id, "T0859");
+        assert!(iov_ev.attack_mappings[0].tactic.contains("Persistence"));
+
+        let json_before = serde_json::to_string(&sl).unwrap();
+        assert!(json_before.contains("10.20.30.40"));
+        assert!(json_before.contains("10.20.30.99"));
+
+        let mut redactor = Redactor::new();
+        redact_storyline_report(
+            &mut sl,
+            Path::new("ics_iov.pcap"),
+            None,
+            None,
+            &mut redactor,
+        );
+        let json_after = serde_json::to_string(&sl).unwrap();
+        for raw_ip in ["10.20.30.40", "10.20.30.50", "10.20.30.99", "10.20.30.60"] {
+            assert!(
+                !json_after.contains(raw_ip),
+                "redacted storyline leaked {raw_ip}"
+            );
+        }
+        assert!(json_after.contains("IPv4-"));
+    }
+
+    #[test]
+    fn accumulator_caps_bound_maps_and_report_degradation() {
+        let mut packets = Vec::new();
+        let mut streams = Vec::new();
+        for i in 0..24u8 {
+            let id = i as u32;
+            packets.push(PacketRecord {
+                file_offset: 0,
+                ts_rel_us: i as i64 * 1_000,
+                caplen: 100,
+                origlen: 100,
+                stream_id: id,
+                proto_flags: proto::IPV4 | proto::TCP,
+                link_type: 1,
+            });
+            streams.push(StreamSummary {
+                id,
+                proto_stream_ord: id,
+                proto: TransportProto::Tcp,
+                src_ip: mk_ip(10, 0, 0, i + 1),
+                dst_ip: mk_ip(192, 168, 1, 1),
+                src_port: 40000 + i as u16,
+                dst_port: 1000 + i as u16,
+                packet_count: 1,
+                bytes_a2b: 100,
+                bytes_b2a: 100,
+                first_pkt: id,
+                last_pkt: id,
+                truncated: false,
+                app_proto: None,
+            });
+        }
+        let limits = IntelLimits {
+            max_intel_endpoints: 4,
+            max_scan_trackers: 2,
+            max_tracker_items: 3,
+            ..IntelLimits::DEFAULT
+        };
+        let rep = analyze_intel_with_limits(
+            &mk_empty_index(packets, streams),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            None,
+            &limits,
+        );
+        assert!(rep.endpoint_accumulator_truncated);
+        assert!(rep.stream_tracker_truncated);
+        assert!(rep.scan_accumulator_truncated);
+        assert!(rep.tracker_items_truncated);
+        assert!(
+            rep.endpoints.len() <= 4,
+            "endpoints={}",
+            rep.endpoints.len()
+        );
+        assert!(rep.endpoints.iter().all(|e| e.unique_peers <= 3));
+        let notes = rep.degradation_notes().join("\n");
+        assert!(notes.contains(&MAX_INTEL_ENDPOINTS.to_string()));
+        assert!(notes.contains(&MAX_SCAN_TRACKERS.to_string()));
+        assert!(notes.contains(&MAX_TRACKER_ITEMS.to_string()));
+    }
+
+    #[test]
+    fn intel_cancellation_returns_empty_report_immediately() {
+        let cancel = AtomicBool::new(true);
+        let idx = mk_empty_index(vec![], vec![]);
+        let rep = analyze_intel_cancellable(&idx, &[], &[], &[], &[], &[], &[], &[], Some(&cancel));
+        assert!(rep.endpoints.is_empty());
+        assert!(rep.scans.is_empty());
+        assert!(rep.degradation_notes().is_empty());
     }
 }

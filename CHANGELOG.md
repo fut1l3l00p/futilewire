@@ -2,7 +2,39 @@
 
 本项目遵循语义化版本（SemVer `0.X.Y`）。本文件记录各版本实际已合入并验证的能力与修复。
 
-## [0.3.5] - 2026-12-26（待终审）
+## [0.4.0] - 2026-12-28
+
+工控 ICS/OT 与车联网 IoV/CAN 专项版（整版实现完成，待统一 3 轮终审）：
+
+### 工控 ICS/OT 专项（纯 Rust 只读解析与异常检测）
+- 新增 `futilewire-core::ics` 纯 Rust 引擎，覆盖 7 大工控协议：Modbus TCP (`502`)、S7comm (`102`)、IEC-104 (`2404`)、DNP3 (`20000`，含反射多项式 `0xA6BC` CRC-16 校验与去 CRC 重组)、EtherNet/IP + CIP (`44818`/`2222`)、BACnet/IP (`47808`)、OPC UA Binary (`4840`)。
+- 支持有界 TCP 流重组与 UDP 逐包解析，识别写寄存器/线圈、PLC Stop/控制/块下载、IEC-104 遥控/复位/时钟同步/STOPDT、DNP3 重启/Select-Operate、CIP Reset/Stop/写属性/写标签、BACnet ReinitializeDevice/通信控制/写属性、OPC UA `SecurityPolicy#None` 等异常，并映射 ATT&CK for ICS 战术与技术编号（如 `T0855`/`T0816`/`T0842`/`T0836`/`T0843`）。
+- 输出协议统计、端点设备画像、事件明细与高危异常，所有事件/异常/设备/流扫描字节均设硬上限并置截断标记。
+
+### 车联网 IoV/CAN 与 `.dbc` 离线波形专项
+- 新增 `futilewire-core::iov` 与 `futilewire-core::dbc`：纯 Rust 支持 SocketCAN (`linktype 227`) 经典 CAN 与 CAN-FD，以及 Linux SLL/SLL2 CAN 封装；精确解析 Intel (`@1`) 与 Motorola (`@0`) 位序信号。
+- 新增安全单句柄只读 `.dbc` 加载器（拒绝 symlink/reparse、校验祖先真目录与文件句柄身份、4 MiB 硬上限），提供消息/信号数量限制、物理值解码与离线波形采样序列（最小/最大/最新值、采样点与截断标记）。
+- 支持 ISO-TP 有界多通道重组与 UDS 服务解析（`0x27` SecurityAccess 多次请求/否定响应爆破、`0x34` RequestDownload/`0x36` TransferData/`0x10 0x02` 编程会话等异常）、OBD-II PID/车速/转速/VIN、DoIP (`13400`) 桥接 UDS、SOME/IP + SOME/IP-SD (`30490` OfferService/FindService/Endpoint)、SAE J1939 29-bit PGN（含 `PGN 61444` EEC1 发动机转速与 TP.CM/TP.DT BAM/RTS 多包重组）。
+- 支持 CAN ID 周期表、总线泛洪与周期帧抖动/疑似 ID 注入检测，所有 CAN ID、ISO-TP 通道、J1939 会话、事件/异常/波形点均设硬上限。
+
+### 全链路集成
+- 显示过滤（`futilewire-core::filter`）新增 ICS/IoV 字段：`modbus`/`modbus.func`/`modbus.unit`、`s7comm`、`iec104`、`dnp3`、`enip`/`cip`、`bacnet`、`opcua`、`can`/`can.id`/`can.extended`/`can.fd`、`uds`/`uds.sid`、`obd`、`doip`/`doip.type`、`someip`/`someip.service`、`j1939`/`j1939.pgn`，纯 Rust 快路径直接匹配。
+- Storyline 与 Evidence 集成 ICS/IoV 异常与 ATT&CK for ICS 映射，完整支持 `--redact` 脱敏。
+- CLI 新增 `futilewire-cli ics <FILE> [--limit N] [-o OUT] [--json]` 与 `futilewire-cli iov <FILE> [--dbc <DBC>] [--limit N] [-o OUT] [--json]`（可见别名 `can`）；`ics`/`iov`/`storyline` 的 `-o/--out` 均通过安全排他写入输出无 BOM UTF-8 文件，并拒绝写入抓包目录树。
+- GUI 新增 `工控 / 车联`（工控 ICS/OT 与车联网 IoV/CAN）一级视图，含离线 `.dbc` 信号波形视图与一键跳转；GUI 一级视图达到 12 个。
+- `futilewire-cli mcp` 新增只读工具 `query_ics` 与 `query_iov`（支持可选 `dbc_path` 与 `redact`），只读工具总数扩展至 14 个，保持零写盘、有界输出与原始 IP 脱敏。
+
+### 跨平台 CI/Release 修复与实战改良
+- 修复 Linux CI（Rust `1.101`）`handoff.rs` `dead_code` 与 `handoff.rs`/`merge_pcap.rs`/`triage_dir.rs` `clippy::needless_bool`，并移除 `futilewire-tshark` 未使用的 `serde_json` 依赖。
+- 修复 Windows CI runner 内置管理员 RID `-500` 下 SDDL 断言对 `LA` 别名不兼容的问题。
+- 修复 `.github/workflows/release.yml` `publish` job 缺少 `--repo "${GITHUB_REPOSITORY}"` 导致 `gh release create` 失败的问题。
+- 实战反馈：`webshell.rs` 对标准 WinRM `/wsman`（5985/5986，SPNEGO/Kerberos/CredSSP/Negotiate/SOAP）高熵启发式分支降权豁免，减少误报同时保留已确认木马检出与 `auth_lateral` 横向追踪。
+- 实战反馈：`storyline`/`ics`/`iov` 支持 `-o/--out` 无 BOM UTF-8 安全直写（避免 PowerShell 重定向生成 UTF-16LE）。
+- Workspace 版本升至 `0.4.0`（零新增外部 crate，保持 MSRV `1.96`），新增端到端集成测试 `crates/futilewire-cli/tests/cli_v040.rs` 并同步文档。
+
+---
+
+## [0.3.5] - 2026-12-26（提交 `8d32472`，已交付）
 
 应急专项 + 生态联动与只读 MCP + 底层改良 + 发布工程：
 

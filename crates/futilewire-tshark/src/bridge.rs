@@ -1319,6 +1319,53 @@ pub struct TsharkBtObexRow {
     pub header_ids: String,
 }
 
+fn parse_bt_obex_row(
+    line: &str,
+    has_name: bool,
+    has_type: bool,
+    has_hdr: bool,
+) -> Result<Option<TsharkBtObexRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let expected = 2 + usize::from(has_name) + usize::from(has_type) + usize::from(has_hdr);
+    let cols: Vec<&str> = line.split('\t').collect();
+    if cols.len() != expected {
+        return Err("OBEX 行列数异常");
+    }
+    let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+        return Ok(None);
+    };
+    let opcode = cols[1].trim().to_string();
+    let mut idx = 2usize;
+    let name = if has_name {
+        let v = cols[idx].trim().to_string();
+        idx += 1;
+        v
+    } else {
+        String::new()
+    };
+    let mime_type = if has_type {
+        let v = cols[idx].trim().to_string();
+        idx += 1;
+        v
+    } else {
+        String::new()
+    };
+    let header_ids = if has_hdr {
+        cols[idx].trim().to_string()
+    } else {
+        String::new()
+    };
+    Ok(Some(TsharkBtObexRow {
+        frame_number,
+        opcode,
+        name,
+        mime_type,
+        header_ids,
+    }))
+}
+
 /// Escape a value for Wireshark UAT string fields (`\` and `"`).
 pub fn escape_uat_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -1449,6 +1496,110 @@ fn env_timeout_secs() -> Option<u64> {
         // Disallow 0 from environment variables so untrusted env cannot disable timeouts (R2-18).
         .filter(|&s| s > 0)
         .map(|s| s.min(600))
+}
+
+fn create_wifi_decrypt_stage_dir(
+    capture: &Path,
+    out_pcap: &Path,
+) -> Result<PrivateTempDir, TsharkError> {
+    static DECRYPT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ts_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = DECRYPT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage_name = format!(
+        ".futilewire_decrypt_stage_{}_{}_{}",
+        std::process::id(),
+        ts_ns,
+        seq
+    );
+    let temp_candidate = std::env::temp_dir().join(&stage_name);
+    let priv_dir_path = if ensure_out_outside_capture_dir(capture, &temp_candidate).is_ok()
+        && ensure_out_outside_capture_dir(capture, &temp_candidate.join("decrypted.pcap")).is_ok()
+    {
+        temp_candidate
+    } else {
+        let out_parent = out_pcap
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let sibling_candidate = out_parent.join(&stage_name);
+        ensure_out_outside_capture_dir(capture, &sibling_candidate)?;
+        ensure_out_outside_capture_dir(capture, &sibling_candidate.join("decrypted.pcap"))?;
+        sibling_candidate
+    };
+    {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut db = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            db.mode(0o700);
+        }
+        db.create(&priv_dir_path)
+            .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建私有临时解密目录：{e}")))?;
+    }
+    let priv_dir = PrivateTempDir(priv_dir_path);
+    #[cfg(windows)]
+    win_security::apply_private_dacl_to_dir(&priv_dir.0)?;
+    Ok(priv_dir)
+}
+
+fn prepare_wifi_decrypt_config(
+    priv_dir: &Path,
+    uat_lines: &[String],
+) -> Result<(std::path::PathBuf, std::path::PathBuf), TsharkError> {
+    let cfg_root = priv_dir.join("cfg");
+    let cfg_subdir = if cfg!(windows) {
+        cfg_root.join("Wireshark")
+    } else {
+        cfg_root.join("wireshark")
+    };
+    {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut db = std::fs::DirBuilder::new();
+        db.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            db.mode(0o700);
+        }
+        db.create(&cfg_subdir).map_err(|e| {
+            TsharkError::ExecutionFailed(format!("无法创建私有 tshark 配置目录：{e}"))
+        })?;
+    }
+    #[cfg(windows)]
+    win_security::apply_private_dacl_to_dir(&cfg_subdir)?;
+
+    let keys_path = cfg_subdir.join("80211_keys");
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // GENERIC_WRITE | WRITE_DAC | READ_CONTROL so owner-only DACL applies on same handle.
+            opts.access_mode(0x4000_0000 | 0x0004_0000 | 0x0002_0000);
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut kf = opts
+            .open(&keys_path)
+            .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建临时密钥表：{e}")))?;
+        #[cfg(windows)]
+        win_security::apply_private_dacl_to_file_handle(&kf)?;
+        let content = uat_lines.join("\n") + "\n";
+        kf.write_all(content.as_bytes())
+            .and_then(|_| kf.flush())
+            .map_err(|e| TsharkError::ExecutionFailed(format!("无法写入临时密钥表：{e}")))?;
+    }
+    Ok((cfg_root, keys_path))
 }
 
 /// High-level tshark discovery and capture interrogation bridge.
@@ -1681,94 +1832,11 @@ impl TsharkBridge {
         // Choose a private 0700 staging directory outside the capture tree:
         // prefer system temp_dir; if the capture sits at temp root or user home root,
         // fall back to a private sibling directory next to `out_pcap` (already validated outside).
-        #[derive(Debug)]
-        struct PrivateTempDir(std::path::PathBuf);
-        impl Drop for PrivateTempDir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        static DECRYPT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ts_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = DECRYPT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let stage_name = format!(
-            ".futilewire_decrypt_stage_{}_{}_{}",
-            std::process::id(),
-            ts_ns,
-            seq
-        );
-        let temp_candidate = std::env::temp_dir().join(&stage_name);
-        let priv_dir_path = if ensure_out_outside_capture_dir(capture, &temp_candidate).is_ok()
-            && ensure_out_outside_capture_dir(capture, &temp_candidate.join("decrypted.pcap"))
-                .is_ok()
-        {
-            temp_candidate
-        } else {
-            let out_parent = out_pcap
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let sibling_candidate = out_parent.join(&stage_name);
-            ensure_out_outside_capture_dir(capture, &sibling_candidate)?;
-            ensure_out_outside_capture_dir(capture, &sibling_candidate.join("decrypted.pcap"))?;
-            sibling_candidate
-        };
-        {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut db = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                db.mode(0o700);
-            }
-            db.create(&priv_dir_path).map_err(|e| {
-                TsharkError::ExecutionFailed(format!("无法创建私有临时解密目录：{e}"))
-            })?;
-        }
-        let priv_dir = PrivateTempDir(priv_dir_path);
+        let priv_dir = create_wifi_decrypt_stage_dir(capture, out_pcap)?;
 
         // Pass `wpa-pwd` through a private 0600 `80211_keys` UAT file inside the temp config
         // directory (never on argv) so local process listings cannot read plaintext secrets.
-        let cfg_root = priv_dir.0.join("cfg");
-        let cfg_subdir = if cfg!(windows) {
-            cfg_root.join("Wireshark")
-        } else {
-            cfg_root.join("wireshark")
-        };
-        {
-            #[cfg_attr(not(unix), allow(unused_mut))]
-            let mut db = std::fs::DirBuilder::new();
-            db.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                db.mode(0o700);
-            }
-            db.create(&cfg_subdir).map_err(|e| {
-                TsharkError::ExecutionFailed(format!("无法创建私有 tshark 配置目录：{e}"))
-            })?;
-        }
-        let keys_path = cfg_subdir.join("80211_keys");
-        {
-            use std::io::Write as _;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt as _;
-                opts.mode(0o600);
-            }
-            let mut kf = opts
-                .open(&keys_path)
-                .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建临时密钥表：{e}")))?;
-            let content = uat_lines.join("\n") + "\n";
-            kf.write_all(content.as_bytes())
-                .and_then(|_| kf.flush())
-                .map_err(|e| TsharkError::ExecutionFailed(format!("无法写入临时密钥表：{e}")))?;
-        }
+        let (cfg_root, _keys_path) = prepare_wifi_decrypt_config(&priv_dir.0, &uat_lines)?;
         #[cfg(windows)]
         cmd.env("APPDATA", &cfg_root);
         #[cfg(not(windows))]
@@ -2032,6 +2100,9 @@ impl TsharkBridge {
             self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
         )?;
 
+        let has_name = name_field.is_some();
+        let has_type = type_field.is_some();
+        let has_hdr = hdr_field.is_some();
         let mut rows = Vec::new();
         let mut hit_cap = line_truncated;
         for line in stdout.lines() {
@@ -2042,36 +2113,9 @@ impl TsharkBridge {
                 hit_cap = true;
                 break;
             }
-            let mut cols = line.split('\t');
-            let Some(frame_str) = cols.next() else {
-                continue;
-            };
-            let Ok(frame_number) = frame_str.trim().parse::<u32>() else {
-                continue;
-            };
-            let opcode = cols.next().unwrap_or("").trim().to_string();
-            let name = if name_field.is_some() {
-                cols.next().unwrap_or("").trim().to_string()
-            } else {
-                String::new()
-            };
-            let mime_type = if type_field.is_some() {
-                cols.next().unwrap_or("").trim().to_string()
-            } else {
-                String::new()
-            };
-            let header_ids = if hdr_field.is_some() {
-                cols.next().unwrap_or("").trim().to_string()
-            } else {
-                String::new()
-            };
-            rows.push(TsharkBtObexRow {
-                frame_number,
-                opcode,
-                name,
-                mime_type,
-                header_ids,
-            });
+            if let Ok(Some(row)) = parse_bt_obex_row(line, has_name, has_type, has_hdr) {
+                rows.push(row);
+            }
         }
         Ok((rows, hit_cap))
     }
@@ -3576,6 +3620,103 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_wifi_decrypt_staging_applies_private_dacl_to_dir_cfg_and_keys() {
+        let (_root, capture, out_dir) = setup_capture();
+        let out_pcap = out_dir.join("decrypted_out.pcap");
+        let priv_dir =
+            create_wifi_decrypt_stage_dir(&capture, &out_pcap).expect("create staging dir");
+        let (cfg_root, keys_path) = prepare_wifi_decrypt_config(
+            &priv_dir.0,
+            &["\"wpa-pwd\",\"secret-pass:test-ssid\"".to_string()],
+        )
+        .expect("prepare decrypt config");
+        let cfg_subdir = cfg_root.join("Wireshark");
+        assert!(cfg_subdir.is_dir());
+        assert!(keys_path.is_file());
+        assert_eq!(
+            std::fs::read_to_string(&keys_path).expect("read keys"),
+            "\"wpa-pwd\",\"secret-pass:test-ssid\"\n"
+        );
+        let user_sid = win_security::current_user_sid_string().expect("current user sid");
+        for (label, path, is_dir) in [
+            ("priv_dir", priv_dir.0.as_path(), true),
+            ("cfg_subdir", cfg_subdir.as_path(), true),
+            ("keys", keys_path.as_path(), false),
+        ] {
+            let sddl = win_security::read_dacl_sddl(path, is_dir).expect("read dacl");
+            assert!(
+                sddl.starts_with("D:P"),
+                "{label} DACL must be protected: {sddl}"
+            );
+            assert!(
+                !sddl.contains("(D;"),
+                "{label} DACL must not have deny ACE: {sddl}"
+            );
+            assert!(
+                !sddl.contains(";;;WD)") && !sddl.contains(";;;AU)") && !sddl.contains(";;;BU)"),
+                "{label} DACL must not grant broad groups: {sddl}"
+            );
+            let expected_ace = if is_dir {
+                format!("(A;OICI;FA;;;{user_sid})")
+            } else {
+                format!("(A;;FA;;;{user_sid})")
+            };
+            let la_ace = if is_dir {
+                "(A;OICI;FA;;;LA)".to_string()
+            } else {
+                "(A;;FA;;;LA)".to_string()
+            };
+            assert!(
+                sddl.contains(&expected_ace)
+                    || (user_sid.ends_with("-500") && sddl.contains(&la_ace)),
+                "{label} DACL must grant current user only: {sddl}"
+            );
+        }
+        let cleaned = priv_dir.0.clone();
+        drop(priv_dir);
+        assert!(
+            !cleaned.exists(),
+            "RAII guard must clean decrypt staging dir"
+        );
+    }
+
+    #[test]
+    fn parse_bt_obex_row_validates_exact_enabled_columns() {
+        let row = parse_bt_obex_row("5\t0x02\tphoto.jpg\timage/jpeg\t0x05", true, true, true)
+            .expect("valid 5-col row")
+            .expect("non-empty row");
+        assert_eq!(row.frame_number, 5);
+        assert_eq!(row.opcode, "0x02");
+        assert_eq!(row.name, "photo.jpg");
+        assert_eq!(row.mime_type, "image/jpeg");
+        assert_eq!(row.header_ids, "0x05");
+
+        let base = parse_bt_obex_row("6\t0x02", false, false, false)
+            .expect("valid 2-col row")
+            .expect("non-empty row");
+        assert_eq!(base.name, "");
+        assert_eq!(base.mime_type, "");
+        assert_eq!(base.header_ids, "");
+
+        // Embedded tab inside a field creates extra columns and must be rejected.
+        assert!(
+            parse_bt_obex_row("5\t0x02\tbad\tname\timage/jpeg\t0x05", true, true, true).is_err()
+        );
+        // Missing enabled column must be rejected instead of shifting fields.
+        assert!(parse_bt_obex_row("5\t0x02\tphoto.jpg", true, true, true).is_err());
+        assert!(
+            parse_bt_obex_row(
+                "5\t0x02\tphoto.jpg\timage/jpeg\t0x05\textra",
+                true,
+                true,
+                true
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_keylog_staging_verifies_file_id_and_applies_private_dacl() {
         let (_root, capture, out_dir) = setup_capture();
         let kl = out_dir.join("win_secret.log");
@@ -3600,13 +3741,29 @@ mod tests {
                 "{label} DACL must be protected (D:P): {sddl}"
             );
             assert!(
-                sddl.contains(&user_sid),
-                "{label} DACL must grant current user SID {user_sid}: {sddl}"
+                !sddl.contains("(D;"),
+                "{label} DACL must not contain deny ACEs: {sddl}"
             );
             assert!(
                 !sddl.contains(";;;WD)") && !sddl.contains(";;;AU)") && !sddl.contains(";;;BU)"),
                 "{label} DACL must not grant broad groups: {sddl}"
             );
         }
+
+        let dir_ace = format!("(A;OICI;FA;;;{user_sid})");
+        let dir_la_ace = "(A;OICI;FA;;;LA)";
+        assert!(
+            dir_sddl.contains(&dir_ace)
+                || (user_sid.ends_with("-500") && dir_sddl.contains(dir_la_ace)),
+            "dir DACL must grant full access via {dir_ace} or {dir_la_ace}: {dir_sddl}"
+        );
+
+        let file_ace = format!("(A;;FA;;;{user_sid})");
+        let file_la_ace = "(A;;FA;;;LA)";
+        assert!(
+            file_sddl.contains(&file_ace)
+                || (user_sid.ends_with("-500") && file_sddl.contains(file_la_ace)),
+            "file DACL must grant full access via {file_ace} or {file_la_ace}: {file_sddl}"
+        );
     }
 }

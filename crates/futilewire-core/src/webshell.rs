@@ -2,6 +2,7 @@
 //! and proxy tunnel (`suo5`, `reGeorg`/`Neo-reGeorg`, `SOCKS4/5`, `FRP`, `Chisel`,
 //! Cobalt Strike heuristic) detection and decryption.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -41,6 +42,14 @@ pub const MAX_TUNNEL_FINDINGS: usize = 256;
 pub const MAX_TUNNEL_STREAMS: usize = 4096;
 const MAX_DECRYPT_CIPHERTEXT_BYTES: usize = 128 * 1024;
 const MAX_GZIP_OUTPUT_BYTES: usize = 256 * 1024;
+/// Hard cap for decryption attempts spent on a single HTTP transaction.
+pub const MAX_DECRYPT_ATTEMPTS_PER_TXN: usize = 2_048;
+/// Hard cap for decryption attempts across one capture analysis.
+pub const MAX_DECRYPT_ATTEMPTS_GLOBAL: usize = 1_000_000;
+/// Hard cap for decrypted bytes spent on a single HTTP transaction.
+pub const MAX_DECRYPT_BYTES_PER_TXN: usize = 8 * 1024 * 1024;
+/// Hard cap for decrypted bytes across one capture analysis (64 MiB).
+pub const MAX_DECRYPT_BYTES_GLOBAL: usize = 64 * 1024 * 1024;
 
 type Aes128EcbDec = ecb::Decryptor<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -299,19 +308,252 @@ fn build_candidate_keys_with_extra(
     out
 }
 
+#[cfg(windows)]
+fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod key_file_win {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+    use std::path::Path;
+
+    use crate::error::CoreError;
+
+    pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
+        -> i32;
+        fn CloseHandle(object: *mut c_void) -> i32;
+    }
+
+    struct RawHandleGuard(*mut c_void);
+
+    impl Drop for RawHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is an owned valid handle opened by `CreateFileW`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WinFileId {
+        pub(super) volume_serial_number: u32,
+        pub(super) file_index_high: u32,
+        pub(super) file_index_low: u32,
+        pub(super) attributes: u32,
+    }
+
+    impl WinFileId {
+        pub(super) fn identity_tuple(self) -> (u32, u32, u32) {
+            (
+                self.volume_serial_number,
+                self.file_index_high,
+                self.file_index_low,
+            )
+        }
+    }
+
+    fn to_wide_null(path: &Path) -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    pub(super) fn file_id_from_handle(file: &File) -> Result<WinFileId, CoreError> {
+        let raw = file.as_raw_handle();
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `raw` is a valid open File handle and `info` is properly initialized.
+        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
+        if ok == 0 {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法读取密钥文件 Windows 句柄标识：{}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index_high: info.file_index_high,
+            file_index_low: info.file_index_low,
+            attributes: info.file_attributes,
+        })
+    }
+
+    pub(super) fn file_id_from_path_no_reparse(path: &Path) -> Result<WinFileId, CoreError> {
+        let wide = to_wide_null(path);
+        // SAFETY: `wide` is NUL-terminated UTF-16. Opens handle without following reparse points.
+        let h = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法查询密钥文件句柄标识 {}：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let _guard = RawHandleGuard(h);
+        let mut info = ByHandleFileInformation::default();
+        // SAFETY: `h` is a valid handle owned by `_guard`.
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+        if ok == 0 {
+            return Err(CoreError::InvalidArgument(format!(
+                "无法读取密钥文件标识 {}：{}",
+                path.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        Ok(WinFileId {
+            volume_serial_number: info.volume_serial_number,
+            file_index_high: info.file_index_high,
+            file_index_low: info.file_index_low,
+            attributes: info.file_attributes,
+        })
+    }
+
+    pub(super) fn verify_same_regular_file(
+        pre: WinFileId,
+        open: WinFileId,
+        path: &Path,
+    ) -> Result<(), CoreError> {
+        if (pre.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (open.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (pre.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+            || (open.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "安全拒绝：密钥文件必须是常规非符号链接/重解析点文件：{}",
+                path.display()
+            )));
+        }
+        if pre.identity_tuple() != open.identity_tuple() {
+            return Err(CoreError::InvalidArgument(format!(
+                "安全拒绝：密钥文件在校验后发生替换：{}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_key_file_ancestors(path: &std::path::Path) -> Result<(), CoreError> {
+    let check_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| CoreError::InvalidArgument(format!("无法获取当前工作目录：{e}")))?
+            .join(path)
+    };
+    for ancestor in check_path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || is_windows_reparse_point(&meta)
+                    || !meta.file_type().is_dir()
+                {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "安全拒绝：密钥文件路径祖先是符号链接、重解析点或非目录：{}",
+                        ancestor.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(CoreError::InvalidArgument(format!(
+                    "无法校验密钥文件路径祖先 {}：{err}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Load a bounded, deduplicated Webshell key dictionary file.
 ///
-/// Validates the target is an existing regular non-symlink file, enforces
-/// [`MAX_KEY_FILE_BYTES`] via a single-handle bounded read (with Unix
-/// `(dev, ino)` verification), trims `\r\n`, skips blank and `#` comment lines,
-/// drops entries exceeding [`MAX_KEY_LEN_BYTES`], and caps total keys at
-/// [`MAX_KEY_FILE_KEYS`]. Never echoes raw file contents in error messages.
+/// Validates the target is an existing regular non-symlink/non-reparse file,
+/// enforces [`MAX_KEY_FILE_BYTES`] via a single-handle bounded read (with Unix
+/// `(dev, ino)` and Windows file-ID verification), trims `\r\n`, skips blank
+/// and `#` comment lines, drops entries exceeding [`MAX_KEY_LEN_BYTES`], and
+/// caps total keys at [`MAX_KEY_FILE_KEYS`]. Never echoes raw file contents in
+/// error messages.
 pub fn load_webshell_key_file(path: &std::path::Path) -> Result<Vec<String>, CoreError> {
+    validate_key_file_ancestors(path)?;
     let link_meta = std::fs::symlink_metadata(path)
         .map_err(|_| CoreError::InvalidArgument(format!("无法访问密钥文件：{}", path.display())))?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+    if link_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&link_meta)
+        || !link_meta.file_type().is_file()
+    {
         return Err(CoreError::InvalidArgument(format!(
-            "密钥文件必须是普通非符号链接文件：{}",
+            "密钥文件必须是普通非符号链接/重解析点文件：{}",
             path.display()
         )));
     }
@@ -321,12 +563,35 @@ pub fn load_webshell_key_file(path: &std::path::Path) -> Result<Vec<String>, Cor
             path.display()
         )));
     }
-    let file = std::fs::File::open(path)
+    #[cfg(windows)]
+    let pre_id = key_file_win::file_id_from_path_no_reparse(path)?;
+    #[cfg(windows)]
+    if (pre_id.attributes & key_file_win::FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || (pre_id.attributes & key_file_win::FILE_ATTRIBUTE_DIRECTORY) != 0
+    {
+        return Err(CoreError::InvalidArgument(format!(
+            "安全拒绝：密钥文件必须是常规非符号链接/重解析点文件：{}",
+            path.display()
+        )));
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
+        open_opts.custom_flags(0x0020_0000);
+    }
+    let file = open_opts
+        .open(path)
         .map_err(|_| CoreError::InvalidArgument(format!("无法打开密钥文件：{}", path.display())))?;
     let file_meta = file.metadata().map_err(|_| {
         CoreError::InvalidArgument(format!("无法读取密钥文件元数据：{}", path.display()))
     })?;
-    if !file_meta.file_type().is_file() {
+    if file_meta.file_type().is_symlink()
+        || is_windows_reparse_point(&file_meta)
+        || !file_meta.file_type().is_file()
+    {
         return Err(CoreError::InvalidArgument(format!(
             "密钥文件打开后不是普通文件：{}",
             path.display()
@@ -341,6 +606,11 @@ pub fn load_webshell_key_file(path: &std::path::Path) -> Result<Vec<String>, Cor
                 path.display()
             )));
         }
+    }
+    #[cfg(windows)]
+    {
+        let open_id = key_file_win::file_id_from_handle(&file)?;
+        key_file_win::verify_same_regular_file(pre_id, open_id, path)?;
     }
     let mut buf = Vec::new();
     file.take(MAX_KEY_FILE_BYTES as u64 + 1)
@@ -797,7 +1067,56 @@ struct DecryptHit {
     strong_marker: bool,
 }
 
-fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Option<DecryptHit> {
+struct DecryptBudget {
+    attempts_left: Cell<usize>,
+    bytes_left: Cell<usize>,
+    global_attempts_left: Cell<usize>,
+    global_bytes_left: Cell<usize>,
+}
+
+impl DecryptBudget {
+    fn new(attempts: usize, bytes: usize) -> Self {
+        Self {
+            attempts_left: Cell::new(attempts),
+            bytes_left: Cell::new(bytes),
+            global_attempts_left: Cell::new(attempts),
+            global_bytes_left: Cell::new(bytes),
+        }
+    }
+
+    fn for_capture() -> Self {
+        Self::new(MAX_DECRYPT_ATTEMPTS_GLOBAL, MAX_DECRYPT_BYTES_GLOBAL)
+    }
+
+    fn start_txn(&self) {
+        self.attempts_left
+            .set(MAX_DECRYPT_ATTEMPTS_PER_TXN.min(self.global_attempts_left.get()));
+        self.bytes_left
+            .set(MAX_DECRYPT_BYTES_PER_TXN.min(self.global_bytes_left.get()));
+    }
+
+    fn consume(&self, bytes: usize) -> bool {
+        let attempts = self.attempts_left.get();
+        let txn_bytes = self.bytes_left.get();
+        let global_attempts = self.global_attempts_left.get();
+        let global_bytes = self.global_bytes_left.get();
+        if attempts == 0 || txn_bytes < bytes || global_attempts == 0 || global_bytes < bytes {
+            return false;
+        }
+        self.attempts_left.set(attempts - 1);
+        self.bytes_left.set(txn_bytes - bytes);
+        self.global_attempts_left.set(global_attempts - 1);
+        self.global_bytes_left.set(global_bytes - bytes);
+        true
+    }
+}
+
+fn try_decrypt_ciphertext(
+    ct: &[u8],
+    keys: &[DerivedKey],
+    try_xor: bool,
+    budget: &DecryptBudget,
+) -> Option<DecryptHit> {
     if ct.is_empty() || ct.len() > MAX_DECRYPT_CIPHERTEXT_BYTES {
         return None;
     }
@@ -805,6 +1124,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
         if let Some(k16) = k.bytes16 {
             // AES-128-ECB (Behinder v3/v4 PHP/JSP default)
             if ct.len().is_multiple_of(16) {
+                if !budget.consume(ct.len()) {
+                    return None;
+                }
                 let mut buf = ct.to_vec();
                 if let Ok(pt) = Aes128EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
                     && !is_key_echo_or_constant(pt, &k16)
@@ -818,6 +1140,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
                     });
                 }
                 // AES-128-CBC with zero IV (Behinder v3/v4 variant)
+                if !budget.consume(ct.len()) {
+                    return None;
+                }
                 let zero_iv = [0u8; 16];
                 let mut buf = ct.to_vec();
                 if let Ok(pt) = Aes128CbcDec::new(&k16.into(), &zero_iv.into())
@@ -833,6 +1158,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
                     });
                 }
                 // AES-128-CBC with IV == key (Godzilla default)
+                if !budget.consume(ct.len()) {
+                    return None;
+                }
                 let mut buf = ct.to_vec();
                 if let Ok(pt) =
                     Aes128CbcDec::new(&k16.into(), &k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
@@ -847,6 +1175,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
                     });
                 }
                 // SM4-ECB (Behinder custom / domestic cipher Webshells)
+                if !budget.consume(ct.len()) {
+                    return None;
+                }
                 let mut buf = ct.to_vec();
                 if let Ok(pt) = Sm4EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
                     && !is_key_echo_or_constant(pt, &k16)
@@ -865,6 +1196,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
         if let Some(k8) = k.bytes8
             && ct.len().is_multiple_of(8)
         {
+            if !budget.consume(ct.len()) {
+                return None;
+            }
             let mut buf = ct.to_vec();
             if let Ok(pt) = DesEcbDec::new(&k8.into()).decrypt_padded::<Pkcs7>(&mut buf)
                 && !is_key_echo_or_constant(pt, &k8)
@@ -883,6 +1217,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
             && ct.len() >= 8
             && let Some(k16) = k.bytes16
         {
+            if !budget.consume(ct.len()) {
+                return None;
+            }
             let x1: Vec<u8> = ct
                 .iter()
                 .enumerate()
@@ -895,6 +1232,9 @@ fn try_decrypt_ciphertext(ct: &[u8], keys: &[DerivedKey], try_xor: bool) -> Opti
                     strong_marker: true,
                     plaintext: x1,
                 });
+            }
+            if !budget.consume(ct.len()) {
+                return None;
             }
             let x0: Vec<u8> = ct
                 .iter()
@@ -1037,27 +1377,105 @@ fn is_normal_json_or_multipart(txn: &HttpTransaction, body: &[u8]) -> bool {
     })
 }
 
-fn is_likely_benign_form_or_compressed_json(req_lossy: &str, dec_bytes: Option<&[u8]>) -> bool {
-    let low = req_lossy.to_ascii_lowercase();
-    const FORM_MARKERS: &[&str] = &[
-        "password=",
-        "username=",
-        "pwd=",
-        "redirect_to=",
-        "wp-submit=",
-        "csrf",
-        "email=",
-    ];
-    if req_lossy.contains('&')
-        && req_lossy.contains('=')
-        && FORM_MARKERS.iter().any(|m| low.contains(m))
-    {
+fn contains_script_features(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    [
+        "<?php",
+        "<%@",
+        "<script",
+        "eval(",
+        "assert(",
+        "base64_decode",
+        "shell_exec",
+        "passthru(",
+        "system(",
+        "exec(",
+        "$_post",
+        "$_get",
+        "runtime.getruntime",
+        "processbuilder",
+        "request.getparameter",
+        "cmd.exe",
+        "/bin/sh",
+        "/bin/bash",
+        "javascript:",
+    ]
+    .iter()
+    .any(|marker| low.contains(marker))
+}
+
+fn field_is_high_entropy_long(value: &str) -> bool {
+    if value.len() < 64 {
+        return false;
+    }
+    if shannon_entropy(value.as_bytes()) >= 4.5 {
         return true;
+    }
+    let decoded = url_decode_bytes(value.as_bytes());
+    decoded.len() >= 64 && shannon_entropy(&decoded) >= 4.5
+}
+
+fn is_likely_benign_form_or_compressed_json(
+    txn: &HttpTransaction,
+    req_lossy: &str,
+    dec_bytes: Option<&[u8]>,
+) -> bool {
+    if req_lossy.is_empty() {
+        return false;
+    }
+    let ct = txn.req_content_type.to_ascii_lowercase();
+    if ct.contains("application/x-www-form-urlencoded") {
+        if contains_script_features(req_lossy) {
+            return false;
+        }
+        let mut pair_count = 0usize;
+        for pair in req_lossy.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if key.is_empty() {
+                return false;
+            }
+            if contains_script_features(key) || contains_script_features(value) {
+                return false;
+            }
+            if field_is_high_entropy_long(key) || field_is_high_entropy_long(value) {
+                return false;
+            }
+            pair_count += 1;
+        }
+        if pair_count == 0 {
+            return false;
+        }
+        return true;
+    }
+    if ct.contains("multipart/form-data") {
+        if contains_script_features(req_lossy) {
+            return false;
+        }
+        let mut saw_boundary = false;
+        for line in req_lossy.lines() {
+            let trimmed = line.trim().trim_end_matches('\r');
+            if trimmed.starts_with("--") {
+                saw_boundary = true;
+                continue;
+            }
+            if trimmed.contains(": ") && trimmed.len() < 256 {
+                continue;
+            }
+            if field_is_high_entropy_long(trimmed) {
+                return false;
+            }
+        }
+        return saw_boundary;
     }
     if let Some(b) = dec_bytes {
         let trimmed = String::from_utf8_lossy(b);
         let t = trimmed.trim_start();
-        if t.starts_with('{') || t.starts_with('[') {
+        if (t.starts_with('{') || t.starts_with('[')) && !contains_script_features(t) {
             return true;
         }
     }
@@ -1069,6 +1487,102 @@ fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+fn content_type_is_winrm(ct: &str) -> bool {
+    (ct.contains("multipart/encrypted")
+        && [
+            "http-spnego-session-encrypted",
+            "http-kerberos-session-encrypted",
+            "http-credssp-session-encrypted",
+        ]
+        .iter()
+        .any(|marker| ct.contains(marker)))
+        || ct.contains("application/soap+xml")
+}
+
+fn has_strict_winrm_soap_namespaces(body: &[u8]) -> bool {
+    let end = body.len().min(16 * 1024);
+    let text = String::from_utf8_lossy(&body[..end]).to_ascii_lowercase();
+    text.contains("http://schemas.xmlsoap.org/soap/envelope/")
+        && text.contains("http://schemas.dmtf.org/wbem/wsman")
+}
+
+fn has_standard_encrypted_boundary(body: &[u8]) -> bool {
+    let Some(start) = body.iter().position(|b| !b.is_ascii_whitespace()) else {
+        return false;
+    };
+    let trimmed = &body[start..];
+    trimmed.starts_with(b"--Encrypted Boundary\r\n")
+        || trimmed.starts_with(b"--Encrypted Boundary\n")
+        || trimmed.starts_with(b"--Encrypted Boundary\r")
+}
+
+/// Standard WinRM `/wsman` envelope traffic: suppress only the heuristic
+/// `CustomHighEntropy` fallback while keeping all known webshell detectors active.
+///
+/// Suppression requires a genuine server-side response signal (WinRM response
+/// headers/status, strict SOAP/WinRM namespaces, or a matching encrypted
+/// multipart response) so a client cannot bypass detection with forged path,
+/// headers, or an `<?xml`/boundary request prefix alone.
+fn is_standard_winrm_wsman(txn: &HttpTransaction) -> bool {
+    let path = txn
+        .path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(txn.path.as_str())
+        .to_ascii_lowercase();
+    if path != "/wsman" {
+        return false;
+    }
+
+    let req_ct = txn.req_content_type.to_ascii_lowercase();
+    if !content_type_is_winrm(&req_ct) {
+        return false;
+    }
+
+    let ua_is_winrm = header_val(&txn.req_headers, "User-Agent").is_some_and(|ua| {
+        let ua = ua.to_ascii_lowercase();
+        ua.contains("microsoft winrm") || ua.contains("windows remote management")
+    });
+    let auth_is_winrm = header_val(&txn.req_headers, "Authorization").is_some_and(|auth| {
+        let auth = auth.trim_start().to_ascii_lowercase();
+        ["negotiate ", "kerberos ", "credssp ", "ntlm "]
+            .iter()
+            .any(|prefix| auth.starts_with(prefix))
+    });
+    let host_is_winrm = {
+        let host = header_val(&txn.req_headers, "Host")
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or(txn.host.as_str())
+            .to_ascii_lowercase();
+        host.ends_with(":5985") || host.ends_with(":5986")
+    };
+    if !(ua_is_winrm || auth_is_winrm || host_is_winrm) {
+        return false;
+    }
+
+    let server_is_httpapi = header_val(&txn.resp_headers, "Server")
+        .is_some_and(|server| server.to_ascii_lowercase().contains("microsoft-httpapi"));
+    let resp_ct = txn.content_type.to_ascii_lowercase();
+    let resp_ct_is_winrm = content_type_is_winrm(&resp_ct);
+    let www_auth_is_winrm =
+        header_val(&txn.resp_headers, "WWW-Authenticate").is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            ["negotiate", "kerberos", "credssp"]
+                .iter()
+                .any(|marker| value.contains(marker))
+        });
+    let resp_soap_namespaces = has_strict_winrm_soap_namespaces(&txn.resp_body);
+    let resp_encrypted_boundary =
+        has_standard_encrypted_boundary(&txn.resp_body) && resp_ct.contains("multipart/encrypted");
+
+    server_is_httpapi
+        || resp_ct_is_winrm
+        || www_auth_is_winrm
+        || resp_soap_namespaces
+        || resp_encrypted_boundary
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,6 +1624,7 @@ pub fn analyze_webshells_with_extra_keys(
     cancel: Option<&AtomicBool>,
 ) -> Vec<WebshellFinding> {
     let keys = build_candidate_keys_with_extra(key_cfg, extra_keys);
+    let decrypt_budget = DecryptBudget::for_capture();
     let mut path_post_counts: HashMap<(&str, &str), usize> = HashMap::new();
     for t in txns {
         if t.method.eq_ignore_ascii_case("POST") {
@@ -1130,6 +1645,7 @@ pub fn analyze_webshells_with_extra_keys(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
+        decrypt_budget.start_txn();
         if !txn.method.eq_ignore_ascii_case("POST") && !txn.method.eq_ignore_ascii_case("PUT") {
             continue;
         }
@@ -1207,6 +1723,7 @@ pub fn analyze_webshells_with_extra_keys(
             resp,
             &keys,
             key_cfg.try_xor_fallback,
+            &decrypt_budget,
             req_entropy,
             resp_entropy,
             truncated,
@@ -1231,6 +1748,7 @@ pub fn analyze_webshells_with_extra_keys(
             resp,
             &keys,
             key_cfg.try_xor_fallback,
+            &decrypt_budget,
             req_entropy,
             resp_entropy,
             truncated,
@@ -1251,7 +1769,8 @@ pub fn analyze_webshells_with_extra_keys(
         // 5. Modified / High-Entropy unknown Webshell (strictly guarded against JSON/multipart/media/login FPs)
         let path_low = txn.path.to_ascii_lowercase();
         if !is_normal_json_or_multipart(txn, req)
-            && !is_likely_benign_form_or_compressed_json(&req_lossy, None)
+            && !is_likely_benign_form_or_compressed_json(txn, &req_lossy, None)
+            && !is_standard_winrm_wsman(txn)
             && (has_script_extension(&txn.path) || post_count >= 2)
             && (req_entropy >= 5.0
                 || (req_entropy >= 4.4
@@ -1262,7 +1781,11 @@ pub fn analyze_webshells_with_extra_keys(
             && !path_low.contains("/media/upload")
         {
             let auto_req = auto_decode(req, &crate::decode::DecodeLimits::default());
-            if is_likely_benign_form_or_compressed_json(&req_lossy, Some(&auto_req.final_bytes)) {
+            if is_likely_benign_form_or_compressed_json(
+                txn,
+                &req_lossy,
+                Some(&auto_req.final_bytes),
+            ) {
                 continue;
             }
             // Skip raw gzip/zlib-compressed payloads that decoded cleanly without script markers.
@@ -1725,6 +2248,7 @@ fn detect_godzilla(
     resp: &[u8],
     keys: &[DerivedKey],
     try_xor: bool,
+    budget: &DecryptBudget,
     req_entropy: f32,
     resp_entropy: f32,
     truncated: bool,
@@ -1753,7 +2277,7 @@ fn detect_godzilla(
     let mut dec_resp = None;
 
     if let Some(ref ct) = resp_ct
-        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor)
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget)
     {
         matched_cipher = hit.cipher.to_string();
         matched_key = Some(hit.key_label);
@@ -1762,7 +2286,7 @@ fn detect_godzilla(
         indicators.push(format!("响应使用 {matched_cipher} 成功解密"));
     }
     if let Some(ref ct) = req_ct
-        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor)
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget)
     {
         let c = hit.cipher;
         if matched_key.is_none() {
@@ -1842,6 +2366,7 @@ fn detect_behinder(
     resp: &[u8],
     keys: &[DerivedKey],
     try_xor: bool,
+    budget: &DecryptBudget,
     req_entropy: f32,
     resp_entropy: f32,
     truncated: bool,
@@ -1856,17 +2381,17 @@ fn detect_behinder(
     // Fast path: raw Base64 ciphertext successfully decrypts with Behinder AES/SM4/DES/XOR key.
     let mut dec_req_hit = req_ct
         .as_deref()
-        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor));
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget));
     let mut dec_resp_hit = resp_ct
         .as_deref()
-        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor));
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget));
 
     // Behinder v2 raw binary octet-stream ciphertext (without Base64)
     if dec_req_hit.is_none() && is_v2_like && !req.is_empty() {
-        dec_req_hit = try_decrypt_ciphertext(req, keys, try_xor);
+        dec_req_hit = try_decrypt_ciphertext(req, keys, try_xor, budget);
     }
     if dec_resp_hit.is_none() && is_v2_like && !resp.is_empty() {
-        dec_resp_hit = try_decrypt_ciphertext(resp, keys, try_xor);
+        dec_resp_hit = try_decrypt_ciphertext(resp, keys, try_xor, budget);
     }
 
     if dec_req_hit.is_none() && dec_resp_hit.is_none() && !is_v2_like {
@@ -2192,17 +2717,20 @@ pub fn analyze_proxy_tunnels_cancellable(
     }
 
     // 2. Raw TCP tunnels (SOCKS4 / SOCKS5 / FRP JSON control)
-    for (ord, stream) in index.streams.iter().enumerate().take(MAX_TUNNEL_STREAMS) {
+    let tcp_tunnel_streams = index
+        .streams
+        .iter()
+        .filter(|stream| {
+            stream.proto == TransportProto::Tcp
+                && stream.bytes_a2b.saturating_add(stream.bytes_b2a) >= 4
+        })
+        .take(MAX_TUNNEL_STREAMS);
+    for (ord, stream) in tcp_tunnel_streams.enumerate() {
         if out.len() >= MAX_TUNNEL_FINDINGS {
             break;
         }
         if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return out;
-        }
-        if stream.proto != TransportProto::Tcp
-            || stream.bytes_a2b.saturating_add(stream.bytes_b2a) < 4
-        {
-            continue;
         }
         let Ok(payload) = index.follow_stream(stream.id, 4096) else {
             continue;
@@ -2956,6 +3484,318 @@ mod tests {
     }
 
     #[test]
+    fn wsman_client_only_headers_still_detect_custom_high_entropy() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut body = Vec::with_capacity(640);
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        assert!(shannon_entropy(&body) >= 5.0);
+
+        let mut txns = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(100 + i, "/wsman", &body, b"");
+            t.host = "10.0.0.5:5985".to_string();
+            t.req_content_type =
+                "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                    .to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5985".to_string()));
+            t.req_headers.push((
+                "User-Agent".to_string(),
+                "Microsoft WinRM Client".to_string(),
+            ));
+            txns.push(t);
+        }
+        let findings = analyze_webshells(&txns, &WebshellKeyConfig::default());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "client-only forged WinRM headers must still detect CustomHighEntropy: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn suppresses_custom_high_entropy_for_real_winrm_response() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut body = Vec::with_capacity(640);
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        assert!(shannon_entropy(&body) >= 5.0);
+
+        let mut txns = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(150 + i, "/wsman", &body, b"");
+            t.host = "10.0.0.5:5986".to_string();
+            t.req_content_type =
+                "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                    .to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5986".to_string()));
+            t.resp_headers
+                .push(("Server".to_string(), "Microsoft-HTTPAPI/2.0".to_string()));
+            txns.push(t);
+        }
+        let findings = analyze_webshells(&txns, &WebshellKeyConfig::default());
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.family != WebshellFamily::CustomHighEntropy),
+            "real WinRM response must suppress CustomHighEntropy: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn suppresses_custom_high_entropy_for_winrm_encrypted_boundary_body() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut body = b"--Encrypted Boundary\r\n".to_vec();
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        assert!(shannon_entropy(&body) >= 5.0);
+
+        let mut txns = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(170 + i, "/wsman", &body, b"");
+            t.host = "10.0.0.5:5985".to_string();
+            t.req_content_type =
+                "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                    .to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5985".to_string()));
+            // Matching server-side WinRM multipart/encrypted response is required.
+            t.content_type =
+                "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                    .to_string();
+            txns.push(t);
+        }
+        let findings = analyze_webshells(&txns, &WebshellKeyConfig::default());
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.family != WebshellFamily::CustomHighEntropy),
+            "WinRM encrypted boundary with matching response must suppress CustomHighEntropy: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn wsman_xml_prefix_and_client_only_encrypted_boundary_do_not_suppress() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = Vec::with_capacity(640);
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            random.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        let mut xml_body = b"<?xml version=\"1.0\"?><s:Envelope>".to_vec();
+        xml_body.extend_from_slice(&random);
+        assert!(shannon_entropy(&xml_body) >= 5.0);
+
+        let mut xml_txns = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(400 + i, "/wsman", &xml_body, b"");
+            t.host = "10.0.0.5:5985".to_string();
+            t.req_content_type = "application/soap+xml; charset=utf-8".to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5985".to_string()));
+            t.req_headers.push((
+                "User-Agent".to_string(),
+                "Microsoft WinRM Client".to_string(),
+            ));
+            xml_txns.push(t);
+        }
+        let xml_findings = analyze_webshells(&xml_txns, &WebshellKeyConfig::default());
+        assert!(
+            xml_findings
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "forged <?xml request prefix without server response signal must not suppress: {xml_findings:?}"
+        );
+
+        // Strict SOAP/WinRM namespaces in a server response are a valid suppression signal.
+        let mut soap_body = b"<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\"><s:Body/></s:Envelope>".to_vec();
+        soap_body.extend_from_slice(&random);
+        let mut soap_txns = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(410 + i, "/wsman", &random, &soap_body);
+            t.host = "10.0.0.5:5986".to_string();
+            t.req_content_type = "application/soap+xml; charset=utf-8".to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5986".to_string()));
+            soap_txns.push(t);
+        }
+        let soap_findings = analyze_webshells(&soap_txns, &WebshellKeyConfig::default());
+        assert!(
+            soap_findings
+                .iter()
+                .all(|f| f.family != WebshellFamily::CustomHighEntropy),
+            "strict SOAP/WinRM response namespaces must suppress: {soap_findings:?}"
+        );
+    }
+
+    #[test]
+    fn wsman_suppression_rejects_path_and_header_bypasses() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut body = Vec::with_capacity(640);
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            body.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        assert!(shannon_entropy(&body) >= 5.0);
+        let winrm_ct =
+            "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\"";
+
+        let mut slash_path = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(301 + i, "/wsman/shell.php", &body, b"");
+            t.host = "10.0.0.5:5985".to_string();
+            t.req_content_type = winrm_ct.to_string();
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5985".to_string()));
+            slash_path.push(t);
+        }
+        let f_slash = analyze_webshells(&slash_path, &WebshellKeyConfig::default());
+        assert!(
+            f_slash
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "/wsman/shell.php must not be suppressed: {f_slash:?}"
+        );
+
+        let mut forged_host = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(311 + i, "/wsman", &body, b"");
+            t.req_content_type = "application/x-www-form-urlencoded".to_string();
+            t.req_headers
+                .push(("Host".to_string(), "x:5985".to_string()));
+            forged_host.push(t);
+        }
+        let f_host = analyze_webshells(&forged_host, &WebshellKeyConfig::default());
+        assert!(
+            f_host
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "forged Host :5985 without WinRM Content-Type must not suppress: {f_host:?}"
+        );
+
+        let mut forged_ua = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(321 + i, "/wsman", &body, b"");
+            t.host = "10.0.0.5".to_string();
+            t.req_content_type = winrm_ct.to_string();
+            t.req_headers
+                .push(("User-Agent".to_string(), "WinRM".to_string()));
+            forged_ua.push(t);
+        }
+        let f_ua = analyze_webshells(&forged_ua, &WebshellKeyConfig::default());
+        assert!(
+            f_ua.iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "forged User-Agent WinRM must not suppress: {f_ua:?}"
+        );
+
+        let mut forged_all_headers = Vec::new();
+        for i in 0..3 {
+            let mut t = mk_post(331 + i, "/wsman", &body, b"");
+            t.host = "10.0.0.5:5985".to_string();
+            t.req_content_type = winrm_ct.to_string();
+            t.req_headers.push((
+                "User-Agent".to_string(),
+                "Microsoft WinRM Client".to_string(),
+            ));
+            t.req_headers
+                .push(("Authorization".to_string(), "Negotiate abc".to_string()));
+            t.req_headers
+                .push(("Host".to_string(), "10.0.0.5:5985".to_string()));
+            forged_all_headers.push(t);
+        }
+        let f_all = analyze_webshells(&forged_all_headers, &WebshellKeyConfig::default());
+        assert!(
+            f_all
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "request-only WinRM spoof without response/structure signal must not suppress: {f_all:?}"
+        );
+    }
+
+    #[test]
+    fn detects_known_webshells_disguised_on_wsman_path() {
+        let action = base64::engine::general_purpose::STANDARD.encode("system('whoami');");
+        let chop_req = format!("a=@eval\x01(base64_decode($_POST[action]));&action={action}");
+        let mut chop = mk_post(201, "/wsman", chop_req.as_bytes(), b"->|/root|<-");
+        chop.host = "10.0.0.5:5985".to_string();
+        chop.req_content_type =
+            "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                .to_string();
+
+        let mut antsword = mk_post(
+            202,
+            "/wsman",
+            b"pwd=%40ini_set(%22display_errors%22%2C%20%220%22)%3B%40set_time_limit(0)%3B",
+            b"",
+        );
+        antsword.host = "10.0.0.5:5985".to_string();
+        antsword.req_content_type =
+            "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                .to_string();
+
+        let behinder_key = *b"e45e329feb5d925b";
+        let ct = pad_encrypt_ecb_aes(
+            &behinder_key,
+            b"assert|eval(base64_decode('ZWNobyAxOw=='));",
+        );
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&ct);
+        let mut behinder = mk_post(203, "/wsman", b64.as_bytes(), b"");
+        behinder.host = "10.0.0.5:5985".to_string();
+        behinder.req_content_type =
+            "multipart/encrypted; protocol=\"application/HTTP-SPNEGO-session-encrypted\""
+                .to_string();
+
+        let findings =
+            analyze_webshells(&[chop, antsword, behinder], &WebshellKeyConfig::default());
+        assert!(
+            findings.iter().any(|f| f.family == WebshellFamily::Chopper),
+            "Chopper on /wsman must still be detected: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.family == WebshellFamily::AntSword),
+            "AntSword on /wsman must still be detected: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.family == WebshellFamily::Behinder),
+            "Behinder on /wsman must still be detected: {findings:?}"
+        );
+    }
+
+    #[test]
     fn key_file_validation_dedup_caps_and_artifact_candidate_extraction() {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -3106,6 +3946,243 @@ mod tests {
                 .contains("synthetic_ok")
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypt_budget_caps_attempts_and_bytes() {
+        let key = *b"e45e329feb5d925b";
+        let ct = pad_encrypt_ecb_aes(&key, b"assert|echo('budget');");
+        let right = DerivedKey {
+            label: "right".to_string(),
+            bytes16: Some(key),
+            bytes8: None,
+        };
+        let wrong = DerivedKey {
+            label: "wrong".to_string(),
+            bytes16: Some([0x11; 16]),
+            bytes8: None,
+        };
+
+        let zero_attempts = DecryptBudget::new(0, MAX_DECRYPT_CIPHERTEXT_BYTES);
+        assert!(
+            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &zero_attempts)
+                .is_none()
+        );
+
+        let too_few_bytes = DecryptBudget::new(16, ct.len() - 1);
+        assert!(
+            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &too_few_bytes)
+                .is_none()
+        );
+
+        let enough = DecryptBudget::new(1, ct.len());
+        assert!(
+            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &enough)
+                .is_some_and(|hit| hit.cipher == "AES-128-ECB")
+        );
+
+        // Wrong key consumes its AES attempts before the right key can be tried.
+        let cut_before_right = DecryptBudget::new(2, ct.len() * 8);
+        assert!(
+            try_decrypt_ciphertext(
+                &ct,
+                &[wrong.clone(), right.clone()],
+                false,
+                &cut_before_right
+            )
+            .is_none()
+        );
+        let reaches_right = DecryptBudget::new(5, ct.len() * 8);
+        assert!(try_decrypt_ciphertext(&ct, &[wrong, right], false, &reaches_right).is_some());
+    }
+
+    #[test]
+    fn csrf_form_suffix_cannot_bypass_custom_high_entropy() {
+        let alphabet =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~!$^*()[]{}:%";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = Vec::with_capacity(640);
+        for _ in 0..640 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            random.push(alphabet[(state as usize) % alphabet.len()]);
+        }
+        let mut forged = random.clone();
+        forged.extend_from_slice(b"&csrf=1");
+        let mut forged_txn = mk_post(500, "/shell.php", &forged, b"");
+        forged_txn.req_content_type = "application/x-www-form-urlencoded".to_string();
+        let findings = analyze_webshells(&[forged_txn], &WebshellKeyConfig::default());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.family == WebshellFamily::CustomHighEntropy),
+            "`&csrf=1` suffix must not suppress high-entropy webshell: {findings:?}"
+        );
+
+        // A genuinely benign short login form remains exempt.
+        let benign_form = mk_post(
+            501,
+            "/portal.php",
+            b"username=alice&password=hunter2&csrf=1",
+            b"ok",
+        );
+        let benign = analyze_webshells(&[benign_form], &WebshellKeyConfig::default());
+        assert!(
+            benign
+                .iter()
+                .all(|f| f.family != WebshellFamily::CustomHighEntropy),
+            "short benign form must stay exempt: {benign:?}"
+        );
+    }
+
+    #[test]
+    fn raw_tcp_tunnel_scan_filters_non_tcp_before_take_cap() {
+        fn push_ipv4_udp(pcap: &mut Vec<u8>, ts: u32, src: [u8; 4], dst: [u8; 4], sport: u16) {
+            let total_len = 20u16 + 8 + 1;
+            let mut pkt = Vec::with_capacity(total_len as usize);
+            pkt.extend_from_slice(&[0x45, 0x00]);
+            pkt.extend_from_slice(&total_len.to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 64, 17, 0x00, 0x00]);
+            pkt.extend_from_slice(&src);
+            pkt.extend_from_slice(&dst);
+            pkt.extend_from_slice(&sport.to_be_bytes());
+            pkt.extend_from_slice(&53u16.to_be_bytes());
+            pkt.extend_from_slice(&(8u16 + 1).to_be_bytes());
+            pkt.extend_from_slice(&0u16.to_be_bytes());
+            pkt.push(b'x');
+            pcap.extend_from_slice(&ts.to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&pkt);
+        }
+        fn push_ipv4_tcp(
+            pcap: &mut Vec<u8>,
+            ts: u32,
+            src: [u8; 4],
+            dst: [u8; 4],
+            sport: u16,
+            dport: u16,
+            payload: &[u8],
+        ) {
+            let total_len = (20 + 20 + payload.len()) as u16;
+            let mut pkt = Vec::with_capacity(total_len as usize);
+            pkt.extend_from_slice(&[0x45, 0x00]);
+            pkt.extend_from_slice(&total_len.to_be_bytes());
+            pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 64, 6, 0x00, 0x00]);
+            pkt.extend_from_slice(&src);
+            pkt.extend_from_slice(&dst);
+            pkt.extend_from_slice(&sport.to_be_bytes());
+            pkt.extend_from_slice(&dport.to_be_bytes());
+            pkt.extend_from_slice(&1u32.to_be_bytes());
+            pkt.extend_from_slice(&0u32.to_be_bytes());
+            pkt.extend_from_slice(&[0x50, 0x18, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00]);
+            pkt.extend_from_slice(payload);
+            pcap.extend_from_slice(&ts.to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&pkt);
+        }
+
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&101u32.to_le_bytes()); // LINKTYPE_RAW
+        let udp_count = MAX_TUNNEL_STREAMS + 7;
+        for i in 0..udp_count {
+            let src = [10, 1, ((i >> 8) & 0xFF) as u8, (i & 0xFF) as u8];
+            push_ipv4_udp(&mut pcap, 1 + i as u32, src, [10, 2, 0, 1], 30000);
+        }
+        push_ipv4_tcp(
+            &mut pcap,
+            9000,
+            [10, 0, 0, 1],
+            [10, 0, 0, 2],
+            50000,
+            1080,
+            b"\x05\x02\x00\x02",
+        );
+        push_ipv4_tcp(
+            &mut pcap,
+            9001,
+            [10, 0, 0, 2],
+            [10, 0, 0, 1],
+            1080,
+            50000,
+            b"\x05\x00",
+        );
+
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "fw_ws_tunnel_cap_{}_{seq}.pcap",
+            std::process::id()
+        ));
+        std::fs::write(&path, &pcap).unwrap();
+        let index = index_capture(&path, &ReassemblyConfig::default(), |_| {}).unwrap();
+        let found = analyze_proxy_tunnels(&index, &[]);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            found.iter().any(|t| t.kind == TunnelKind::Socks5),
+            "TCP SOCKS5 after >MAX_TUNNEL_STREAMS non-TCP flows must be detected: {found:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn key_file_windows_identity_and_reparse_checks() {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fw_ws_winid_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, b"key_a\n").unwrap();
+        std::fs::write(&b, b"key_b\n").unwrap();
+
+        validate_key_file_ancestors(&a).expect("normal ancestors");
+        let id_a = key_file_win::file_id_from_path_no_reparse(&a).expect("pre id a");
+        let file_a = std::fs::File::open(&a).unwrap();
+        let open_a = key_file_win::file_id_from_handle(&file_a).expect("open id a");
+        assert!(
+            key_file_win::verify_same_regular_file(id_a, open_a, &a).is_ok(),
+            "same regular file id must verify"
+        );
+        let id_b = key_file_win::file_id_from_path_no_reparse(&b).expect("pre id b");
+        assert!(
+            key_file_win::verify_same_regular_file(id_a, id_b, &a).is_err(),
+            "different file id must be rejected"
+        );
+        let reparse = key_file_win::WinFileId {
+            attributes: id_a.attributes | key_file_win::FILE_ATTRIBUTE_REPARSE_POINT,
+            ..id_a
+        };
+        assert!(
+            key_file_win::verify_same_regular_file(reparse, open_a, &a).is_err(),
+            "reparse attribute must be rejected"
+        );
+        assert!(
+            key_file_win::verify_same_regular_file(
+                id_a,
+                key_file_win::WinFileId {
+                    attributes: open_a.attributes | key_file_win::FILE_ATTRIBUTE_REPARSE_POINT,
+                    ..open_a
+                },
+                &a
+            )
+            .is_err(),
+            "open reparse attribute must be rejected"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

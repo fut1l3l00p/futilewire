@@ -15,10 +15,61 @@ pub struct Ipv4FragmentInfo {
     pub payload_len: usize,
 }
 
+/// Decoded SocketCAN / CAN-FD frame metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanFrameInfo {
+    pub can_id: u32,
+    pub is_extended: bool,
+    pub is_rtr: bool,
+    pub is_err: bool,
+    pub is_fd: bool,
+    pub fd_brs: bool,
+    pub fd_esi: bool,
+    pub dlc: u8,
+    pub data: Vec<u8>,
+}
+
+/// Parse a libpcap `LINKTYPE_CAN_SOCKETCAN` (227) frame per the SocketCAN ABI.
+pub fn parse_socketcan_frame(bytes: &[u8]) -> Option<CanFrameInfo> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let raw_id = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let is_extended = (raw_id & 0x8000_0000) != 0;
+    let is_rtr = (raw_id & 0x4000_0000) != 0;
+    let is_err = (raw_id & 0x2000_0000) != 0;
+    let can_id = if is_extended {
+        raw_id & 0x1FFF_FFFF
+    } else {
+        raw_id & 0x07FF
+    };
+    let dlc = bytes[4];
+    let fd_flags = bytes[5];
+    let is_fd = (fd_flags & 0x04) != 0 || dlc > 8 || bytes.len() > 16;
+    let fd_brs = is_fd && (fd_flags & 0x01) != 0;
+    let fd_esi = is_fd && (fd_flags & 0x02) != 0;
+    let max_len = if is_fd { 64usize } else { 8usize };
+    let available = bytes.len().saturating_sub(8);
+    let data_len = (dlc as usize).min(max_len).min(available);
+    let data = bytes[8..8 + data_len].to_vec();
+    Some(CanFrameInfo {
+        can_id,
+        is_extended,
+        is_rtr,
+        is_err,
+        is_fd,
+        fd_brs,
+        fd_esi,
+        dlc,
+        data,
+    })
+}
+
 /// Unified parsed view shared by the indexer, detail view, and filter engine.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedPacket {
     pub proto_flags: u16,
+    pub can: Option<CanFrameInfo>,
     pub src_ip: Option<IpAddr>,
     pub dst_ip: Option<IpAddr>,
     pub transport: Option<TransportProto>,
@@ -136,8 +187,9 @@ pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
         linktype::RAW_IP => parse_raw_ip(&mut out, bytes),
         linktype::IPV4 => parse_ipv4(&mut out, bytes, 0),
         linktype::IPV6 => parse_ipv6(&mut out, bytes, 0),
-        113 => parse_linux_sll(&mut out, bytes),
-        276 => parse_linux_sll2(&mut out, bytes),
+        linktype::LINUX_SLL => parse_linux_sll(&mut out, bytes),
+        linktype::LINUX_SLL2 => parse_linux_sll2(&mut out, bytes),
+        linktype::CAN_SOCKETCAN => parse_can_socketcan(&mut out, bytes),
         linktype::IEEE802_11 => {
             out.proto_flags |= proto::WIRELESS_80211;
             parse_ieee80211(&mut out, bytes, false);
@@ -223,11 +275,7 @@ fn dispatch_ethertype(out: &mut ParsedPacket, ethertype: u16, bytes: &[u8], base
         0x86dd => parse_ipv6(out, bytes, base),
         0x0806 => parse_arp(out, bytes, base),
         _ => {
-            if bytes.first().is_some_and(|b| matches!(b >> 4, 4 | 6)) {
-                parse_raw_ip_at(out, bytes, base);
-            } else {
-                out.summary = format!("EtherType 0x{ethertype:04x}");
-            }
+            out.summary = format!("EtherType 0x{ethertype:04x}");
         }
     }
 }
@@ -271,6 +319,10 @@ fn parse_linux_sll(out: &mut ParsedPacket, bytes: &[u8]) {
     field(&mut fields, "sll.halen", be16(bytes, 4).unwrap_or(0));
     field(&mut fields, "sll.protocol", format!("0x{protocol:04x}"));
     push_layer(out, "Linux cooked SLL", fields);
+    if matches!(protocol, 0x000c | 0x000d) {
+        parse_can_socketcan(out, &bytes[16..]);
+        return;
+    }
     dispatch_ethertype(out, protocol, &bytes[16..], 16);
 }
 
@@ -288,7 +340,65 @@ fn parse_linux_sll2(out: &mut ParsedPacket, bytes: &[u8]) {
     field(&mut fields, "sll2.pkttype", bytes[10]);
     field(&mut fields, "sll2.halen", bytes[11]);
     push_layer(out, "Linux cooked SLL2", fields);
+    if matches!(protocol, 0x000c | 0x000d) {
+        parse_can_socketcan(out, &bytes[20..]);
+        return;
+    }
     dispatch_ethertype(out, protocol, &bytes[20..], 20);
+}
+
+fn can_data_hex(data: &[u8]) -> String {
+    let mut s = String::with_capacity(data.len().saturating_mul(3));
+    for (i, b) in data.iter().enumerate() {
+        if i > 0 {
+            s.push(' ');
+        }
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn parse_can_socketcan(out: &mut ParsedPacket, bytes: &[u8]) {
+    let Some(info) = parse_socketcan_frame(bytes) else {
+        out.proto_flags |= proto::TRUNCATED;
+        out.summary = "Truncated SocketCAN frame".to_string();
+        return;
+    };
+    let mut fields = Vec::new();
+    field(&mut fields, "can.id", format!("0x{:X}", info.can_id));
+    field(&mut fields, "can.extended", info.is_extended);
+    field(&mut fields, "can.rtr", info.is_rtr);
+    field(&mut fields, "can.err", info.is_err);
+    field(&mut fields, "can.fd", info.is_fd);
+    if info.is_fd {
+        field(&mut fields, "can.fd_brs", info.fd_brs);
+        field(&mut fields, "can.fd_esi", info.fd_esi);
+    }
+    field(&mut fields, "can.len", info.dlc);
+    field(&mut fields, "can.data", can_data_hex(&info.data));
+    let layer_name = if info.is_fd { "CAN-FD" } else { "SocketCAN" };
+    push_layer(out, layer_name, fields);
+
+    let mut summary = if info.is_fd {
+        format!("CAN-FD 0x{:X}", info.can_id)
+    } else {
+        format!("CAN 0x{:X}", info.can_id)
+    };
+    if info.is_extended {
+        summary.push_str(" (EXT)");
+    }
+    if info.is_rtr {
+        summary.push_str(" (RTR)");
+    }
+    if info.is_err {
+        summary.push_str(" (ERR)");
+    }
+    summary.push_str(&format!(" [{}]", info.data.len()));
+    for b in &info.data {
+        summary.push_str(&format!(" {b:02x}"));
+    }
+    out.summary = summary;
+    out.can = Some(info);
 }
 
 fn parse_raw_ip(out: &mut ParsedPacket, bytes: &[u8]) {
@@ -1107,15 +1217,21 @@ fn parse_udp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, ip_ver
     out.src_port = Some(src_port);
     out.dst_port = Some(dst_port);
 
-    let end = if udp_len >= 8 {
+    let malformed_len = udp_len < 8;
+    let end = if !malformed_len {
         if udp_len > payload.len() {
             out.proto_flags |= proto::TRUNCATED;
         }
         payload.len().min(udp_len)
     } else {
-        payload.len()
+        out.proto_flags |= proto::MALFORMED;
+        8
     };
-    let payload_len = end.saturating_sub(8);
+    let payload_len = if malformed_len {
+        0
+    } else {
+        end.saturating_sub(8)
+    };
     out.l4_payload_offset = payload_base + 8;
     out.l4_payload_len = payload_len;
 
@@ -1127,7 +1243,7 @@ fn parse_udp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, ip_ver
     push_layer(out, "UDP", fields);
 
     out.summary = format!("UDP {src_port} -> {dst_port} Len={payload_len}");
-    if payload_len > 0 {
+    if !malformed_len && payload_len > 0 {
         detect_application(out, &payload[8..end], src_port, dst_port, false, ip_version);
     }
 }
@@ -1276,6 +1392,7 @@ pub fn parse_dns_qname(message: &[u8]) -> Option<(String, u16)> {
     let mut labels: Vec<String> = Vec::new();
     let mut jumps = 0usize;
     let mut steps = 0usize;
+    let mut wire_len = 0usize;
     let mut after_pointer: Option<usize> = None;
     loop {
         steps += 1;
@@ -1287,6 +1404,10 @@ pub fn parse_dns_qname(message: &[u8]) -> Option<(String, u16)> {
         }
         let len = message[pos];
         if len == 0 {
+            wire_len = wire_len.saturating_add(1);
+            if wire_len > 255 {
+                return None;
+            }
             pos += 1;
             break;
         }
@@ -1311,6 +1432,10 @@ pub fn parse_dns_qname(message: &[u8]) -> Option<(String, u16)> {
                     return None;
                 }
                 let raw = &message[pos + 1..pos + 1 + l];
+                wire_len = wire_len.saturating_add(l + 1);
+                if wire_len > 255 {
+                    return None;
+                }
                 let mut label = String::new();
                 for &b in raw {
                     if b.is_ascii_graphic() && b != b'.' {
@@ -1320,10 +1445,6 @@ pub fn parse_dns_qname(message: &[u8]) -> Option<(String, u16)> {
                     }
                 }
                 labels.push(label);
-                let total: usize = labels.iter().map(|s| s.len() + 1).sum();
-                if total > 255 {
-                    return None;
-                }
                 pos += 1 + l;
             }
             _ => return None,
@@ -1712,6 +1833,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_ethertype_does_not_sniff_raw_ip_by_first_nibble() {
+        let mut frame = vec![
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x12, 0x34,
+        ];
+        frame.extend_from_slice(&[
+            0x45, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 6, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
+        ]);
+        let parsed = parse_packet(&frame, 1);
+        assert_eq!(parsed.proto_flags & proto::IPV4, 0);
+        assert_eq!(parsed.src_ip, None);
+        assert!(parsed.summary.contains("EtherType 0x1234"));
+    }
+
+    #[test]
+    fn udp_length_below_header_marks_malformed_and_skips_app_detection() {
+        let dns = dns_query_bytes_for_test("example.com");
+        let total_len = 20 + 8 + dns.len();
+        let mut pkt = vec![0x45, 0x00];
+        pkt.extend_from_slice(&(total_len as u16).to_be_bytes());
+        pkt.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0]);
+        pkt.extend_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+        pkt.extend_from_slice(&53000u16.to_be_bytes());
+        pkt.extend_from_slice(&53u16.to_be_bytes());
+        pkt.extend_from_slice(&4u16.to_be_bytes());
+        pkt.extend_from_slice(&[0, 0]);
+        pkt.extend_from_slice(&dns);
+        let parsed = parse_packet(&pkt, linktype::IPV4);
+        assert_ne!(parsed.proto_flags & proto::UDP, 0);
+        assert_ne!(parsed.proto_flags & proto::MALFORMED, 0);
+        assert_eq!(parsed.l4_payload_len, 0);
+        assert_eq!(parsed.proto_flags & proto::DNS, 0);
+        assert_eq!(parsed.dns_qname, None);
+    }
+
+    fn dns_query_bytes_for_test(name: &str) -> Vec<u8> {
+        let mut msg = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for label in name.split('.') {
+            msg.push(label.len() as u8);
+            msg.extend_from_slice(label.as_bytes());
+        }
+        msg.push(0);
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg.extend_from_slice(&1u16.to_be_bytes());
+        msg
+    }
+
+    #[test]
+    fn dns_qname_wire_length_is_independent_of_escaped_display_length() {
+        let mut msg = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        // 4 labels * (40 raw bytes + 1 length byte) + root = 165 wire bytes,
+        // while escaped display text is far longer than 255 bytes.
+        for _ in 0..4 {
+            msg.push(40);
+            msg.extend_from_slice(&[0x01u8; 40]);
+        }
+        msg.push(0);
+        msg.extend_from_slice(&[0, 1, 0, 1]);
+        let (name, qtype) = parse_dns_qname(&msg).expect("wire length <= 255 must parse");
+        assert_eq!(qtype, 1);
+        assert!(name.contains("\\x01"));
+
+        // 4 labels * (63 raw bytes + 1) + root = 257 wire bytes > 255.
+        let mut too_long = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for _ in 0..4 {
+            too_long.push(63);
+            too_long.extend_from_slice(&[b'a'; 63]);
+        }
+        too_long.push(0);
+        too_long.extend_from_slice(&[0, 1, 0, 1]);
+        assert_eq!(parse_dns_qname(&too_long), None);
+    }
+
+    #[test]
     fn parses_dns_qname_and_compression_loop_guard() {
         // header (12) + qname "example.com" + qtype A + qclass IN
         let mut msg = vec![
@@ -1847,5 +2047,115 @@ mod tests {
         assert!(!escaped.contains('\x07'));
         assert!(!escaped.contains('\n'));
         assert!(escaped.contains("\\x1b"));
+    }
+
+    fn classic_can_frame(can_id: u32, data: &[u8]) -> Vec<u8> {
+        let mut f = Vec::with_capacity(8 + data.len());
+        f.extend_from_slice(&can_id.to_be_bytes());
+        f.push(data.len() as u8);
+        f.extend_from_slice(&[0, 0, 0]);
+        f.extend_from_slice(data);
+        f
+    }
+
+    #[test]
+    fn parses_socketcan_classic_fd_and_sll_wrapped_frames() {
+        let classic = classic_can_frame(0x123, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let info = parse_socketcan_frame(&classic).unwrap();
+        assert_eq!(info.can_id, 0x123);
+        assert!(!info.is_extended && !info.is_fd && !info.is_rtr && !info.is_err);
+        assert_eq!(info.data, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+
+        let parsed = parse_packet(&classic, linktype::CAN_SOCKETCAN);
+        assert_eq!(parsed.proto_flags & proto::MALFORMED, 0);
+        assert_eq!(parsed.summary, "CAN 0x123 [8] 01 02 03 04 05 06 07 08");
+        let can = parsed.can.as_ref().unwrap();
+        assert_eq!(can.can_id, 0x123);
+        assert!(parsed.layers.iter().any(|l| l.name == "SocketCAN"
+            && l.fields.iter().any(|(k, v)| k == "can.id" && v == "0x123")));
+
+        // Extended 29-bit CAN-FD frame with BRS flag and 16 data bytes.
+        let raw_id = 0x8000_0000u32 | 0x18FE_F100;
+        let mut fd = Vec::with_capacity(8 + 16);
+        fd.extend_from_slice(&raw_id.to_be_bytes());
+        fd.push(16);
+        fd.extend_from_slice(&[0x05, 0, 0]); // FD+FDF (0x04) + BRS (0x01)
+        for i in 0..16u8 {
+            fd.push(i);
+        }
+        let parsed_fd = parse_packet(&fd, linktype::CAN_SOCKETCAN);
+        let info_fd = parsed_fd.can.as_ref().unwrap();
+        assert_eq!(info_fd.can_id, 0x18FE_F100);
+        assert!(info_fd.is_extended && info_fd.is_fd && info_fd.fd_brs && !info_fd.fd_esi);
+        assert_eq!(info_fd.dlc, 16);
+        assert_eq!(info_fd.data.len(), 16);
+        assert!(
+            parsed_fd
+                .summary
+                .starts_with("CAN-FD 0x18FEF100 (EXT) [16] 00 01")
+        );
+        assert!(parsed_fd.layers.iter().any(|l| l.name == "CAN-FD"));
+
+        // Truncated header must not panic and must not be labeled unsupported.
+        let truncated = parse_packet(&[0u8; 4], linktype::CAN_SOCKETCAN);
+        assert_ne!(truncated.proto_flags & proto::TRUNCATED, 0);
+        assert!(truncated.can.is_none());
+
+        // Linux SLL (113) with protocol 0x000C wraps a SocketCAN payload.
+        let mut sll = vec![0u8; 16];
+        sll[14] = 0x00;
+        sll[15] = 0x0c;
+        sll.extend_from_slice(&classic);
+        let parsed_sll = parse_packet(&sll, linktype::LINUX_SLL);
+        assert_eq!(parsed_sll.can.as_ref().map(|c| c.can_id), Some(0x123));
+        assert!(parsed_sll.summary.starts_with("CAN 0x123"));
+    }
+
+    #[test]
+    fn indexes_synthetic_socketcan_pcap() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut pcap = Vec::new();
+        pcap.extend_from_slice(&0xa1b2_c3d4u32.to_le_bytes());
+        pcap.extend_from_slice(&2u16.to_le_bytes());
+        pcap.extend_from_slice(&4u16.to_le_bytes());
+        pcap.extend_from_slice(&0i32.to_le_bytes());
+        pcap.extend_from_slice(&0u32.to_le_bytes());
+        pcap.extend_from_slice(&65535u32.to_le_bytes());
+        pcap.extend_from_slice(&(linktype::CAN_SOCKETCAN as u32).to_le_bytes());
+        let classic = classic_can_frame(0x123, &[1, 2, 3, 4]);
+        let fd = {
+            let raw_id = 0x8000_0000u32 | 0x18FE_F100;
+            let mut f = Vec::new();
+            f.extend_from_slice(&raw_id.to_be_bytes());
+            f.push(12);
+            f.extend_from_slice(&[0x04, 0, 0]);
+            f.extend_from_slice(&[0u8; 12]);
+            f
+        };
+        for (i, pkt) in [classic, fd].iter().enumerate() {
+            pcap.extend_from_slice(&(i as u32).to_le_bytes());
+            pcap.extend_from_slice(&0u32.to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+            pcap.extend_from_slice(pkt);
+        }
+        let path = std::env::temp_dir().join(format!(
+            "fw_proto_can_{}_{}.pcap",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, &pcap).unwrap();
+        let idx =
+            crate::reader::index_capture(&path, &crate::model::ReassemblyConfig::default(), |_| {})
+                .unwrap();
+        assert_eq!(idx.packets.len(), 2);
+        assert!(idx.stats.has_can);
+        assert_eq!(idx.stats.unsupported_linktype_count, 0);
+        assert_eq!(idx.packet_protocol_label(0), "CAN");
+        assert_eq!(idx.packet_protocol_label(1), "CAN");
+        let detail = idx.read_packet_detail(1).unwrap();
+        assert!(detail.layers.iter().any(|l| l.name == "CAN-FD"));
+        let _ = std::fs::remove_file(&path);
     }
 }

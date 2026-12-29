@@ -48,6 +48,12 @@ pub const DEFAULT_TRIAGE_TIMEOUT_SECS: u64 = 60;
 pub const MAX_TRIAGE_TIMEOUT_SECS: u64 = 600;
 /// Maximum highlight strings retained per triaged file entry.
 const MAX_TRIAGE_HIGHLIGHTS: usize = 8;
+/// Hard maximum directory entries visited during one triage traversal.
+const MAX_TRIAGE_TRAVERSAL_ENTRIES: usize = 100_000;
+/// Hard maximum directories visited during one triage traversal.
+const MAX_TRIAGE_TRAVERSAL_DIRS: usize = 4_096;
+/// Hard maximum pending directory stack length during one triage traversal.
+const MAX_TRIAGE_TRAVERSAL_STACK: usize = 4_096;
 
 static TRIAGE_TMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -113,17 +119,22 @@ pub struct TriageDirReport {
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        if (meta.file_attributes() & 0x0400) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn dns_risk_component(nx_cnt: usize, flux_cnt: usize, dga_cnt: usize, doh_cnt: usize) -> u32 {
+    (nx_cnt as u32)
+        .saturating_add((flux_cnt as u32).saturating_mul(8))
+        .saturating_add((dga_cnt as u32).saturating_mul(5))
+        .saturating_add((doh_cnt as u32).saturating_mul(3))
 }
 
 fn risk_level_label(score: u8) -> &'static str {
@@ -210,18 +221,51 @@ struct CandidateCollection {
     truncated: bool,
 }
 
+#[derive(Clone, Copy)]
+struct TriageTraversalLimits {
+    max_entries: usize,
+    max_dirs: usize,
+    max_stack: usize,
+}
+
+const TRIAGE_TRAVERSAL_LIMITS: TriageTraversalLimits = TriageTraversalLimits {
+    max_entries: MAX_TRIAGE_TRAVERSAL_ENTRIES,
+    max_dirs: MAX_TRIAGE_TRAVERSAL_DIRS,
+    max_stack: MAX_TRIAGE_TRAVERSAL_STACK,
+};
+
 fn collect_candidates(
     root: &Path,
     opts: &TriageDirOptions,
     max_files: usize,
+) -> Result<CandidateCollection, CoreError> {
+    collect_candidates_with_limits(root, opts, max_files, TRIAGE_TRAVERSAL_LIMITS)
+}
+
+fn collect_candidates_with_limits(
+    root: &Path,
+    opts: &TriageDirOptions,
+    max_files: usize,
+    limits: TriageTraversalLimits,
 ) -> Result<CandidateCollection, CoreError> {
     let mut candidates = Vec::new();
     let mut skipped_symlinks = 0usize;
     let mut skipped_errors = Vec::new();
     let mut truncated = false;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited_entries = 0usize;
+    let mut visited_dirs = 0usize;
+    let mut limit_warning: Option<(String, PathBuf)> = None;
 
-    while let Some((dir, depth)) = stack.pop() {
+    'traverse: while let Some((dir, depth)) = stack.pop() {
+        if visited_dirs >= limits.max_dirs {
+            limit_warning = Some((
+                format!("遍历截断：已访问目录数达到上限 {}", limits.max_dirs),
+                dir,
+            ));
+            break;
+        }
+        visited_dirs = visited_dirs.saturating_add(1);
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) => {
@@ -232,10 +276,20 @@ fn collect_candidates(
                 continue;
             }
         };
-        let mut entries: Vec<PathBuf> = read_dir.flatten().map(|e| e.path()).collect();
-        entries.sort();
-
-        for path in entries {
+        // Stream directory entries instead of collecting an unbounded Vec.
+        for entry_res in read_dir {
+            if visited_entries >= limits.max_entries {
+                limit_warning = Some((
+                    format!("遍历截断：已访问条目数达到上限 {}", limits.max_entries),
+                    dir.clone(),
+                ));
+                break 'traverse;
+            }
+            visited_entries = visited_entries.saturating_add(1);
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 continue;
             };
@@ -246,6 +300,13 @@ fn collect_candidates(
             if meta.file_type().is_dir() {
                 if opts.recursive {
                     if depth < MAX_TRIAGE_DIR_DEPTH {
+                        if stack.len() >= limits.max_stack {
+                            limit_warning = Some((
+                                format!("遍历截断：待遍历目录栈长度达到上限 {}", limits.max_stack),
+                                path,
+                            ));
+                            break 'traverse;
+                        }
                         stack.push((path, depth + 1));
                     } else {
                         truncated = true;
@@ -271,6 +332,13 @@ fn collect_candidates(
             let rel = sanitize_relative_path(root, &path);
             candidates.push((path, rel, meta.len()));
         }
+    }
+    if let Some((reason, dir)) = limit_warning {
+        truncated = true;
+        skipped_errors.push(TriageDirError {
+            relative_path: sanitize_relative_path(root, &dir),
+            reason: sanitize_terminal_inline(&reason),
+        });
     }
     Ok(CandidateCollection {
         candidates,
@@ -413,11 +481,7 @@ fn triage_single_file(
         .saturating_add((arp_cnt as u32).saturating_mul(10))
         .saturating_add((redir_cnt as u32).saturating_mul(6));
     score = score.saturating_add(lan_s.min(25));
-    let dns_s = (nx_cnt as u32)
-        .saturating_add(flux_cnt as u32)
-        .saturating_mul(8)
-        .saturating_add((dga_cnt as u32).saturating_mul(5))
-        .saturating_add((doh_cnt as u32).saturating_mul(3));
+    let dns_s = dns_risk_component(nx_cnt, flux_cnt, dga_cnt, doh_cnt);
     score = score.saturating_add(dns_s.min(20));
     score = score.saturating_add(ioc_score);
 
@@ -642,11 +706,32 @@ pub fn render_triage_dir_text(report: &TriageDirReport) -> String {
     out
 }
 
+fn escape_markdown_inline(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '`' | '|' | '<' | '>' | '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{{{:04X}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Render a Chinese Markdown summary table for [`TriageDirReport`].
 pub fn render_triage_dir_markdown(report: &TriageDirReport) -> String {
     let mut out = String::new();
     out.push_str("# futilewire 批量目录分诊报告\n\n");
-    out.push_str(&format!("- 目录：`{}`\n", report.scanned_dir_name));
+    out.push_str(&format!(
+        "- 目录：{}\n",
+        escape_markdown_inline(&report.scanned_dir_name)
+    ));
     out.push_str(&format!(
         "- 递归：{}\n- 已分析：{} 个\n- 跳过符号链接：{} 个\n- 跳过错误：{} 个\n- 截断：{}\n",
         if report.recursive { "是" } else { "否" },
@@ -662,17 +747,21 @@ pub fn render_triage_dir_markdown(report: &TriageDirReport) -> String {
     out.push_str("| 排名 | 风险分 | 等级 | 相对路径 | 包数 | 告警数 | 重点线索 |\n");
     out.push_str("|---:|---:|---|---|---:|---:|---|\n");
     for (idx, e) in report.entries.iter().enumerate() {
-        let rel = e.relative_path.replace('|', "\\|");
+        let rel = escape_markdown_inline(&e.relative_path);
         let hl = if e.highlights.is_empty() {
             "—".to_string()
         } else {
-            e.highlights.join("；").replace('|', "\\|")
+            e.highlights
+                .iter()
+                .map(|h| escape_markdown_inline(h))
+                .collect::<Vec<_>>()
+                .join("；")
         };
         out.push_str(&format!(
-            "| {} | {} | {} | `{}` | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
             idx + 1,
             e.risk_score,
-            e.risk_level,
+            escape_markdown_inline(&e.risk_level),
             rel,
             e.packet_count,
             e.total_alerts,
@@ -682,7 +771,11 @@ pub fn render_triage_dir_markdown(report: &TriageDirReport) -> String {
     if !report.skipped_errors.is_empty() {
         out.push_str("\n## 跳过/错误文件\n\n");
         for err in &report.skipped_errors {
-            out.push_str(&format!("- `{}`：{}\n", err.relative_path, err.reason));
+            out.push_str(&format!(
+                "- {}：{}\n",
+                escape_markdown_inline(&err.relative_path),
+                escape_markdown_inline(&err.reason)
+            ));
         }
     }
     out
@@ -966,5 +1059,140 @@ mod tests {
             "exceeding MAX_TRIAGE_DIR_DEPTH must set truncated = true"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn traversal_limits_stream_and_record_truncation_warning() {
+        let dir = mk_tmp("limits");
+        for i in 0..4 {
+            std::fs::write(dir.join(format!("f{i}.pcap")), b"x").unwrap();
+        }
+        let sub = dir.join("sub");
+        let sub2 = dir.join("sub2");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&sub2).unwrap();
+        for i in 0..3 {
+            std::fs::write(sub.join(format!("n{i}.pcap")), b"x").unwrap();
+        }
+        let opts = TriageDirOptions {
+            recursive: true,
+            max_files: 100,
+            timeout_per_file_secs: 15,
+        };
+
+        // Entry count limit: warning recorded and collection stops safely.
+        let col = collect_candidates_with_limits(
+            &dir,
+            &opts,
+            100,
+            TriageTraversalLimits {
+                max_entries: 2,
+                max_dirs: 100,
+                max_stack: 100,
+            },
+        )
+        .unwrap();
+        assert!(col.truncated);
+        assert_eq!(col.skipped_errors.len(), 1);
+        assert!(
+            col.skipped_errors[0].reason.contains("条目数"),
+            "reason={}",
+            col.skipped_errors[0].reason
+        );
+        assert!(col.candidates.len() <= 2);
+
+        // Directory count limit.
+        let col = collect_candidates_with_limits(
+            &dir,
+            &opts,
+            100,
+            TriageTraversalLimits {
+                max_entries: 1_000,
+                max_dirs: 1,
+                max_stack: 100,
+            },
+        )
+        .unwrap();
+        assert!(col.truncated);
+        assert_eq!(col.skipped_errors.len(), 1);
+        assert!(
+            col.skipped_errors[0].reason.contains("目录数"),
+            "reason={}",
+            col.skipped_errors[0].reason
+        );
+
+        // Pending directory stack length limit.
+        let col = collect_candidates_with_limits(
+            &dir,
+            &opts,
+            100,
+            TriageTraversalLimits {
+                max_entries: 1_000,
+                max_dirs: 100,
+                max_stack: 1,
+            },
+        )
+        .unwrap();
+        assert!(col.truncated);
+        assert_eq!(col.skipped_errors.len(), 1);
+        assert!(
+            col.skipped_errors[0].reason.contains("栈长度"),
+            "reason={}",
+            col.skipped_errors[0].reason
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dns_risk_score_does_not_multiply_nxdomain_by_eight() {
+        assert_eq!(dns_risk_component(3, 0, 0, 0), 3);
+        assert_eq!(dns_risk_component(0, 1, 0, 0), 8);
+        assert_eq!(dns_risk_component(1, 1, 0, 0), 9);
+        assert_eq!(dns_risk_component(0, 0, 1, 0), 5);
+        assert_eq!(dns_risk_component(0, 0, 0, 1), 3);
+    }
+
+    #[test]
+    fn markdown_report_escapes_meta_and_control_chars() {
+        let report = TriageDirReport {
+            scanned_dir_name: "dir`|<>[]\u{0007}name".to_string(),
+            entries: vec![TriageDirEntry {
+                relative_path: "a`b|c<d>e[f]\u{0001}.pcap".to_string(),
+                format: "Pcap".to_string(),
+                file_size: 1,
+                packet_count: 1,
+                stream_count: 0,
+                risk_score: 0,
+                risk_level: "正常".to_string(),
+                total_alerts: 0,
+                web_alerts: 0,
+                webshell_alerts: 0,
+                tunnel_alerts: 0,
+                auth_lateral_alerts: 0,
+                lan_alerts: 0,
+                dns_alerts: 0,
+                ioc_matches: 0,
+                highlights: vec!["h|`<x>".to_string()],
+            }],
+            skipped_errors: vec![TriageDirError {
+                relative_path: "`bad|<>[]`".to_string(),
+                reason: "err `|< >` \u{0002}".to_string(),
+            }],
+            ..Default::default()
+        };
+        let md = render_triage_dir_markdown(&report);
+        assert!(md.contains("dir\\`\\|\\<\\>\\[\\]\\u{0007}name"), "md={md}");
+        assert!(
+            md.contains("a\\`b\\|c\\<d\\>e\\[f\\]\\u{0001}.pcap"),
+            "md={md}"
+        );
+        assert!(md.contains("h\\|\\`\\<x\\>"), "md={md}");
+        assert!(md.contains("\\`bad\\|\\<\\>\\[\\]\\`"), "md={md}");
+        assert!(md.contains("\\u{0002}"), "md={md}");
+        assert!(!md.contains('\u{0001}'));
+        assert!(!md.contains('\u{0002}'));
+        assert!(!md.contains('\u{0007}'));
+        assert!(md.chars().all(|c| !c.is_control() || c == '\n'));
     }
 }

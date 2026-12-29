@@ -1848,7 +1848,7 @@ checksum = "e6d5a32815ae3f33302d95fdcb2ce17862f8c65363dcfd29360480ba1001fc9c"
 
 [[package]]
 name = "futilewire-cli"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "aes",
  "clap",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "futilewire-core"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -1890,7 +1890,7 @@ dependencies = [
 
 [[package]]
 name = "futilewire-gui"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "crossbeam-channel",
  "eframe",
@@ -1906,10 +1906,9 @@ dependencies = [
 
 [[package]]
 name = "futilewire-tshark"
-version = "0.3.5"
+version = "0.4.0"
 dependencies = [
  "serde",
- "serde_json",
 ]
 
 [[package]]
