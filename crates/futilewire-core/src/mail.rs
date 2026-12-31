@@ -136,6 +136,23 @@ fn push_note_once(notes: &mut Vec<String>, msg: &str) {
     }
 }
 
+/// Charge `bytes` against the 16 MiB per-capture mail budget.
+/// Returns `false` when the charge would exceed the budget (budget is clamped to the cap).
+fn charge_mail_budget(budget: &mut usize, bytes: usize) -> bool {
+    let remaining = MAX_MAIL_TOTAL_BYTES.saturating_sub(*budget);
+    if bytes > remaining {
+        *budget = MAX_MAIL_TOTAL_BYTES;
+        false
+    } else {
+        *budget = billing_add(*budget, bytes);
+        true
+    }
+}
+
+fn billing_add(a: usize, b: usize) -> usize {
+    a.saturating_add(b).min(MAX_MAIL_TOTAL_BYTES)
+}
+
 /// RFC 5321/POP3 dot-unstuffing: leading `..` on a line becomes a single `.`.
 fn dot_unstuff(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
@@ -156,36 +173,26 @@ fn dot_unstuff(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Find the end-of-multiline marker `\r\n.\r\n` or `\n.\n`, returning `(body_end, after_marker)`.
-fn find_dot_terminator(buf: &[u8]) -> Option<(usize, usize)> {
-    if buf.starts_with(b".\r\n") {
-        return Some((0, 3));
-    }
-    if buf.starts_with(b".\n") {
-        return Some((0, 2));
-    }
+/// Collect all `\r\n.\r\n`, `\n.\n`, and `\r\n.\n` terminator offsets in one
+/// linear pass, returning absolute `(body_end_abs, after_abs)` pairs.
+fn collect_dot_terminators(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < buf.len() {
-        if buf[i] == b'\n' {
-            let line_end = if i > 0 && buf[i - 1] == b'\r' {
-                i - 1
-            } else {
-                i
-            };
-            let rest = &buf[i + 1..];
-            if rest.starts_with(b".\r\n") {
-                return Some((line_end, i + 4));
-            }
-            if rest.starts_with(b".\n") {
-                return Some((line_end, i + 3));
-            }
-            if rest == b"." {
-                return Some((line_end, buf.len()));
-            }
+        if buf[i] == b'\r' && i + 4 < buf.len() && &buf[i..i + 5] == b"\r\n.\r\n" {
+            out.push((i, i + 5));
+        } else if buf[i] == b'\r' && i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n.\n" {
+            out.push((i, i + 4));
+        } else if buf[i] == b'\n'
+            && (i == 0 || buf[i - 1] != b'\r')
+            && i + 2 < buf.len()
+            && &buf[i..i + 3] == b"\n.\n"
+        {
+            out.push((i, i + 3));
         }
         i += 1;
     }
-    None
+    out
 }
 
 /// ASCII case-insensitive subslice search.
@@ -562,6 +569,8 @@ fn extract_smtp_messages(c2s: &[u8], s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut truncated = false;
     let mut accepted_used = 0usize;
     let mut pos = 0usize;
+    let dot_terms = collect_dot_terminators(c2s);
+    let mut dot_idx = 0usize;
     while pos < c2s.len() && out.len() < MAX_MAIL_MESSAGES && accepted_used < accepted_354_budget {
         let line_end = c2s[pos..]
             .iter()
@@ -577,10 +586,14 @@ fn extract_smtp_messages(c2s: &[u8], s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
 
         // Never retain or inspect AUTH lines or following base64 credentials.
         if trimmed.eq_ignore_ascii_case(b"DATA") && pos < c2s.len() {
+            while dot_idx < dot_terms.len() && dot_terms[dot_idx].0 < pos {
+                dot_idx += 1;
+            }
             let rest = &c2s[pos..];
-            if let Some((body_end, after)) = find_dot_terminator(rest) {
-                let hit_cap = body_end > MAX_MAIL_SINGLE_BYTES;
-                let take = body_end.min(MAX_MAIL_SINGLE_BYTES);
+            if let Some(&(body_end_abs, after_abs)) = dot_terms.get(dot_idx) {
+                let body_len = body_end_abs.saturating_sub(pos);
+                let hit_cap = body_len > MAX_MAIL_SINGLE_BYTES;
+                let take = body_len.min(MAX_MAIL_SINGLE_BYTES);
                 let candidate = &rest[..take];
                 if is_valid_mail_candidate(candidate) {
                     if hit_cap {
@@ -588,14 +601,21 @@ fn extract_smtp_messages(c2s: &[u8], s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
                     }
                     out.push(dot_unstuff(candidate));
                     accepted_used += 1;
-                    pos += after;
+                    pos = after_abs.min(c2s.len());
+                } else if hit_cap {
+                    truncated = true;
                 }
+                // A rejected candidate (e.g. a rejected DATA body) must not skip past
+                // after_abs, so keep scanning from the next line. The monotonic dot_idx
+                // cursor keeps the whole pass strictly O(N).
             } else {
                 let take = rest.len().min(MAX_MAIL_SINGLE_BYTES);
                 let candidate = &rest[..take];
                 if is_valid_mail_candidate(candidate) {
                     truncated = true;
                     out.push(dot_unstuff(candidate));
+                } else if rest.len() > take {
+                    truncated = true;
                 }
                 break;
             }
@@ -614,6 +634,8 @@ fn extract_pop3_messages(c2s: &[u8], s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
     let mut pos = 0usize;
+    let dot_terms = collect_dot_terminators(s2c);
+    let mut dot_idx = 0usize;
     while pos < s2c.len() && out.len() < MAX_MAIL_MESSAGES.min(retr_top_budget) {
         let line_end = s2c[pos..]
             .iter()
@@ -627,24 +649,34 @@ fn extract_pop3_messages(c2s: &[u8], s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
         if line.len() < 3 || !line[..3].eq_ignore_ascii_case(b"+OK") {
             continue;
         }
+        while dot_idx < dot_terms.len() && dot_terms[dot_idx].0 < pos {
+            dot_idx += 1;
+        }
         let rest = &s2c[pos..];
-        let Some((body_end, after)) = find_dot_terminator(rest) else {
+        let Some(&(body_end_abs, after_abs)) = dot_terms.get(dot_idx) else {
             let candidate = &rest[..rest.len().min(MAX_MAIL_SINGLE_BYTES)];
             if is_valid_mail_candidate(candidate) {
                 truncated = true;
                 out.push(dot_unstuff(candidate));
+            } else if rest.len() > MAX_MAIL_SINGLE_BYTES {
+                truncated = true;
             }
             break;
         };
-        let hit_cap = body_end > MAX_MAIL_SINGLE_BYTES;
-        let candidate = &rest[..body_end.min(MAX_MAIL_SINGLE_BYTES)];
+        let body_len = body_end_abs.saturating_sub(pos);
+        let hit_cap = body_len > MAX_MAIL_SINGLE_BYTES;
+        let candidate = &rest[..body_len.min(MAX_MAIL_SINGLE_BYTES)];
         if is_valid_mail_candidate(candidate) {
             if hit_cap {
                 truncated = true;
             }
             out.push(dot_unstuff(candidate));
-            pos += after;
+            pos = after_abs.min(s2c.len());
+        } else if hit_cap {
+            truncated = true;
         }
+        // A rejected multiline response (e.g. a POP3 greeting) must not skip past
+        // after_abs, so keep scanning from the next line with the monotonic O(1) cursor.
     }
     (out, truncated)
 }
@@ -763,24 +795,54 @@ fn extract_imap_messages(s2c: &[u8]) -> (Vec<Vec<u8>>, bool) {
 }
 
 fn looks_like_rfc5322_message(bytes: &[u8]) -> bool {
-    let head_len = bytes.len().min(2048);
-    let head = String::from_utf8_lossy(&bytes[..head_len]).to_ascii_lowercase();
-    (head.contains("\nfrom:") || head.starts_with("from:"))
-        || (head.contains("\nsubject:") || head.starts_with("subject:"))
-        || (head.contains("\nreceived:") || head.starts_with("received:"))
-        || (head.contains("\nmime-version:") || head.starts_with("mime-version:"))
+    let scan_end = bytes.len().min(MAX_MAIL_HEADER_BYTES);
+    let scan = &bytes[..scan_end];
+    for raw_line in scan.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            // Blank line terminates the RFC 5322 header block.
+            break;
+        }
+        if line[0] == b' ' || line[0] == b'\t' {
+            // Folded continuation line carries no field name.
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = &line[..colon];
+        if !is_rfc5322_field_name(name) {
+            continue;
+        }
+        if name.eq_ignore_ascii_case(b"from")
+            || name.eq_ignore_ascii_case(b"subject")
+            || name.eq_ignore_ascii_case(b"received")
+            || name.eq_ignore_ascii_case(b"mime-version")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn split_headers_and_body(raw: &[u8]) -> (&[u8], &[u8]) {
     let scan_end = raw.len().min(MAX_MAIL_HEADER_BYTES);
     let scan = &raw[..scan_end];
-    if let Some(p) = find_subslice(scan, b"\r\n\r\n") {
-        (&raw[..p], &raw[(p + 4).min(raw.len())..])
-    } else if let Some(p) = find_subslice(scan, b"\n\n") {
-        (&raw[..p], &raw[(p + 2).min(raw.len())..])
-    } else {
-        (scan, &[])
-    }
+    let crlf = find_subslice(scan, b"\r\n\r\n").map(|p| (p, 4));
+    let lf = find_subslice(scan, b"\n\n").map(|p| (p, 2));
+    let (p, sep) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return (scan, &[]),
+    };
+    (&raw[..p], &raw[(p + sep).min(raw.len())..])
 }
 
 fn parse_rfc5322_headers(hdr_bytes: &[u8]) -> Vec<(String, String)> {
@@ -851,32 +913,42 @@ fn decode_with_charset(bytes: &[u8], charset: &str) -> String {
 }
 
 /// Decode RFC 2047 encoded-words (`=?charset?B|Q?...?=`) safely with bounded output.
-pub fn decode_rfc2047(input: &str) -> String {
+///
+/// Returns `(decoded, truncated)`. If the 64-iteration cap is reached, any remaining
+/// undecoded input is appended verbatim and `truncated` is set instead of silently dropping it.
+fn decode_rfc2047_checked(input: &str) -> (String, bool) {
+    const MAX_RFC2047_ITERATIONS: usize = 64;
+    const MAX_RFC2047_OUTPUT_BYTES: usize = 4096;
     let mut out = String::new();
     let mut rest = input;
     let mut iterations = 0usize;
-    while iterations < 64 {
+    let mut truncated = false;
+    while iterations < MAX_RFC2047_ITERATIONS {
         iterations += 1;
         let Some(start) = rest.find("=?") else {
             out.push_str(rest);
+            rest = "";
             break;
         };
         out.push_str(&rest[..start]);
         let after_start = &rest[start + 2..];
         let Some(q1) = after_start.find('?') else {
             out.push_str(&rest[start..]);
+            rest = "";
             break;
         };
         let charset = &after_start[..q1];
         let after_q1 = &after_start[q1 + 1..];
         let Some(q2) = after_q1.find('?') else {
             out.push_str(&rest[start..]);
+            rest = "";
             break;
         };
         let encoding = &after_q1[..q2];
         let after_q2 = &after_q1[q2 + 1..];
         let Some(end) = after_q2.find("?=") else {
             out.push_str(&rest[start..]);
+            rest = "";
             break;
         };
         let payload = &after_q2[..end];
@@ -900,11 +972,26 @@ pub fn decode_rfc2047(input: &str) -> String {
                 rest = trimmed;
             }
         }
-        if out.len() >= 4096 {
+        if out.len() >= MAX_RFC2047_OUTPUT_BYTES {
+            truncated = true;
+            rest = "";
             break;
         }
     }
-    truncate_utf8_bytes(&out, 4096)
+    if !rest.is_empty() {
+        // Iteration cap reached: preserve the remaining original text verbatim and mark truncation.
+        truncated = true;
+        out.push_str(rest);
+    }
+    (
+        truncate_utf8_bytes(&out, MAX_RFC2047_OUTPUT_BYTES),
+        truncated,
+    )
+}
+
+/// Decode RFC 2047 encoded-words (`=?charset?B|Q?...?=`) safely with bounded output.
+pub fn decode_rfc2047(input: &str) -> String {
+    decode_rfc2047_checked(input).0
 }
 
 fn decode_quoted_printable(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
@@ -960,7 +1047,10 @@ fn decode_transfer(body: &[u8], cte: &str, max_bytes: usize) -> (Vec<u8>, bool) 
         if rem != 0 {
             cleaned.truncate(cleaned.len() - rem);
         }
-        let mut decoded = B64_STANDARD.decode(&cleaned).unwrap_or(cleaned);
+        let mut decoded = match B64_STANDARD.decode(&cleaned) {
+            Ok(bytes) => bytes,
+            Err(_) => return (Vec::new(), true),
+        };
         let mut trunc = truncated_in;
         if decoded.len() > max_bytes {
             decoded.truncate(max_bytes);
@@ -1025,33 +1115,149 @@ fn unquote_header_value(raw: &str) -> String {
     }
 }
 
-fn header_param(header_val: &str, key: &str) -> Option<String> {
+fn percent_decode_bytes(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).and_then(|&b| (b as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|&b| (b as char).to_digit(16)),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn decode_rfc2231_value(raw: &str, encoded: bool) -> String {
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if !encoded {
+        return unquoted.to_string();
+    }
+    let (charset, payload) = match unquoted.split_once('\'') {
+        Some((cs, rest)) => match rest.split_once('\'') {
+            Some((_lang, tail)) => (cs, tail),
+            None => ("utf-8", unquoted),
+        },
+        None => ("utf-8", unquoted),
+    };
+    let bytes = percent_decode_bytes(payload);
+    if charset.is_empty() {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        decode_with_charset(&bytes, charset)
+    }
+}
+
+fn header_param_parts(parts: &[&str], key: &str) -> Option<String> {
     let key_lower = key.to_ascii_lowercase();
-    for part in split_header_semicolons(header_val).into_iter().skip(1) {
+    let mut plain: Option<String> = None;
+    let mut extended: Option<String> = None;
+    let mut continuations: Vec<(usize, bool, String)> = Vec::new();
+    for part in parts.iter().skip(1) {
         let Some((k, v)) = part.split_once('=') else {
             continue;
         };
-        if k.trim().to_ascii_lowercase() == key_lower {
-            let unquoted = unquote_header_value(v);
-            if !unquoted.is_empty() {
-                return Some(unquoted);
+        let kl = k.trim().to_ascii_lowercase();
+        if kl == key_lower {
+            if plain.is_none() {
+                let unquoted = unquote_header_value(v);
+                if !unquoted.is_empty() {
+                    plain = Some(unquoted);
+                }
+            }
+            continue;
+        }
+        if kl.len() > key_lower.len()
+            && kl.starts_with(&key_lower)
+            && kl.as_bytes()[key_lower.len()] == b'*'
+        {
+            let rest = &kl[key_lower.len() + 1..];
+            if rest.is_empty() {
+                if extended.is_none() {
+                    let decoded = decode_rfc2231_value(v, true);
+                    if !decoded.is_empty() {
+                        extended = Some(decoded);
+                    }
+                }
+            } else {
+                let (num_part, encoded) = match rest.strip_suffix('*') {
+                    Some(n) => (n, true),
+                    None => (rest, false),
+                };
+                if let Ok(idx) = num_part.parse::<usize>() {
+                    continuations.push((idx, encoded, v.trim().to_string()));
+                }
             }
         }
     }
-    None
+    if let Some(ext) = extended {
+        return Some(ext);
+    }
+    if !continuations.is_empty() {
+        continuations.sort_by_key(|(idx, _, _)| *idx);
+        let mut combined_bytes: Vec<u8> = Vec::new();
+        let mut charset = String::from("utf-8");
+        for (pos, (_, encoded, raw)) in continuations.into_iter().enumerate() {
+            let trimmed = raw.trim();
+            let unquoted =
+                if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+                    &trimmed[1..trimmed.len() - 1]
+                } else {
+                    trimmed
+                };
+            let payload = if encoded {
+                let mut piece = unquoted;
+                if pos == 0
+                    && let Some((cs, rest)) = piece.split_once('\'')
+                    && rest.contains('\'')
+                {
+                    if !cs.is_empty() {
+                        charset = cs.to_string();
+                    }
+                    piece = rest.split_once('\'').map(|(_, tail)| tail).unwrap_or(rest);
+                }
+                let decoded = percent_decode_bytes(piece);
+                combined_bytes.extend_from_slice(&decoded);
+                continue;
+            } else {
+                unquoted
+            };
+            combined_bytes.extend_from_slice(payload.as_bytes());
+        }
+        let decoded = if charset.is_empty() {
+            String::from_utf8_lossy(&combined_bytes).into_owned()
+        } else {
+            decode_with_charset(&combined_bytes, &charset)
+        };
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+    plain
 }
 
-fn header_main_value(header_val: &str) -> String {
-    split_header_semicolons(header_val)
-        .first()
-        .copied()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+#[cfg(test)]
+fn header_param(header_val: &str, key: &str) -> Option<String> {
+    let parts = split_header_semicolons(header_val);
+    header_param_parts(&parts, key)
 }
 
-fn parse_mailbox(raw: &str) -> (Option<String>, Option<String>) {
-    let decoded = decode_rfc2047(raw);
+fn parse_mailbox(raw: &str) -> (Option<String>, Option<String>, bool) {
+    let (decoded, truncated) = decode_rfc2047_checked(raw);
     let trimmed = decoded.trim();
     if let Some(lt) = trimmed.rfind('<')
         && let Some(gt_rel) = trimmed[lt + 1..].find('>')
@@ -1061,7 +1267,7 @@ fn parse_mailbox(raw: &str) -> (Option<String>, Option<String>) {
         let disp_opt = (!display.is_empty()).then(|| sanitize_terminal_inline(display));
         let addr_opt = (!addr.is_empty() && addr.contains('@'))
             .then(|| sanitize_terminal_inline(&truncate_utf8_bytes(&addr, 256)));
-        return (disp_opt, addr_opt);
+        return (disp_opt, addr_opt, truncated);
     }
     let clean = trimmed.trim_matches('"').trim();
     if clean.contains('@') && !clean.contains(' ') {
@@ -1069,11 +1275,12 @@ fn parse_mailbox(raw: &str) -> (Option<String>, Option<String>) {
         (
             None,
             Some(sanitize_terminal_inline(&truncate_utf8_bytes(&addr, 256))),
+            truncated,
         )
     } else if !clean.is_empty() {
-        (Some(sanitize_terminal_inline(clean)), None)
+        (Some(sanitize_terminal_inline(clean)), None, truncated)
     } else {
-        (None, None)
+        (None, None, truncated)
     }
 }
 
@@ -1120,13 +1327,32 @@ fn is_tag_boundary(bytes: &[u8], tag_len: usize) -> bool {
 }
 
 fn decode_html_entities(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';').filter(|&p| p <= 12) {
-            let entity = &after[..semi];
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            let ch = input[i..].chars().next().unwrap_or('&');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // Entities are bounded to at most 12 bytes before `;`; scan only that fixed window
+        // so a long run of `&` without `;` stays strictly O(N) instead of O(N^2).
+        let search_end = bytes.len().min(i + 14);
+        let mut semi = None;
+        let mut j = i + 1;
+        while j < search_end {
+            if bytes[j] == b';' {
+                if j - (i + 1) <= 12 {
+                    semi = Some(j);
+                }
+                break;
+            }
+            j += 1;
+        }
+        if let Some(semi) = semi {
+            let entity = &input[i + 1..semi];
             let decoded = match entity {
                 "amp" => Some("&".to_string()),
                 "lt" => Some("<".to_string()),
@@ -1149,14 +1375,13 @@ fn decode_html_entities(input: &str) -> String {
             };
             if let Some(d) = decoded {
                 out.push_str(&d);
-                rest = &after[semi + 1..];
+                i = semi + 1;
                 continue;
             }
         }
         out.push('&');
-        rest = after;
+        i += 1;
     }
-    out.push_str(rest);
     out
 }
 
@@ -1388,9 +1613,15 @@ fn collect_mime_entity(
         .find(|(k, _)| k == "content-type")
         .map(|(_, v)| v.as_str())
         .unwrap_or("text/plain");
-    let ct_main = header_main_value(ct_raw);
-    let charset = header_param(ct_raw, "charset").unwrap_or_else(|| "utf-8".to_string());
-    let boundary = header_param(ct_raw, "boundary");
+    let ct_parts = split_header_semicolons(ct_raw);
+    let ct_main = ct_parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let charset = header_param_parts(&ct_parts, "charset").unwrap_or_else(|| "utf-8".to_string());
+    let boundary = header_param_parts(&ct_parts, "boundary");
 
     if ct_main.starts_with("multipart/")
         && let Some(b) = boundary
@@ -1408,10 +1639,26 @@ fn collect_mime_entity(
         .find(|(k, _)| k == "content-disposition")
         .map(|(_, v)| v.as_str())
         .unwrap_or("");
-    let cd_main = header_main_value(cd_raw);
-    let filename = header_param(cd_raw, "filename")
-        .or_else(|| header_param(ct_raw, "name"))
-        .map(|n| sanitize_terminal_inline(&decode_rfc2047(&n)));
+    let cd_parts = split_header_semicolons(cd_raw);
+    let cd_main = cd_parts
+        .first()
+        .copied()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let filename = header_param_parts(&cd_parts, "filename")
+        .or_else(|| header_param_parts(&ct_parts, "name"))
+        .map(|n| {
+            let (decoded_name, tr) = decode_rfc2047_checked(&n);
+            if tr {
+                ctx.msg.truncated = true;
+            }
+            let clean = sanitize_terminal_inline(&truncate_utf8_bytes(&decoded_name, 1024));
+            if !charge_mail_budget(ctx.total_budget, clean.len()) {
+                ctx.msg.truncated = true;
+            }
+            clean
+        });
 
     let cte = headers
         .iter()
@@ -1425,7 +1672,9 @@ fn collect_mime_entity(
     if trunc {
         ctx.msg.truncated = true;
     }
-    *ctx.total_budget = ctx.total_budget.saturating_add(decoded.len());
+    if !charge_mail_budget(ctx.total_budget, decoded.len()) {
+        ctx.msg.truncated = true;
+    }
 
     let is_attachment =
         cd_main == "attachment" || (filename.is_some() && !ct_main.starts_with("multipart/"));
@@ -1458,13 +1707,22 @@ fn collect_mime_entity(
                 &truncate_utf8_bytes(&text, MAX_MAIL_BODY_PREVIEW_BYTES),
                 true,
             );
-            ctx.msg.text_preview = Some(clean);
+            if charge_mail_budget(ctx.total_budget, clean.len()) {
+                ctx.msg.text_preview = Some(clean);
+            } else {
+                ctx.msg.truncated = true;
+            }
         }
     } else if ct_main.starts_with("text/html") {
         let raw_html = decode_with_charset(&decoded, &charset);
         extract_urls(&raw_html, &mut ctx.msg.urls, ctx.url_seen);
         if ctx.msg.html_preview.is_none() {
-            ctx.msg.html_preview = Some(strip_html_tags(&raw_html));
+            let preview = strip_html_tags(&raw_html);
+            if charge_mail_budget(ctx.total_budget, preview.len()) {
+                ctx.msg.html_preview = Some(preview);
+            } else {
+                ctx.msg.truncated = true;
+            }
         }
     }
 }
@@ -1627,31 +1885,57 @@ fn parse_mail_message(
         ..MailMessage::default()
     };
 
+    let mut headers_exhausted = false;
     for (k, v) in &headers {
+        // Header names/values count against the shared 16 MiB mail byte budget.
+        if !charge_mail_budget(total_budget, k.len().saturating_add(v.len())) {
+            msg.truncated = true;
+            headers_exhausted = true;
+            break;
+        }
         match k.as_str() {
             "from" if msg.from_addr.is_none() && msg.from_display.is_none() => {
-                let (d, a) = parse_mailbox(v);
+                let (d, a, tr) = parse_mailbox(v);
+                if tr {
+                    msg.truncated = true;
+                }
                 msg.from_display = d;
                 msg.from_addr = a;
             }
             "reply-to" if msg.reply_to_addr.is_none() => {
-                msg.reply_to_addr = parse_mailbox(v).1;
+                let (_, a, tr) = parse_mailbox(v);
+                if tr {
+                    msg.truncated = true;
+                }
+                msg.reply_to_addr = a;
             }
             "return-path" if msg.return_path_addr.is_none() => {
-                msg.return_path_addr = parse_mailbox(v).1;
+                let (_, a, tr) = parse_mailbox(v);
+                if tr {
+                    msg.truncated = true;
+                }
+                msg.return_path_addr = a;
             }
             "to" if msg.to_addrs.len() < 16 => {
                 for part in v.split(',') {
                     if msg.to_addrs.len() >= 16 {
                         break;
                     }
-                    if let Some(addr) = parse_mailbox(part).1 {
+                    let (_, addr, tr) = parse_mailbox(part);
+                    if tr {
+                        msg.truncated = true;
+                    }
+                    if let Some(addr) = addr {
                         msg.to_addrs.push(addr);
                     }
                 }
             }
             "subject" if msg.subject.is_empty() => {
-                msg.subject = sanitize_terminal_inline(&decode_rfc2047(v));
+                let (decoded, tr) = decode_rfc2047_checked(v);
+                if tr {
+                    msg.truncated = true;
+                }
+                msg.subject = sanitize_terminal_inline(&truncate_utf8_bytes(&decoded, 4096));
             }
             "date" if msg.date.is_none() => {
                 msg.date = Some(sanitize_terminal_inline(&truncate_utf8_bytes(v, 128)));
@@ -1666,7 +1950,11 @@ fn parse_mail_message(
             _ => {}
         }
     }
-    msg.auth = parse_auth_results(&headers);
+    if headers_exhausted {
+        msg.auth = MailAuthVerdicts::default();
+    } else {
+        msg.auth = parse_auth_results(&headers);
+    }
 
     let mut url_seen = HashSet::new();
     let mut ctx = MimeCollectCtx {
@@ -1700,12 +1988,32 @@ fn is_imap_port(port: u16) -> bool {
 /// Cancellable variant of [`analyze_mail`].
 pub fn analyze_mail_cancellable(index: &CaptureIndex, cancel: Option<&AtomicBool>) -> MailReport {
     let mut report = MailReport::default();
+    let mut file = match index.open_verified_capture_file() {
+        Ok(f) => f,
+        Err(e) => {
+            report.truncated = true;
+            let note = format!(
+                "无法打开原始抓包文件（{}），邮件分析不可用：{e}",
+                index.path.display()
+            );
+            push_note_once(&mut report.notes, &note);
+            return report;
+        }
+    };
+    let mut scratch = Vec::new();
+    let mut read_error_noted = false;
 
     for stream in &index.streams {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
         if stream.proto != TransportProto::Tcp {
+            continue;
+        }
+        // Implicit TLS ports (SMTPS 465, IMAPS 993, POP3S 995) carry only ciphertext,
+        // so skip plaintext protocol reassembly on their streams.
+        if matches!(stream.dst_port, 465 | 993 | 995) || matches!(stream.src_port, 465 | 993 | 995)
+        {
             continue;
         }
         if report.messages.len() >= MAX_MAIL_MESSAGES
@@ -1732,11 +2040,24 @@ pub fn analyze_mail_cancellable(index: &CaptureIndex, cancel: Option<&AtomicBool
             continue;
         }
         let payload_res = if smtp_dst || smtp_src {
-            index.follow_tcp_stream_chronological(stream.id, MAX_MAIL_STREAM_BYTES)
+            index.follow_tcp_stream_chronological_from(
+                &mut file,
+                &mut scratch,
+                stream.id,
+                MAX_MAIL_STREAM_BYTES,
+            )
         } else {
-            index.follow_stream(stream.id, MAX_MAIL_STREAM_BYTES)
+            index.follow_stream_from(&mut file, &mut scratch, stream.id, MAX_MAIL_STREAM_BYTES)
         };
         let Ok(payload) = payload_res else {
+            report.truncated = true;
+            if !read_error_noted {
+                read_error_noted = true;
+                push_note_once(
+                    &mut report.notes,
+                    "部分邮件流在读取重组时失败，结果可能不完整",
+                );
+            }
             continue;
         };
         if payload.segments.is_empty() {
@@ -1746,27 +2067,40 @@ pub fn analyze_mail_cancellable(index: &CaptureIndex, cancel: Option<&AtomicBool
             report.truncated = true;
         }
 
+        let has_a2b = payload
+            .segments
+            .iter()
+            .any(|seg| !seg.is_b2a && !seg.data.is_empty());
+        let has_b2a = payload
+            .segments
+            .iter()
+            .any(|seg| seg.is_b2a && !seg.data.is_empty());
+        // Chronological SMTP extraction consumes `segments` directly; avoid building two
+        // additional 4 MiB-direction byte copies when that path is selected.
+        let smtp_uses_segments = (smtp_dst && has_b2a) || (smtp_src && !smtp_dst && has_a2b);
         let mut a2b = Vec::new();
         let mut b2a = Vec::new();
-        for seg in &payload.segments {
-            let dst = if seg.is_b2a { &mut b2a } else { &mut a2b };
-            if dst.len() < MAX_MAIL_STREAM_BYTES {
-                let take = seg.data.len().min(MAX_MAIL_STREAM_BYTES - dst.len());
-                dst.extend_from_slice(&seg.data[..take]);
+        if !smtp_uses_segments {
+            for seg in &payload.segments {
+                let dst = if seg.is_b2a { &mut b2a } else { &mut a2b };
+                if dst.len() < MAX_MAIL_STREAM_BYTES {
+                    let take = seg.data.len().min(MAX_MAIL_STREAM_BYTES - dst.len());
+                    dst.extend_from_slice(&seg.data[..take]);
+                }
             }
         }
 
         // Strict protocol dispatch by port / banner / commands (orient client->server once).
         let (proto_name, msgs, proto_trunc): (&'static str, Vec<Vec<u8>>, bool) =
             if smtp_dst || (!smtp_src && looks_smtp_protocol(&a2b, &b2a)) {
-                let (m, tr) = if b2a.is_empty() {
+                let (m, tr) = if !has_b2a {
                     extract_smtp_messages(&a2b, &b2a)
                 } else {
                     extract_smtp_messages_from_segments(&payload.segments, false)
                 };
                 ("SMTP", m, tr)
             } else if smtp_src || looks_smtp_protocol(&b2a, &a2b) {
-                let (m, tr) = if a2b.is_empty() {
+                let (m, tr) = if !has_a2b {
                     extract_smtp_messages(&b2a, &a2b)
                 } else {
                     extract_smtp_messages_from_segments(&payload.segments, true)

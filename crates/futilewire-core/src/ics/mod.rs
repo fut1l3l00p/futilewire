@@ -200,6 +200,28 @@ struct ModbusScanTrack {
     emitted: bool,
 }
 
+fn bump_modbus_exc_track(track: &mut ModbusExcTrack) -> Option<u32> {
+    track.count = track.count.saturating_add(1);
+    if track.count >= MODBUS_EXC_BURST_THRESHOLD && !track.emitted {
+        track.emitted = true;
+        Some(track.count)
+    } else {
+        None
+    }
+}
+
+fn bump_modbus_scan_track(track: &mut ModbusScanTrack, addr: u16) -> Option<usize> {
+    if track.addrs.len() < MAX_MODBUS_SCAN_ADDRS_PER_SRC {
+        track.addrs.insert(addr);
+    }
+    if track.addrs.len() >= MODBUS_SCAN_ADDR_THRESHOLD && !track.emitted {
+        track.emitted = true;
+        Some(track.addrs.len())
+    } else {
+        None
+    }
+}
+
 struct EventMeta<'a> {
     frame_number: u32,
     stream_id: Option<u32>,
@@ -226,7 +248,8 @@ struct Analyzer<'a> {
     devices: Vec<DeviceAccum>,
     device_index: HashMap<String, usize>,
     proto_stats: BTreeMap<IcsProtocol, ProtoAccum>,
-    modbus_exc_track: HashMap<(String, String), ModbusExcTrack>,
+    modbus_exc_track: HashMap<String, HashMap<String, ModbusExcTrack>>,
+    modbus_exc_flow_count: usize,
     modbus_scan_track: HashMap<String, ModbusScanTrack>,
     notes: Vec<String>,
     notes_overflow: usize,
@@ -274,6 +297,7 @@ impl<'a> Analyzer<'a> {
             device_index: HashMap::new(),
             proto_stats: BTreeMap::new(),
             modbus_exc_track: HashMap::new(),
+            modbus_exc_flow_count: 0,
             modbus_scan_track: HashMap::new(),
             notes: Vec::new(),
             notes_overflow: 0,
@@ -331,7 +355,7 @@ impl<'a> Analyzer<'a> {
             if pkt_list.is_empty() {
                 continue;
             }
-            let max_dir_bytes = MAX_ICS_STREAM_BYTES.saturating_mul(2);
+            let max_dir_bytes = MAX_ICS_STREAM_BYTES;
             let mut a2b: Vec<Segment> = Vec::new();
             let mut b2a: Vec<Segment> = Vec::new();
             let mut a2b_bytes = 0usize;
@@ -424,15 +448,16 @@ impl<'a> Analyzer<'a> {
                 }
                 let frame_number = segs[0].frame_number;
                 let ts_rel_us = segs[0].ts_rel_us;
-                let (buf, truncated) = reassemble_direction(segs);
-                if truncated {
+                let reassembled = reassemble_direction_spans(segs);
+                if reassembled.truncated {
                     self.scan_truncated = true;
                     self.push_note(format!(
-                        "流 {} 方向 {} 重组超过单流上限，已截断。",
+                        "流 {} 方向 {} 重组超过单流上限或存在缺段，已截断。",
                         stream.id,
                         if is_b2a { "B->A" } else { "A->B" }
                     ));
                 }
+                let buf = reassembled.data;
                 if buf.is_empty() {
                     continue;
                 }
@@ -460,19 +485,28 @@ impl<'a> Analyzer<'a> {
                         )
                     };
                     let modbus_is_request = modbus_direction_is_request(src_port, dst_port, is_b2a);
-                    let frames =
+                    let parsed_stream =
                         parse_protocol_stream(protocol, &buf[..slice_len], modbus_is_request);
-                    let meta = EventMeta {
-                        frame_number,
-                        stream_id: Some(stream.id),
-                        ts_rel_us,
-                        protocol,
-                        src_ip: &src_ip,
-                        dst_ip: &dst_ip,
-                        src_port,
-                        dst_port,
-                    };
-                    for frame in frames {
+                    if parsed_stream.truncated {
+                        self.scan_truncated = true;
+                    }
+                    for frame in parsed_stream.frames {
+                        let (frame_number, ts_rel_us) = span_for_offset(
+                            &reassembled.spans,
+                            frame.stream_offset,
+                            frame_number,
+                            ts_rel_us,
+                        );
+                        let meta = EventMeta {
+                            frame_number,
+                            stream_id: Some(stream.id),
+                            ts_rel_us,
+                            protocol,
+                            src_ip: &src_ip,
+                            dst_ip: &dst_ip,
+                            src_port,
+                            dst_port,
+                        };
                         self.record_frame(&meta, frame);
                     }
                 }
@@ -530,20 +564,6 @@ impl<'a> Analyzer<'a> {
             if let Some((proto_num, full)) = index.reassembled_frags.get(&(idx as u32)) {
                 reparse_reassembled(&mut parsed, *proto_num, full);
             }
-            let protocol = match parsed.transport {
-                Some(TransportProto::Udp) => protocol_for_udp_ports(
-                    parsed.src_port.unwrap_or(0),
-                    parsed.dst_port.unwrap_or(0),
-                ),
-                Some(TransportProto::Tcp) => protocol_for_tcp_ports(
-                    parsed.src_port.unwrap_or(0),
-                    parsed.dst_port.unwrap_or(0),
-                ),
-                _ => None,
-            };
-            let Some(protocol) = protocol else {
-                continue;
-            };
             let payload: &[u8] = if let Some((_, full)) = index.reassembled_frags.get(&(idx as u32))
             {
                 let start = parsed.l4_payload_offset.min(full.len());
@@ -552,7 +572,27 @@ impl<'a> Analyzer<'a> {
             } else {
                 parsed.l4_payload(normalized.as_ref())
             };
+            let src_port = parsed.src_port.unwrap_or(0);
+            let dst_port = parsed.dst_port.unwrap_or(0);
+            let protocol = match parsed.transport {
+                Some(TransportProto::Udp) => protocol_for_udp_ports(src_port, dst_port),
+                Some(TransportProto::Tcp) => protocol_for_tcp_ports(src_port, dst_port),
+                _ => None,
+            };
+            let Some(protocol) = protocol else {
+                // Non-ICS traffic must not consume the global ICS scan budget.
+                continue;
+            };
             if payload.is_empty() {
+                let remaining = MAX_ICS_TOTAL_SCAN_BYTES.saturating_sub(self.total_scan_bytes);
+                if remaining == 0 {
+                    self.scan_truncated = true;
+                    self.note_global_cap();
+                    break;
+                }
+                // Charge a minimal unit for zero-payload matched packets so
+                // floods of empty ACK/UDP packets are bounded by the budget.
+                self.total_scan_bytes = self.total_scan_bytes.saturating_add(1);
                 continue;
             }
             let remaining = MAX_ICS_TOTAL_SCAN_BYTES.saturating_sub(self.total_scan_bytes);
@@ -563,8 +603,6 @@ impl<'a> Analyzer<'a> {
             }
             self.total_scan_bytes = self.total_scan_bytes.saturating_add(slice_len);
             if slice_len > 0 {
-                let src_port = parsed.src_port.unwrap_or(0);
-                let dst_port = parsed.dst_port.unwrap_or(0);
                 let is_enip_implicit_io = protocol == IcsProtocol::EtherNetIp
                     && parsed.transport == Some(TransportProto::Udp)
                     && (src_port == 2222 || dst_port == 2222);
@@ -576,7 +614,12 @@ impl<'a> Analyzer<'a> {
                         dst_port,
                         index.packet_is_b2a_fast(idx),
                     );
-                    parse_protocol_stream(protocol, &payload[..slice_len], modbus_is_request)
+                    let parsed_stream =
+                        parse_protocol_stream(protocol, &payload[..slice_len], modbus_is_request);
+                    if parsed_stream.truncated {
+                        self.scan_truncated = true;
+                    }
+                    parsed_stream.frames
                 };
                 let src_ip = parsed.src_ip.map(|ip| ip.to_string()).unwrap_or_default();
                 let dst_ip = parsed.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
@@ -610,10 +653,22 @@ impl<'a> Analyzer<'a> {
 
     fn record_frame(&mut self, meta: &EventMeta<'_>, frame: ParsedIcsFrame) {
         self.total_events = self.total_events.saturating_add(1);
-        let proto = frame.protocol;
+        let ParsedIcsFrame {
+            protocol: proto,
+            operation,
+            function_code,
+            unit_or_addr,
+            detail,
+            is_control_or_write,
+            anomaly,
+            addr_u16: _,
+            modbus_start_addr,
+            modbus_exception_resp,
+            stream_offset: _,
+        } = frame;
         let stats = self.proto_stats.entry(proto).or_default();
         stats.event_count = stats.event_count.saturating_add(1);
-        if frame.is_control_or_write {
+        if is_control_or_write {
             stats.write_or_control_count = stats.write_or_control_count.saturating_add(1);
         }
         let role_src = role_for_side(meta.src_port, meta.dst_port);
@@ -623,7 +678,7 @@ impl<'a> Analyzer<'a> {
             proto,
             meta.src_port,
             role_src,
-            frame.is_control_or_write,
+            is_control_or_write,
             false,
         );
         if meta.dst_ip != meta.src_ip {
@@ -632,39 +687,38 @@ impl<'a> Analyzer<'a> {
                 proto,
                 meta.dst_port,
                 role_dst,
-                frame.is_control_or_write,
+                is_control_or_write,
                 false,
             );
         }
-        let event = IcsEvent {
-            frame_number: meta.frame_number,
-            stream_id: meta.stream_id,
-            ts_rel_us: meta.ts_rel_us,
-            protocol: proto,
-            src_ip: meta.src_ip.to_string(),
-            dst_ip: meta.dst_ip.to_string(),
-            src_port: meta.src_port,
-            dst_port: meta.dst_port,
-            operation: frame.operation,
-            function_code: frame.function_code,
-            unit_or_addr: frame.unit_or_addr,
-            detail: frame.detail,
-            is_control_or_write: frame.is_control_or_write,
-        };
         if self.events.len() < MAX_ICS_EVENTS {
-            self.events.push(event);
+            self.events.push(IcsEvent {
+                frame_number: meta.frame_number,
+                stream_id: meta.stream_id,
+                ts_rel_us: meta.ts_rel_us,
+                protocol: proto,
+                src_ip: meta.src_ip.to_string(),
+                dst_ip: meta.dst_ip.to_string(),
+                src_port: meta.src_port,
+                dst_port: meta.dst_port,
+                operation,
+                function_code,
+                unit_or_addr,
+                detail,
+                is_control_or_write,
+            });
         } else {
             self.events_truncated = true;
         }
         if proto == IcsProtocol::ModbusTcp {
-            if frame.modbus_exception_resp {
+            if modbus_exception_resp {
                 self.track_modbus_exception(meta);
             }
-            if let Some(addr) = frame.modbus_start_addr {
+            if let Some(addr) = modbus_start_addr {
                 self.track_modbus_scan(meta, addr);
             }
         }
-        if let Some(anomaly) = frame.anomaly {
+        if let Some(anomaly) = anomaly {
             self.record_anomaly(meta, anomaly, 1);
         }
     }
@@ -679,9 +733,40 @@ struct Segment {
     payload: Vec<u8>,
 }
 
-fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
+struct SegmentSpan {
+    start: usize,
+    end: usize,
+    frame_number: u32,
+    ts_rel_us: i64,
+}
+
+struct ReassembledStream {
+    data: Vec<u8>,
+    truncated: bool,
+    spans: Vec<SegmentSpan>,
+}
+
+fn span_for_offset(
+    spans: &[SegmentSpan],
+    offset: usize,
+    fallback_frame: u32,
+    fallback_ts: i64,
+) -> (u32, i64) {
+    spans
+        .iter()
+        .find(|span| offset >= span.start && offset < span.end)
+        .or_else(|| spans.iter().rev().find(|span| span.start <= offset))
+        .map(|span| (span.frame_number, span.ts_rel_us))
+        .unwrap_or((fallback_frame, fallback_ts))
+}
+
+fn reassemble_direction_spans(mut segs: Vec<Segment>) -> ReassembledStream {
     if segs.is_empty() {
-        return (Vec::new(), false);
+        return ReassembledStream {
+            data: Vec::new(),
+            truncated: false,
+            spans: Vec::new(),
+        };
     }
     let window = (MAX_ICS_STREAM_BYTES as u32)
         .saturating_mul(4)
@@ -697,7 +782,11 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         truncated = true;
     }
     if segs.is_empty() {
-        return (Vec::new(), truncated);
+        return ReassembledStream {
+            data: Vec::new(),
+            truncated,
+            spans: Vec::new(),
+        };
     }
     let min_rel = segs
         .iter()
@@ -711,6 +800,7 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         ra.cmp(&rb).then_with(|| a.arrival_idx.cmp(&b.arrival_idx))
     });
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     for seg in segs {
         let rel = seg.seq.wrapping_sub(base) as i32;
         if rel < 0 {
@@ -722,14 +812,10 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
             break;
         }
         if offset > out.len() {
-            let fill = (offset - out.len()).min(MAX_ICS_STREAM_BYTES - out.len());
-            if fill > 0 {
-                out.resize(out.len() + fill, 0);
-            }
-            if out.len() >= MAX_ICS_STREAM_BYTES {
-                truncated = true;
-                break;
-            }
+            // Missing TCP segment: do not zero-fill and glue unrelated bytes
+            // together. Mark truncation and stop at the gap.
+            truncated = true;
+            break;
         }
         let skip = out.len().saturating_sub(offset);
         if skip >= seg.payload.len() {
@@ -737,29 +823,56 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         }
         let src = &seg.payload[skip..];
         let room = MAX_ICS_STREAM_BYTES.saturating_sub(out.len());
+        let start = out.len();
         if src.len() > room {
-            out.extend_from_slice(&src[..room]);
+            if room > 0 {
+                out.extend_from_slice(&src[..room]);
+                spans.push(SegmentSpan {
+                    start,
+                    end: out.len(),
+                    frame_number: seg.frame_number,
+                    ts_rel_us: seg.ts_rel_us,
+                });
+            }
             truncated = true;
             break;
         }
         out.extend_from_slice(src);
+        if out.len() > start {
+            spans.push(SegmentSpan {
+                start,
+                end: out.len(),
+                frame_number: seg.frame_number,
+                ts_rel_us: seg.ts_rel_us,
+            });
+        }
     }
-    (out, truncated)
+    ReassembledStream {
+        data: out,
+        truncated,
+        spans,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn reassemble_direction(segs: Vec<Segment>) -> (Vec<u8>, bool) {
+    let reassembled = reassemble_direction_spans(segs);
+    (reassembled.data, reassembled.truncated)
 }
 
 fn parse_protocol_stream(
     protocol: IcsProtocol,
     data: &[u8],
     modbus_is_request: bool,
-) -> Vec<ParsedIcsFrame> {
+) -> parsers::ParsedIcsStream {
     match protocol {
-        IcsProtocol::ModbusTcp => parsers::parse_modbus_tcp_stream_dir(data, modbus_is_request),
-        IcsProtocol::S7comm => parsers::parse_s7comm_stream(data),
-        IcsProtocol::Iec104 => parsers::parse_iec104_stream(data),
-        IcsProtocol::Dnp3 => parsers::parse_dnp3_stream(data),
-        IcsProtocol::EtherNetIp => parsers::parse_enip_stream(data),
-        IcsProtocol::BacnetIp => parsers::parse_bacnet_ip_stream(data),
-        IcsProtocol::OpcUa => parsers::parse_opcua_stream(data),
+        IcsProtocol::ModbusTcp => parsers::parse_modbus_tcp_stream_checked(data, modbus_is_request),
+        IcsProtocol::S7comm => parsers::parse_s7comm_stream_checked(data),
+        IcsProtocol::Iec104 => parsers::parse_iec104_stream_checked(data),
+        IcsProtocol::Dnp3 => parsers::parse_dnp3_stream_checked(data),
+        IcsProtocol::EtherNetIp => parsers::parse_enip_stream_checked(data),
+        IcsProtocol::BacnetIp => parsers::parse_bacnet_ip_stream_checked(data),
+        IcsProtocol::OpcUa => parsers::parse_opcua_stream_checked(data),
     }
 }
 
@@ -872,21 +985,34 @@ impl<'a> Analyzer<'a> {
     }
 
     fn track_modbus_exception(&mut self, meta: &EventMeta<'_>) {
-        let key = (meta.src_ip.to_string(), meta.dst_ip.to_string());
-        if !self.modbus_exc_track.contains_key(&key)
-            && self.modbus_exc_track.len() >= MAX_ICS_TRACKED_FLOWS
-        {
-            return;
-        }
         let reached = {
-            let track = self.modbus_exc_track.entry(key).or_insert(ModbusExcTrack {
-                count: 0,
-                emitted: false,
-            });
-            track.count = track.count.saturating_add(1);
-            if track.count >= MODBUS_EXC_BURST_THRESHOLD && !track.emitted {
-                track.emitted = true;
-                Some(track.count)
+            let can_add = self.modbus_exc_flow_count < MAX_ICS_TRACKED_FLOWS;
+            if let Some(inner) = self.modbus_exc_track.get_mut(meta.src_ip) {
+                if let Some(track) = inner.get_mut(meta.dst_ip) {
+                    bump_modbus_exc_track(track)
+                } else if can_add {
+                    let mut track = ModbusExcTrack {
+                        count: 0,
+                        emitted: false,
+                    };
+                    let reached = bump_modbus_exc_track(&mut track);
+                    inner.insert(meta.dst_ip.to_string(), track);
+                    self.modbus_exc_flow_count += 1;
+                    reached
+                } else {
+                    None
+                }
+            } else if can_add {
+                let mut track = ModbusExcTrack {
+                    count: 0,
+                    emitted: false,
+                };
+                let reached = bump_modbus_exc_track(&mut track);
+                let mut inner = HashMap::new();
+                inner.insert(meta.dst_ip.to_string(), track);
+                self.modbus_exc_track.insert(meta.src_ip.to_string(), inner);
+                self.modbus_exc_flow_count += 1;
+                reached
             } else {
                 None
             }
@@ -908,29 +1034,19 @@ impl<'a> Analyzer<'a> {
     }
 
     fn track_modbus_scan(&mut self, meta: &EventMeta<'_>, addr: u16) {
-        let key = meta.src_ip.to_string();
-        if !self.modbus_scan_track.contains_key(&key)
-            && self.modbus_scan_track.len() >= MAX_ICS_TRACKED_FLOWS
-        {
-            return;
-        }
-        let reached = {
-            let track = self
-                .modbus_scan_track
-                .entry(key)
-                .or_insert(ModbusScanTrack {
-                    addrs: HashSet::new(),
-                    emitted: false,
-                });
-            if track.addrs.len() < MAX_MODBUS_SCAN_ADDRS_PER_SRC {
-                track.addrs.insert(addr);
-            }
-            if track.addrs.len() >= MODBUS_SCAN_ADDR_THRESHOLD && !track.emitted {
-                track.emitted = true;
-                Some(track.addrs.len())
-            } else {
-                None
-            }
+        let reached = if let Some(track) = self.modbus_scan_track.get_mut(meta.src_ip) {
+            bump_modbus_scan_track(track, addr)
+        } else if self.modbus_scan_track.len() < MAX_ICS_TRACKED_FLOWS {
+            let mut track = ModbusScanTrack {
+                addrs: HashSet::new(),
+                emitted: false,
+            };
+            let reached = bump_modbus_scan_track(&mut track, addr);
+            self.modbus_scan_track
+                .insert(meta.src_ip.to_string(), track);
+            reached
+        } else {
+            None
         };
         if let Some(count) = reached {
             let anomaly = ParsedAnomaly {
@@ -972,23 +1088,22 @@ impl<'a> Analyzer<'a> {
                 true,
             );
         }
-        let record = IcsAnomaly {
-            protocol: meta.protocol,
-            severity: anomaly.severity,
-            rule_id: anomaly.rule_id.to_string(),
-            title: anomaly.title,
-            detail: anomaly.detail,
-            src_ip: meta.src_ip.to_string(),
-            dst_ip: meta.dst_ip.to_string(),
-            dst_port: meta.dst_port,
-            frame_number: meta.frame_number,
-            stream_id: meta.stream_id,
-            count,
-            attack_tactic: anomaly.attack_tactic.to_string(),
-            attack_technique: anomaly.attack_technique.to_string(),
-        };
         if self.anomalies.len() < MAX_ICS_ANOMALIES {
-            self.anomalies.push(record);
+            self.anomalies.push(IcsAnomaly {
+                protocol: meta.protocol,
+                severity: anomaly.severity,
+                rule_id: anomaly.rule_id.to_string(),
+                title: anomaly.title,
+                detail: anomaly.detail,
+                src_ip: meta.src_ip.to_string(),
+                dst_ip: meta.dst_ip.to_string(),
+                dst_port: meta.dst_port,
+                frame_number: meta.frame_number,
+                stream_id: meta.stream_id,
+                count,
+                attack_tactic: anomaly.attack_tactic.to_string(),
+                attack_technique: anomaly.attack_technique.to_string(),
+            });
         } else {
             self.anomalies_truncated = true;
         }

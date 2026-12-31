@@ -57,6 +57,118 @@ pub struct ThemeTokens {
     pub stream_b_bg: Color32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtoClass {
+    Http = 0,
+    Tls,
+    Dns,
+    Tcp,
+    Udp,
+    Icmp,
+    Mail,
+    Arp,
+    Wireless,
+    Malformed,
+    Other,
+}
+
+const PROTO_CLASS_COUNT: usize = 11;
+
+impl ProtoClass {
+    fn from_label(proto: &str) -> Self {
+        match proto {
+            "HTTP" => Self::Http,
+            "TLS" => Self::Tls,
+            "DNS" => Self::Dns,
+            "TCP" => Self::Tcp,
+            "UDP" => Self::Udp,
+            "ICMP" => Self::Icmp,
+            "FTP" | "SMTP" => Self::Mail,
+            "ARP" => Self::Arp,
+            "USB" | "802.11" | "BT" | "Bluetooth" => Self::Wireless,
+            "Malformed" => Self::Malformed,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProtoColors {
+    row_tint: Option<Color32>,
+    badge_fg: Color32,
+    badge_bg: Color32,
+}
+
+const LIGHT_PROTO_ROW_TINT: [Option<Color32>; PROTO_CLASS_COUNT] = [
+    Some(Color32::from_rgb(231, 248, 238)),
+    Some(Color32::from_rgb(241, 238, 255)),
+    Some(Color32::from_rgb(230, 244, 254)),
+    Some(Color32::from_rgb(244, 248, 253)),
+    Some(Color32::from_rgb(234, 250, 248)),
+    Some(Color32::from_rgb(253, 238, 246)),
+    Some(Color32::from_rgb(254, 246, 226)),
+    Some(Color32::from_rgb(250, 244, 226)),
+    Some(Color32::from_rgb(232, 250, 252)),
+    Some(Color32::from_rgb(254, 230, 230)),
+    None,
+];
+
+const DARK_PROTO_ROW_TINT: [Option<Color32>; PROTO_CLASS_COUNT] = [
+    Some(Color32::from_rgb(22, 46, 42)),
+    Some(Color32::from_rgb(38, 34, 62)),
+    Some(Color32::from_rgb(22, 42, 58)),
+    Some(Color32::from_rgb(28, 36, 48)),
+    Some(Color32::from_rgb(24, 42, 44)),
+    Some(Color32::from_rgb(52, 32, 48)),
+    Some(Color32::from_rgb(48, 40, 24)),
+    Some(Color32::from_rgb(44, 40, 28)),
+    Some(Color32::from_rgb(22, 46, 52)),
+    Some(Color32::from_rgb(64, 26, 30)),
+    None,
+];
+
+const SAKURA_PROTO_ROW_TINT: [Option<Color32>; PROTO_CLASS_COUNT] = [
+    Some(Color32::from_rgb(234, 248, 240)),
+    Some(Color32::from_rgb(245, 236, 252)),
+    Some(Color32::from_rgb(234, 244, 252)),
+    Some(Color32::from_rgb(244, 242, 250)),
+    Some(Color32::from_rgb(238, 250, 248)),
+    Some(Color32::from_rgb(252, 228, 238)),
+    Some(Color32::from_rgb(254, 244, 226)),
+    Some(Color32::from_rgb(252, 244, 230)),
+    Some(Color32::from_rgb(236, 248, 252)),
+    Some(Color32::from_rgb(255, 224, 230)),
+    None,
+];
+
+const LIGHT_PROTO_BADGE_FG: [Option<Color32>; PROTO_CLASS_COUNT] = [
+    Some(Color32::from_rgb(21, 128, 61)),
+    Some(Color32::from_rgb(109, 40, 217)),
+    Some(Color32::from_rgb(3, 105, 161)),
+    Some(Color32::from_rgb(29, 78, 216)),
+    Some(Color32::from_rgb(15, 118, 110)),
+    Some(Color32::from_rgb(190, 24, 93)),
+    Some(Color32::from_rgb(180, 83, 9)),
+    Some(Color32::from_rgb(146, 64, 14)),
+    Some(Color32::from_rgb(14, 116, 144)),
+    None,
+    None,
+];
+
+const DARK_PROTO_BADGE_FG: [Option<Color32>; PROTO_CLASS_COUNT] = [
+    Some(Color32::from_rgb(74, 222, 128)),
+    Some(Color32::from_rgb(167, 139, 250)),
+    Some(Color32::from_rgb(56, 189, 248)),
+    Some(Color32::from_rgb(125, 177, 255)),
+    Some(Color32::from_rgb(45, 212, 191)),
+    Some(Color32::from_rgb(244, 114, 182)),
+    Some(Color32::from_rgb(251, 191, 36)),
+    Some(Color32::from_rgb(218, 194, 120)),
+    Some(Color32::from_rgb(34, 211, 238)),
+    None,
+    None,
+];
+
 impl ThemeTokens {
     pub fn for_theme(kind: AppTheme) -> Self {
         match kind {
@@ -74,8 +186,8 @@ impl ThemeTokens {
                 border: Color32::from_rgb(226, 232, 240),
                 border_strong: Color32::from_rgb(203, 213, 225),
                 text_primary: Color32::from_rgb(30, 41, 59),
-                text_secondary: Color32::from_rgb(71, 85, 105),
-                text_muted: Color32::from_rgb(148, 163, 184),
+                text_secondary: Color32::from_rgb(55, 68, 88),
+                text_muted: Color32::from_rgb(100, 116, 139),
                 primary: Color32::from_rgb(59, 130, 246),
                 primary_text: Color32::WHITE,
                 ok: Color32::from_rgb(22, 163, 74),
@@ -144,8 +256,8 @@ impl ThemeTokens {
                 border: Color32::from_rgb(243, 198, 212),
                 border_strong: Color32::from_rgb(232, 162, 185),
                 text_primary: Color32::from_rgb(74, 32, 48),
-                text_secondary: Color32::from_rgb(122, 64, 84),
-                text_muted: Color32::from_rgb(172, 118, 134),
+                text_secondary: Color32::from_rgb(108, 52, 72),
+                text_muted: Color32::from_rgb(146, 86, 106),
                 primary: Color32::from_rgb(232, 69, 124),
                 primary_text: Color32::WHITE,
                 ok: Color32::from_rgb(46, 155, 95),
@@ -168,87 +280,55 @@ impl ThemeTokens {
         }
     }
 
+    fn proto_row_tint_table(&self) -> &'static [Option<Color32>; PROTO_CLASS_COUNT] {
+        match self.kind {
+            AppTheme::Light => &LIGHT_PROTO_ROW_TINT,
+            AppTheme::Dark => &DARK_PROTO_ROW_TINT,
+            AppTheme::Sakura => &SAKURA_PROTO_ROW_TINT,
+        }
+    }
+
+    fn proto_badge_fg_for(&self, class: ProtoClass) -> Color32 {
+        let table = if self.is_dark {
+            &DARK_PROTO_BADGE_FG
+        } else {
+            &LIGHT_PROTO_BADGE_FG
+        };
+        table[class as usize].unwrap_or(match class {
+            ProtoClass::Malformed => self.err,
+            _ => self.text_secondary,
+        })
+    }
+
+    fn proto_colors(&self, proto: &str) -> ProtoColors {
+        let class = ProtoClass::from_label(proto);
+        let row_tint = self.proto_row_tint_table()[class as usize];
+        let badge_fg = self.proto_badge_fg_for(class);
+        let alpha = if self.is_dark { 36 } else { 26 };
+        ProtoColors {
+            row_tint,
+            badge_fg,
+            badge_bg: Color32::from_rgba_unmultiplied(
+                badge_fg.r(),
+                badge_fg.g(),
+                badge_fg.b(),
+                alpha,
+            ),
+        }
+    }
+
     /// Classic Wireshark-style protocol row tinting adapted for each theme.
     pub fn proto_row_tint(&self, proto: &str) -> Option<Color32> {
-        match self.kind {
-            AppTheme::Light => match proto {
-                "HTTP" => Some(Color32::from_rgb(231, 248, 238)),
-                "TLS" => Some(Color32::from_rgb(241, 238, 255)),
-                "DNS" => Some(Color32::from_rgb(230, 244, 254)),
-                "TCP" => Some(Color32::from_rgb(244, 248, 253)),
-                "UDP" => Some(Color32::from_rgb(234, 250, 248)),
-                "ICMP" => Some(Color32::from_rgb(253, 238, 246)),
-                "FTP" | "SMTP" => Some(Color32::from_rgb(254, 246, 226)),
-                "ARP" => Some(Color32::from_rgb(250, 244, 226)),
-                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(232, 250, 252)),
-                "Malformed" => Some(Color32::from_rgb(254, 230, 230)),
-                _ => None,
-            },
-            AppTheme::Dark => match proto {
-                "HTTP" => Some(Color32::from_rgb(22, 46, 42)),
-                "TLS" => Some(Color32::from_rgb(38, 34, 62)),
-                "DNS" => Some(Color32::from_rgb(22, 42, 58)),
-                "ICMP" => Some(Color32::from_rgb(52, 32, 48)),
-                "FTP" | "SMTP" => Some(Color32::from_rgb(48, 40, 24)),
-                "ARP" => Some(Color32::from_rgb(44, 40, 28)),
-                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(22, 46, 52)),
-                "Malformed" => Some(Color32::from_rgb(64, 26, 30)),
-                _ => None,
-            },
-            AppTheme::Sakura => match proto {
-                "HTTP" => Some(Color32::from_rgb(234, 248, 240)),
-                "TLS" => Some(Color32::from_rgb(245, 236, 252)),
-                "DNS" => Some(Color32::from_rgb(234, 244, 252)),
-                "UDP" => Some(Color32::from_rgb(238, 250, 248)),
-                "ICMP" => Some(Color32::from_rgb(252, 228, 238)),
-                "FTP" | "SMTP" => Some(Color32::from_rgb(254, 244, 226)),
-                "USB" | "802.11" | "BT" | "Bluetooth" => Some(Color32::from_rgb(236, 248, 252)),
-                "Malformed" => Some(Color32::from_rgb(255, 224, 230)),
-                _ => None,
-            },
-        }
+        self.proto_colors(proto).row_tint
     }
 
     /// High-contrast badge text color for a protocol label.
     pub fn proto_badge_fg(&self, proto: &str) -> Color32 {
-        if self.is_dark {
-            match proto {
-                "HTTP" => Color32::from_rgb(74, 222, 128),
-                "TLS" => Color32::from_rgb(167, 139, 250),
-                "DNS" => Color32::from_rgb(56, 189, 248),
-                "TCP" => Color32::from_rgb(125, 177, 255),
-                "UDP" => Color32::from_rgb(45, 212, 191),
-                "ICMP" => Color32::from_rgb(244, 114, 182),
-                "FTP" | "SMTP" => Color32::from_rgb(251, 191, 36),
-                "ARP" => Color32::from_rgb(218, 194, 120),
-                "USB" | "802.11" | "BT" | "Bluetooth" => Color32::from_rgb(34, 211, 238),
-                "Malformed" => self.err,
-                _ => self.text_secondary,
-            }
-        } else {
-            match proto {
-                "HTTP" => Color32::from_rgb(21, 128, 61),
-                "TLS" => Color32::from_rgb(109, 40, 217),
-                "DNS" => Color32::from_rgb(3, 105, 161),
-                "TCP" => Color32::from_rgb(29, 78, 216),
-                "UDP" => Color32::from_rgb(15, 118, 110),
-                "ICMP" => Color32::from_rgb(190, 24, 93),
-                "FTP" | "SMTP" => Color32::from_rgb(180, 83, 9),
-                "ARP" => Color32::from_rgb(146, 64, 14),
-                "USB" | "802.11" | "BT" | "Bluetooth" => Color32::from_rgb(14, 116, 144),
-                "Malformed" => self.err,
-                _ => self.text_secondary,
-            }
-        }
+        self.proto_colors(proto).badge_fg
     }
 
     pub fn proto_badge_bg(&self, proto: &str) -> Color32 {
-        let fg = self.proto_badge_fg(proto);
-        if self.is_dark {
-            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 36)
-        } else {
-            Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 26)
-        }
+        self.proto_colors(proto).badge_bg
     }
 }
 

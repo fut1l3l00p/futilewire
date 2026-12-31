@@ -2,6 +2,7 @@
 //! and proxy tunnel (`suo5`, `reGeorg`/`Neo-reGeorg`, `SOCKS4/5`, `FRP`, `Chisel`,
 //! Cobalt Strike heuristic) detection and decryption.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -18,7 +19,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sm4::Sm4;
 
-use crate::decode::{auto_decode, base64_decode_lenient, url_decode_bytes};
+use crate::decode::{
+    DecodeLimits, DecodeOp, apply_decode_op, base64_decode_lenient, url_decode_bytes,
+};
 use crate::error::CoreError;
 use crate::extract::{ExtractedArtifact, shannon_entropy};
 use crate::http::HttpTransaction;
@@ -42,6 +45,14 @@ pub const MAX_TUNNEL_FINDINGS: usize = 256;
 pub const MAX_TUNNEL_STREAMS: usize = 4096;
 const MAX_DECRYPT_CIPHERTEXT_BYTES: usize = 128 * 1024;
 const MAX_GZIP_OUTPUT_BYTES: usize = 256 * 1024;
+/// Strict decode limits for custom high-entropy Webshell payload scanning:
+/// bounded single-step output and shallow recursion so a 256 KiB request cannot
+/// expand into multi-megabyte intermediate buffers.
+const CUSTOM_DECODE_LIMITS: DecodeLimits = DecodeLimits {
+    max_depth: 3,
+    max_expansion_ratio: 8,
+    max_step_bytes: 512 * 1024,
+};
 /// Hard cap for decryption attempts spent on a single HTTP transaction.
 pub const MAX_DECRYPT_ATTEMPTS_PER_TXN: usize = 2_048;
 /// Hard cap for decryption attempts across one capture analysis.
@@ -196,6 +207,12 @@ fn build_candidate_keys(cfg: &WebshellKeyConfig) -> Vec<DerivedKey> {
     build_candidate_keys_with_extra(cfg, &[])
 }
 
+fn mask_secret_for_label(raw: &str) -> String {
+    let len = raw.chars().count();
+    let prefix: String = raw.chars().take(2).collect();
+    format!("{prefix}***(len={len})")
+}
+
 fn build_candidate_keys_with_extra(
     cfg: &WebshellKeyConfig,
     extra_keys: &[String],
@@ -204,18 +221,27 @@ fn build_candidate_keys_with_extra(
     let mut seen16: HashSet<[u8; 16]> = HashSet::new();
     let mut seen8: HashSet<[u8; 8]> = HashSet::new();
 
-    let mut add_user_or_default = |raw: &str| {
+    let mut add_user_or_default = |raw: &str, redact_label: bool| {
         let s = raw.trim();
         if s.is_empty() {
             return;
         }
+        let display = |kind: &str, value: &str| -> String {
+            if redact_label {
+                format!("{kind}:{}", mask_secret_for_label(value))
+            } else if kind.is_empty() {
+                value.to_string()
+            } else {
+                format!("{kind}:{value}")
+            }
+        };
         // Raw 8-byte ASCII key (DES-ECB only)
         if s.len() == 8 && s.is_ascii() {
             let mut k8 = [0u8; 8];
             k8.copy_from_slice(s.as_bytes());
             if seen8.insert(k8) {
                 out.push(DerivedKey {
-                    label: format!("raw8:{s}"),
+                    label: display("raw8", s),
                     bytes16: None,
                     bytes8: Some(k8),
                 });
@@ -231,7 +257,7 @@ fn build_candidate_keys_with_extra(
             k8.copy_from_slice(&decoded);
             if seen8.insert(k8) {
                 out.push(DerivedKey {
-                    label: format!("hex8:{s}"),
+                    label: display("hex8", s),
                     bytes16: None,
                     bytes8: Some(k8),
                 });
@@ -246,7 +272,11 @@ fn build_candidate_keys_with_extra(
                 k8.copy_from_slice(&k[..8]);
                 let b8 = seen8.insert(k8).then_some(k8);
                 out.push(DerivedKey {
-                    label: s.to_string(),
+                    label: if redact_label {
+                        display("raw16", s)
+                    } else {
+                        s.to_string()
+                    },
                     bytes16: Some(k),
                     bytes8: b8,
                 });
@@ -265,7 +295,7 @@ fn build_candidate_keys_with_extra(
                 k8.copy_from_slice(&k[..8]);
                 let b8 = seen8.insert(k8).then_some(k8);
                 out.push(DerivedKey {
-                    label: format!("hex:{s}"),
+                    label: display("hex", s),
                     bytes16: Some(k),
                     bytes8: b8,
                 });
@@ -281,7 +311,11 @@ fn build_candidate_keys_with_extra(
             k8.copy_from_slice(&k[..8]);
             let b8 = seen8.insert(k8).then_some(k8);
             out.push(DerivedKey {
-                label: format!("{s} (md5[..16]={})", &hex_str[..16]),
+                label: if redact_label {
+                    format!("{} (md5[..16])", mask_secret_for_label(s))
+                } else {
+                    format!("{s} (md5[..16]={})", &hex_str[..16])
+                },
                 bytes16: Some(k),
                 bytes8: b8,
             });
@@ -289,251 +323,24 @@ fn build_candidate_keys_with_extra(
     };
 
     for k in cfg.keys.iter().take(MAX_WEBSHELL_KEYS) {
-        add_user_or_default(k);
+        add_user_or_default(k, true);
+    }
+    if cfg.try_defaults {
+        // Prioritize common defaults before large key-file / auto-candidate dictionaries
+        // so per-transaction decrypt budgets never starve default Behinder/Godzilla keys.
+        for def in ["rebeyond", "pass", "key", "password", "123456", "admin"] {
+            add_user_or_default(def, false);
+        }
     }
     for k in extra_keys
         .iter()
         .take(MAX_KEY_FILE_KEYS + MAX_AUTO_CANDIDATE_KEYS)
     {
         if k.len() <= MAX_KEY_LEN_BYTES {
-            add_user_or_default(k);
-        }
-    }
-    if cfg.try_defaults {
-        // Common defaults: Behinder ("rebeyond" -> e45e329feb5d925b), Godzilla ("key"/"pass").
-        for def in ["rebeyond", "pass", "key", "password", "123456", "admin"] {
-            add_user_or_default(def);
+            add_user_or_default(k, true);
         }
     }
     out
-}
-
-#[cfg(windows)]
-fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-}
-
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
-}
-
-#[cfg(windows)]
-mod key_file_win {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::AsRawHandle as _;
-    use std::path::Path;
-
-    use crate::error::CoreError;
-
-    pub(super) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-    pub(super) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-    const OPEN_EXISTING: u32 = 3;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateFileW(
-            file_name: *const u16,
-            desired_access: u32,
-            share_mode: u32,
-            security_attributes: *mut c_void,
-            creation_disposition: u32,
-            flags_and_attributes: u32,
-            template_file: *mut c_void,
-        ) -> *mut c_void;
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
-        -> i32;
-        fn CloseHandle(object: *mut c_void) -> i32;
-    }
-
-    struct RawHandleGuard(*mut c_void);
-
-    impl Drop for RawHandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
-                // SAFETY: `self.0` is an owned valid handle opened by `CreateFileW`.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct WinFileId {
-        pub(super) volume_serial_number: u32,
-        pub(super) file_index_high: u32,
-        pub(super) file_index_low: u32,
-        pub(super) attributes: u32,
-    }
-
-    impl WinFileId {
-        pub(super) fn identity_tuple(self) -> (u32, u32, u32) {
-            (
-                self.volume_serial_number,
-                self.file_index_high,
-                self.file_index_low,
-            )
-        }
-    }
-
-    fn to_wide_null(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    pub(super) fn file_id_from_handle(file: &File) -> Result<WinFileId, CoreError> {
-        let raw = file.as_raw_handle();
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: `raw` is a valid open File handle and `info` is properly initialized.
-        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
-        if ok == 0 {
-            return Err(CoreError::InvalidArgument(format!(
-                "无法读取密钥文件 Windows 句柄标识：{}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(WinFileId {
-            volume_serial_number: info.volume_serial_number,
-            file_index_high: info.file_index_high,
-            file_index_low: info.file_index_low,
-            attributes: info.file_attributes,
-        })
-    }
-
-    pub(super) fn file_id_from_path_no_reparse(path: &Path) -> Result<WinFileId, CoreError> {
-        let wide = to_wide_null(path);
-        // SAFETY: `wide` is NUL-terminated UTF-16. Opens handle without following reparse points.
-        let h = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
-            return Err(CoreError::InvalidArgument(format!(
-                "无法查询密钥文件句柄标识 {}：{}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        let _guard = RawHandleGuard(h);
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: `h` is a valid handle owned by `_guard`.
-        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
-        if ok == 0 {
-            return Err(CoreError::InvalidArgument(format!(
-                "无法读取密钥文件标识 {}：{}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(WinFileId {
-            volume_serial_number: info.volume_serial_number,
-            file_index_high: info.file_index_high,
-            file_index_low: info.file_index_low,
-            attributes: info.file_attributes,
-        })
-    }
-
-    pub(super) fn verify_same_regular_file(
-        pre: WinFileId,
-        open: WinFileId,
-        path: &Path,
-    ) -> Result<(), CoreError> {
-        if (pre.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (open.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || (pre.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-            || (open.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-        {
-            return Err(CoreError::InvalidArgument(format!(
-                "安全拒绝：密钥文件必须是常规非符号链接/重解析点文件：{}",
-                path.display()
-            )));
-        }
-        if pre.identity_tuple() != open.identity_tuple() {
-            return Err(CoreError::InvalidArgument(format!(
-                "安全拒绝：密钥文件在校验后发生替换：{}",
-                path.display()
-            )));
-        }
-        Ok(())
-    }
-}
-
-fn validate_key_file_ancestors(path: &std::path::Path) -> Result<(), CoreError> {
-    let check_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| CoreError::InvalidArgument(format!("无法获取当前工作目录：{e}")))?
-            .join(path)
-    };
-    for ancestor in check_path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || is_windows_reparse_point(&meta)
-                    || !meta.file_type().is_dir()
-                {
-                    return Err(CoreError::InvalidArgument(format!(
-                        "安全拒绝：密钥文件路径祖先是符号链接、重解析点或非目录：{}",
-                        ancestor.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => {
-                return Err(CoreError::InvalidArgument(format!(
-                    "无法校验密钥文件路径祖先 {}：{err}",
-                    ancestor.display()
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Load a bounded, deduplicated Webshell key dictionary file.
@@ -545,83 +352,14 @@ fn validate_key_file_ancestors(path: &std::path::Path) -> Result<(), CoreError> 
 /// caps total keys at [`MAX_KEY_FILE_KEYS`]. Never echoes raw file contents in
 /// error messages.
 pub fn load_webshell_key_file(path: &std::path::Path) -> Result<Vec<String>, CoreError> {
-    validate_key_file_ancestors(path)?;
-    let link_meta = std::fs::symlink_metadata(path)
-        .map_err(|_| CoreError::InvalidArgument(format!("无法访问密钥文件：{}", path.display())))?;
-    if link_meta.file_type().is_symlink()
-        || is_windows_reparse_point(&link_meta)
-        || !link_meta.file_type().is_file()
-    {
-        return Err(CoreError::InvalidArgument(format!(
-            "密钥文件必须是普通非符号链接/重解析点文件：{}",
-            path.display()
-        )));
-    }
-    if link_meta.len() > MAX_KEY_FILE_BYTES as u64 {
-        return Err(CoreError::InvalidArgument(format!(
-            "密钥文件超过体积上限 {MAX_KEY_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    let pre_id = key_file_win::file_id_from_path_no_reparse(path)?;
-    #[cfg(windows)]
-    if (pre_id.attributes & key_file_win::FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        || (pre_id.attributes & key_file_win::FILE_ATTRIBUTE_DIRECTORY) != 0
-    {
-        return Err(CoreError::InvalidArgument(format!(
-            "安全拒绝：密钥文件必须是常规非符号链接/重解析点文件：{}",
-            path.display()
-        )));
-    }
-    let mut open_opts = std::fs::OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
-        open_opts.custom_flags(0x0020_0000);
-    }
-    let file = open_opts
-        .open(path)
-        .map_err(|_| CoreError::InvalidArgument(format!("无法打开密钥文件：{}", path.display())))?;
-    let file_meta = file.metadata().map_err(|_| {
-        CoreError::InvalidArgument(format!("无法读取密钥文件元数据：{}", path.display()))
-    })?;
-    if file_meta.file_type().is_symlink()
-        || is_windows_reparse_point(&file_meta)
-        || !file_meta.file_type().is_file()
-    {
-        return Err(CoreError::InvalidArgument(format!(
-            "密钥文件打开后不是普通文件：{}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-            return Err(CoreError::InvalidArgument(format!(
-                "密钥文件在读取期间发生替换：{}",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(windows)]
-    {
-        let open_id = key_file_win::file_id_from_handle(&file)?;
-        key_file_win::verify_same_regular_file(pre_id, open_id, path)?;
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_KEY_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| CoreError::InvalidArgument(format!("读取密钥文件失败：{}", path.display())))?;
-    if buf.len() > MAX_KEY_FILE_BYTES {
-        return Err(CoreError::InvalidArgument(format!(
-            "密钥文件读取超出上限 {MAX_KEY_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
+    let buf = crate::fs_safe::read_bounded_regular_file(path, MAX_KEY_FILE_BYTES, "密钥文件")
+        .map_err(|e| match e {
+            CoreError::Malformed(msg) => CoreError::InvalidArgument(msg),
+            CoreError::Io(io_err) => {
+                CoreError::InvalidArgument(format!("无法读取密钥文件 {}：{io_err}", path.display()))
+            }
+            other => other,
+        })?;
     let text = String::from_utf8_lossy(&buf);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut seen: HashSet<String> = HashSet::new();
@@ -677,32 +415,45 @@ fn is_candidate_key_artifact(art: &ExtractedArtifact) -> bool {
         || mime.contains("script")
 }
 
+fn cached_regex<'a>(cell: &'a OnceLock<Option<Regex>>, pattern: &str) -> Option<&'a Regex> {
+    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
+}
+
 /// Extract bounded, deduplicated candidate Webshell keys from small text/script
 /// extracted artifacts using conservative patterns (PHP superglobal keys,
 /// variable assignments, `md5("...")` literals, and quoted 8–32 char keys).
 ///
 /// Strictly capped at [`MAX_AUTO_CANDIDATE_KEYS`] to avoid brute-force blow-up.
 pub fn extract_candidate_keys_from_artifacts(artifacts: &[ExtractedArtifact]) -> Vec<String> {
-    static RE_SUPERGLOBAL: OnceLock<Regex> = OnceLock::new();
-    static RE_ASSIGN: OnceLock<Regex> = OnceLock::new();
-    static RE_MD5_CALL: OnceLock<Regex> = OnceLock::new();
-    static RE_QUOTED_HEX_OR_KEY: OnceLock<Regex> = OnceLock::new();
+    static RE_SUPERGLOBAL: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_ASSIGN: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_MD5_CALL: OnceLock<Option<Regex>> = OnceLock::new();
+    static RE_QUOTED_HEX_OR_KEY: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let re_sg = RE_SUPERGLOBAL.get_or_init(|| {
-        Regex::new(r#"\$_(?:POST|GET|REQUEST|COOKIE)\s*\[\s*['"]([A-Za-z0-9_]{1,32})['"]\s*\]"#)
-            .expect("valid superglobal regex")
-    });
-    let re_assign = RE_ASSIGN.get_or_init(|| {
-        Regex::new(r#"(?i)(?:\$|\b(?:var|let|const|String)\s+)(?:key|pass|password|pwd|secret|xc|k)\s*=\s*['"]([A-Za-z0-9_!@#$%^&*\-]{4,32})['"]"#)
-            .expect("valid assign regex")
-    });
-    let re_md5 = RE_MD5_CALL.get_or_init(|| {
-        Regex::new(r#"(?i)md5\s*\(\s*['"]([A-Za-z0-9_!@#$%^&*\-]{1,64})['"]\s*\)"#)
-            .expect("valid md5 regex")
-    });
-    let re_quoted = RE_QUOTED_HEX_OR_KEY.get_or_init(|| {
-        Regex::new(r#"['"]([0-9a-fA-F]{16}|[0-9a-fA-F]{32})['"]"#).expect("valid hex key regex")
-    });
+    let Some(re_sg) = cached_regex(
+        &RE_SUPERGLOBAL,
+        r#"\$_(?:POST|GET|REQUEST|COOKIE)\s*\[\s*['"]([A-Za-z0-9_]{1,32})['"]\s*\]"#,
+    ) else {
+        return Vec::new();
+    };
+    let Some(re_assign) = cached_regex(
+        &RE_ASSIGN,
+        r#"(?i)(?:\$|\b(?:var|let|const|String)\s+)(?:key|pass|password|pwd|secret|xc|k)\s*=\s*['"]([A-Za-z0-9_!@#$%^&*\-]{4,32})['"]"#,
+    ) else {
+        return Vec::new();
+    };
+    let Some(re_md5) = cached_regex(
+        &RE_MD5_CALL,
+        r#"(?i)md5\s*\(\s*['"]([A-Za-z0-9_!@#$%^&*\-]{1,64})['"]\s*\)"#,
+    ) else {
+        return Vec::new();
+    };
+    let Some(re_quoted) = cached_regex(
+        &RE_QUOTED_HEX_OR_KEY,
+        r#"['"]([0-9a-fA-F]{16}|[0-9a-fA-F]{32})['"]"#,
+    ) else {
+        return Vec::new();
+    };
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
@@ -908,20 +659,36 @@ fn is_degenerate_xor_plaintext(pt: &[u8], key: &[u8]) -> bool {
     false
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// ASCII case-insensitive substring test without allocating a lowercase copy.
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|w| {
+        w.iter()
+            .zip(needle_lower)
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
 fn has_strong_webshell_marker(bytes: &[u8]) -> bool {
     if bytes.starts_with(b"\xca\xfe\xba\xbe") {
         return true; // JVM class bytecode (Behinder/AntSword JSP)
     }
-    if let Some(gz) = try_gunzip_capped(bytes)
+    if bytes.starts_with(b"\x1f\x8b")
+        && let Some(gz) = try_gunzip_capped(bytes)
         && !gz.corrupt
         && (is_readable_payload(&gz.bytes) || gz.bytes.starts_with(b"\xca\xfe\xba\xbe"))
     {
         return true;
     }
-    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
-    let low = sample.to_ascii_lowercase();
+    let sample = &bytes[..bytes.len().min(2048)];
     // Behinder v4 JSON envelope requires both "status" and "msg"
-    if low.contains("\"status\"") && low.contains("\"msg\"") {
+    if contains_ascii_ci(sample, b"\"status\"") && contains_ascii_ci(sample, b"\"msg\"") {
         return true;
     }
     const STRONG_MARKERS: &[&str] = &[
@@ -961,7 +728,9 @@ fn has_strong_webshell_marker(bytes: &[u8]) -> bool {
         "->|",
         "|<-",
     ];
-    STRONG_MARKERS.iter().any(|m| low.contains(m))
+    STRONG_MARKERS
+        .iter()
+        .any(|m| contains_ascii_ci(sample, m.as_bytes()))
 }
 
 fn looks_like_webshell_plaintext(bytes: &[u8]) -> bool {
@@ -986,8 +755,18 @@ fn try_gunzip_capped(data: &[u8]) -> Option<GunzipOutput> {
             Ok(n) => {
                 let take = n.min(MAX_GZIP_OUTPUT_BYTES.saturating_sub(out.len()));
                 out.extend_from_slice(&buf[..take]);
-                if take < n || out.len() >= MAX_GZIP_OUTPUT_BYTES {
+                if take < n {
                     capped = true;
+                    break;
+                }
+                if out.len() >= MAX_GZIP_OUTPUT_BYTES {
+                    // Probe 1 more byte so exact 256 KiB streams are not falsely marked capped.
+                    let mut probe = [0u8; 1];
+                    match dec.read(&mut probe) {
+                        Ok(0) => {}
+                        Ok(_) => capped = true,
+                        Err(_) => corrupt = true,
+                    }
                     break;
                 }
             }
@@ -1072,6 +851,8 @@ struct DecryptBudget {
     bytes_left: Cell<usize>,
     global_attempts_left: Cell<usize>,
     global_bytes_left: Cell<usize>,
+    stage_attempts_left: Cell<usize>,
+    stage_bytes_left: Cell<usize>,
 }
 
 impl DecryptBudget {
@@ -1081,6 +862,8 @@ impl DecryptBudget {
             bytes_left: Cell::new(bytes),
             global_attempts_left: Cell::new(attempts),
             global_bytes_left: Cell::new(bytes),
+            stage_attempts_left: Cell::new(usize::MAX),
+            stage_bytes_left: Cell::new(usize::MAX),
         }
     }
 
@@ -1093,6 +876,21 @@ impl DecryptBudget {
             .set(MAX_DECRYPT_ATTEMPTS_PER_TXN.min(self.global_attempts_left.get()));
         self.bytes_left
             .set(MAX_DECRYPT_BYTES_PER_TXN.min(self.global_bytes_left.get()));
+        self.end_stage();
+    }
+
+    fn txn_remaining(&self) -> (usize, usize) {
+        (self.attempts_left.get(), self.bytes_left.get())
+    }
+
+    fn begin_stage(&self, attempts: usize, bytes: usize) {
+        self.stage_attempts_left.set(attempts);
+        self.stage_bytes_left.set(bytes);
+    }
+
+    fn end_stage(&self) {
+        self.stage_attempts_left.set(usize::MAX);
+        self.stage_bytes_left.set(usize::MAX);
     }
 
     fn consume(&self, bytes: usize) -> bool {
@@ -1100,14 +898,77 @@ impl DecryptBudget {
         let txn_bytes = self.bytes_left.get();
         let global_attempts = self.global_attempts_left.get();
         let global_bytes = self.global_bytes_left.get();
-        if attempts == 0 || txn_bytes < bytes || global_attempts == 0 || global_bytes < bytes {
+        let stage_attempts = self.stage_attempts_left.get();
+        let stage_bytes = self.stage_bytes_left.get();
+        if attempts == 0
+            || txn_bytes < bytes
+            || global_attempts == 0
+            || global_bytes < bytes
+            || stage_attempts == 0
+            || stage_bytes < bytes
+        {
             return false;
         }
         self.attempts_left.set(attempts - 1);
         self.bytes_left.set(txn_bytes - bytes);
         self.global_attempts_left.set(global_attempts - 1);
         self.global_bytes_left.set(global_bytes - bytes);
+        self.stage_attempts_left.set(stage_attempts - 1);
+        self.stage_bytes_left.set(stage_bytes - bytes);
         true
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Block16Cipher {
+    AesEcb,
+    AesCbcZeroIv,
+    AesCbcKeyIv,
+    Sm4Ecb,
+}
+
+impl Block16Cipher {
+    const ALL: [Self; 4] = [
+        Self::AesEcb,
+        Self::AesCbcZeroIv,
+        Self::AesCbcKeyIv,
+        Self::Sm4Ecb,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::AesEcb => "AES-128-ECB",
+            Self::AesCbcZeroIv => "AES-128-CBC(zero-iv)",
+            Self::AesCbcKeyIv => "AES-128-CBC(iv=key)",
+            Self::Sm4Ecb => "SM4-ECB",
+        }
+    }
+
+    fn decrypt_once(self, ct: &[u8], scratch: &mut Vec<u8>, k16: &[u8; 16]) -> Option<usize> {
+        if scratch.len() < ct.len() {
+            scratch.resize(ct.len(), 0);
+        }
+        scratch[..ct.len()].copy_from_slice(ct);
+        let zero_iv = [0u8; 16];
+        let buf = &mut scratch[..ct.len()];
+        match self {
+            Self::AesEcb => Aes128EcbDec::new(&(*k16).into())
+                .decrypt_padded::<Pkcs7>(buf)
+                .ok()
+                .map(|pt| pt.len()),
+            Self::AesCbcZeroIv => Aes128CbcDec::new(&(*k16).into(), &zero_iv.into())
+                .decrypt_padded::<Pkcs7>(buf)
+                .ok()
+                .map(|pt| pt.len()),
+            Self::AesCbcKeyIv => Aes128CbcDec::new(&(*k16).into(), &(*k16).into())
+                .decrypt_padded::<Pkcs7>(buf)
+                .ok()
+                .map(|pt| pt.len()),
+            Self::Sm4Ecb => Sm4EcbDec::new(&(*k16).into())
+                .decrypt_padded::<Pkcs7>(buf)
+                .ok()
+                .map(|pt| pt.len()),
+        }
     }
 }
 
@@ -1116,142 +977,134 @@ fn try_decrypt_ciphertext(
     keys: &[DerivedKey],
     try_xor: bool,
     budget: &DecryptBudget,
+    cancel: Option<&AtomicBool>,
 ) -> Option<DecryptHit> {
-    if ct.is_empty() || ct.len() > MAX_DECRYPT_CIPHERTEXT_BYTES {
+    if ct.is_empty() || ct.len() > MAX_DECRYPT_CIPHERTEXT_BYTES || is_cancelled(cancel) {
         return None;
     }
+    let ct_len = ct.len();
+    let block16_ok = ct_len.is_multiple_of(16);
+    let block8_ok = ct_len.is_multiple_of(8);
+    if !block16_ok && !block8_ok && !(try_xor && ct_len >= 8) {
+        return None;
+    }
+    // Reuse one ciphertext scratch buffer across every key/cipher attempt.
+    let mut scratch = vec![0u8; ct_len];
     for k in keys {
-        if let Some(k16) = k.bytes16 {
-            // AES-128-ECB (Behinder v3/v4 PHP/JSP default)
-            if ct.len().is_multiple_of(16) {
-                if !budget.consume(ct.len()) {
+        if is_cancelled(cancel) {
+            return None;
+        }
+        if block16_ok && let Some(k16) = k.bytes16 {
+            for cipher in Block16Cipher::ALL {
+                if is_cancelled(cancel) {
                     return None;
                 }
-                let mut buf = ct.to_vec();
-                if let Ok(pt) = Aes128EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
-                    && !is_key_echo_or_constant(pt, &k16)
-                    && looks_like_webshell_plaintext(pt)
-                {
-                    return Some(DecryptHit {
-                        cipher: "AES-128-ECB",
-                        key_label: k.label.clone(),
-                        strong_marker: has_strong_webshell_marker(pt),
-                        plaintext: pt.to_vec(),
-                    });
-                }
-                // AES-128-CBC with zero IV (Behinder v3/v4 variant)
-                if !budget.consume(ct.len()) {
+                if !budget.consume(ct_len) {
                     return None;
                 }
-                let zero_iv = [0u8; 16];
-                let mut buf = ct.to_vec();
-                if let Ok(pt) = Aes128CbcDec::new(&k16.into(), &zero_iv.into())
-                    .decrypt_padded::<Pkcs7>(&mut buf)
-                    && !is_key_echo_or_constant(pt, &k16)
-                    && looks_like_webshell_plaintext(pt)
-                {
+                let Some(pt_len) = cipher.decrypt_once(ct, &mut scratch, &k16) else {
+                    continue;
+                };
+                let pt = &scratch[..pt_len];
+                let strong = has_strong_webshell_marker(pt);
+                if !is_key_echo_or_constant(pt, &k16) && (strong || is_readable_payload(pt)) {
+                    let plaintext = pt.to_vec();
                     return Some(DecryptHit {
-                        cipher: "AES-128-CBC(zero-iv)",
+                        cipher: cipher.name(),
                         key_label: k.label.clone(),
-                        strong_marker: has_strong_webshell_marker(pt),
-                        plaintext: pt.to_vec(),
-                    });
-                }
-                // AES-128-CBC with IV == key (Godzilla default)
-                if !budget.consume(ct.len()) {
-                    return None;
-                }
-                let mut buf = ct.to_vec();
-                if let Ok(pt) =
-                    Aes128CbcDec::new(&k16.into(), &k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
-                    && !is_key_echo_or_constant(pt, &k16)
-                    && looks_like_webshell_plaintext(pt)
-                {
-                    return Some(DecryptHit {
-                        cipher: "AES-128-CBC(iv=key)",
-                        key_label: k.label.clone(),
-                        strong_marker: has_strong_webshell_marker(pt),
-                        plaintext: pt.to_vec(),
-                    });
-                }
-                // SM4-ECB (Behinder custom / domestic cipher Webshells)
-                if !budget.consume(ct.len()) {
-                    return None;
-                }
-                let mut buf = ct.to_vec();
-                if let Ok(pt) = Sm4EcbDec::new(&k16.into()).decrypt_padded::<Pkcs7>(&mut buf)
-                    && !is_key_echo_or_constant(pt, &k16)
-                    && looks_like_webshell_plaintext(pt)
-                {
-                    return Some(DecryptHit {
-                        cipher: "SM4-ECB",
-                        key_label: k.label.clone(),
-                        strong_marker: has_strong_webshell_marker(pt),
-                        plaintext: pt.to_vec(),
+                        strong_marker: strong,
+                        plaintext,
                     });
                 }
             }
         }
         // DES-ECB (legacy / custom ASPX/Java Webshells)
-        if let Some(k8) = k.bytes8
-            && ct.len().is_multiple_of(8)
-        {
-            if !budget.consume(ct.len()) {
+        if block8_ok && let Some(k8) = k.bytes8 {
+            if is_cancelled(cancel) {
                 return None;
             }
-            let mut buf = ct.to_vec();
-            if let Ok(pt) = DesEcbDec::new(&k8.into()).decrypt_padded::<Pkcs7>(&mut buf)
-                && !is_key_echo_or_constant(pt, &k8)
-                && looks_like_webshell_plaintext(pt)
-            {
-                return Some(DecryptHit {
-                    cipher: "DES-ECB",
-                    key_label: k.label.clone(),
-                    strong_marker: has_strong_webshell_marker(pt),
-                    plaintext: pt.to_vec(),
-                });
+            if !budget.consume(ct_len) {
+                return None;
+            }
+            scratch.copy_from_slice(ct);
+            if let Ok(pt) = DesEcbDec::new(&k8.into()).decrypt_padded::<Pkcs7>(&mut scratch) {
+                let strong = has_strong_webshell_marker(pt);
+                if !is_key_echo_or_constant(pt, &k8) && (strong || is_readable_payload(pt)) {
+                    let plaintext = pt.to_vec();
+                    return Some(DecryptHit {
+                        cipher: "DES-ECB",
+                        key_label: k.label.clone(),
+                        strong_marker: strong,
+                        plaintext,
+                    });
+                }
             }
         }
         // XOR-16 fallbacks require strong Webshell markers and non-degenerate output to prevent key-echo FPs.
         if try_xor
-            && ct.len() >= 8
+            && ct_len >= 8
             && let Some(k16) = k.bytes16
         {
-            if !budget.consume(ct.len()) {
+            if is_cancelled(cancel) {
                 return None;
             }
-            let x1: Vec<u8> = ct
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ k16[(i + 1) & 15])
-                .collect();
-            if !is_degenerate_xor_plaintext(&x1, &k16) && has_strong_webshell_marker(&x1) {
-                return Some(DecryptHit {
-                    cipher: "XOR-16(i+1)",
-                    key_label: k.label.clone(),
-                    strong_marker: true,
-                    plaintext: x1,
-                });
-            }
-            if !budget.consume(ct.len()) {
+            if !budget.consume(ct_len) {
                 return None;
             }
-            let x0: Vec<u8> = ct
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ k16[i & 15])
-                .collect();
-            if !is_degenerate_xor_plaintext(&x0, &k16) && has_strong_webshell_marker(&x0) {
-                return Some(DecryptHit {
-                    cipher: "XOR-16(i)",
-                    key_label: k.label.clone(),
-                    strong_marker: true,
-                    plaintext: x0,
-                });
+            for (cipher_name, offset) in [("XOR-16(i+1)", 1usize), ("XOR-16(i)", 0usize)] {
+                if is_cancelled(cancel) {
+                    return None;
+                }
+                if offset == 0 && !budget.consume(ct_len) {
+                    return None;
+                }
+                for (i, &b) in ct.iter().enumerate() {
+                    scratch[i] = b ^ k16[(i + offset) & 15];
+                }
+                if !is_degenerate_xor_plaintext(&scratch, &k16)
+                    && has_strong_webshell_marker(&scratch)
+                {
+                    return Some(DecryptHit {
+                        cipher: cipher_name,
+                        key_label: k.label.clone(),
+                        strong_marker: true,
+                        plaintext: scratch,
+                    });
+                }
             }
         }
     }
     None
+}
+
+fn is_valid_b64_mid(mid: &[u8], min_len: usize) -> bool {
+    if mid.len() < min_len {
+        return false;
+    }
+    let mut saw_padding = false;
+    for &b in mid {
+        if b == b'=' {
+            saw_padding = true;
+            continue;
+        }
+        if saw_padding {
+            return false;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn b64_mid_decodes_readable(mid: &[u8]) -> bool {
+    let take = mid.len().min(4096);
+    let aligned = take - (take % 4);
+    let probe = if aligned >= 8 { &mid[..aligned] } else { mid };
+    let Ok(decoded) = base64_decode_lenient(probe) else {
+        return false;
+    };
+    !decoded.is_empty() && is_readable_payload(&decoded)
 }
 
 /// Extract `<hex_prefix><payload><hex_suffix>` envelopes used by Godzilla (16+16) & AntSword (6..16).
@@ -1272,20 +1125,16 @@ fn extract_hex_envelope(body: &[u8]) -> Option<(&str, &[u8], &str)> {
             .all(|b| b.is_ascii_hexdigit())
     {
         let mid = &bytes[16..bytes.len() - 16];
-        let valid_mid = mid
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
-        let valid_eq = match mid.iter().position(|&b| b == b'=') {
-            None => true,
-            Some(pos) => mid[pos..].iter().all(|&b| b == b'='),
-        };
-        if valid_mid && valid_eq && mid.len() >= 8 {
+        if is_valid_b64_mid(mid, 8) {
             let prefix = std::str::from_utf8(&bytes[..16]).ok()?;
             let suffix = std::str::from_utf8(&bytes[bytes.len() - 16..]).ok()?;
             return Some((prefix, mid, suffix));
         }
     }
-    // 2. Variable-length AntSword hex delimiters (6..=16): greedy prefix, greedy suffix, non-greedy mid.
+    // 2. Variable-length AntSword hex delimiters (6..=16). Delimiter runs are not
+    // blindly greedy: a Base64 payload may itself start/end with hex digits, so
+    // test shorter delimiter splits first and prefer a split whose payload decodes
+    // to readable bytes instead of misaligning the payload boundary.
     let lead_hex = bytes.iter().take_while(|b| b.is_ascii_hexdigit()).count();
     let trail_hex = bytes
         .iter()
@@ -1295,26 +1144,32 @@ fn extract_hex_envelope(body: &[u8]) -> Option<(&str, &[u8], &str)> {
     if lead_hex < 6 || trail_hex < 6 {
         return None;
     }
-    let p_len = lead_hex.min(16);
-    let s_len = trail_hex.min(16);
-    if p_len + s_len + 12 > bytes.len() {
-        return None;
+    let max_p = lead_hex.min(16);
+    let max_s = trail_hex.min(16);
+    let mut fallback: Option<(usize, usize)> = None;
+    let mut readable: Option<(usize, usize)> = None;
+    'candidates: for p_len in 6..=max_p {
+        for s_len in 6..=max_s {
+            if p_len + s_len + 12 > bytes.len() {
+                continue;
+            }
+            let mid = &bytes[p_len..bytes.len() - s_len];
+            if !is_valid_b64_mid(mid, 12) {
+                continue;
+            }
+            if fallback.is_none() {
+                fallback = Some((p_len, s_len));
+            }
+            if b64_mid_decodes_readable(mid) {
+                readable = Some((p_len, s_len));
+                break 'candidates;
+            }
+        }
     }
-    let mid = &bytes[p_len..bytes.len() - s_len];
-    if !mid
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
-    {
-        return None;
-    }
-    if let Some(pos) = mid.iter().position(|&b| b == b'=')
-        && mid[pos..].iter().any(|&b| b != b'=')
-    {
-        return None;
-    }
+    let (p_len, s_len) = readable.or(fallback)?;
     let prefix = std::str::from_utf8(&bytes[..p_len]).ok()?;
     let suffix = std::str::from_utf8(&bytes[bytes.len() - s_len..]).ok()?;
-    Some((prefix, mid, suffix))
+    Some((prefix, &bytes[p_len..bytes.len() - s_len], suffix))
 }
 
 /// Check if a body is cleanly decodable Base64 (optional URL-decoding first).
@@ -1342,8 +1197,301 @@ fn try_extract_base64_body(raw: &[u8]) -> Option<Vec<u8>> {
     base64_decode_lenient(clean.as_bytes()).ok()
 }
 
-fn has_script_extension(path: &str) -> bool {
-    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+fn is_plausible_base64_value(value: &str) -> bool {
+    let bytes = value.trim().as_bytes();
+    if bytes.len() < 16 || bytes.len() > MAX_WEBSHELL_BODY_BYTES.saturating_mul(2) {
+        return false;
+    }
+    let mut saw_padding = false;
+    for &b in bytes {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            saw_padding = true;
+            continue;
+        }
+        if saw_padding || !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_')) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_mostly_readable_bytes_auto(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut total = 0usize;
+    let mut printable = 0usize;
+    let mut non_ws = 0usize;
+    for ch in s.chars() {
+        total += 1;
+        if !ch.is_control() || matches!(ch, '\n' | '\r' | '\t') {
+            printable += 1;
+            if !ch.is_whitespace() {
+                non_ws += 1;
+            }
+        }
+    }
+    total > 0 && non_ws > 0 && printable * 10 >= total * 9
+}
+
+fn is_gzip_magic_bytes(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] == 0x1f && b[1] == 0x8b
+}
+
+fn is_zstd_magic_bytes(b: &[u8]) -> bool {
+    b.len() >= 4 && &b[..4] == b"\x28\xb5\x2f\xfd"
+}
+
+fn is_zlib_magic_bytes(b: &[u8]) -> bool {
+    b.len() >= 2 && b[0] == 0x78 && matches!(b[1], 0x01 | 0x5e | 0x9c | 0xda)
+}
+
+fn looks_like_hex_payload_bytes(b: &[u8]) -> bool {
+    let mut it = b
+        .iter()
+        .copied()
+        .filter(|&raw| !(raw.is_ascii_whitespace() || raw == b':' || raw == b'-'))
+        .peekable();
+    let Some(first) = it.next() else {
+        return false;
+    };
+    let mut hex_count = 0usize;
+    if first == b'0' && matches!(it.peek(), Some(b'x' | b'X')) {
+        it.next();
+    } else if first.is_ascii_hexdigit() {
+        hex_count += 1;
+    } else {
+        return false;
+    }
+    for raw in it {
+        if !raw.is_ascii_hexdigit() {
+            return false;
+        }
+        hex_count += 1;
+    }
+    hex_count >= 8 && hex_count.is_multiple_of(2)
+}
+
+fn looks_like_b64_payload_bytes(b: &[u8]) -> bool {
+    let mut stripped_len = 0usize;
+    let mut last = 0u8;
+    let mut has_padding = false;
+    let mut has_b64_sym = false;
+    let mut has_url_sym = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for &c in b {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_' | b'=')) {
+            return false;
+        }
+        stripped_len += 1;
+        last = c;
+        match c {
+            b'+' | b'/' => has_b64_sym = true,
+            b'-' | b'_' => has_url_sym = true,
+            b'=' => has_padding = true,
+            b'A'..=b'Z' => has_upper = true,
+            b'a'..=b'z' => has_lower = true,
+            b'0'..=b'9' => has_digit = true,
+            _ => {}
+        }
+    }
+    if stripped_len < 8 {
+        return false;
+    }
+    has_padding = has_padding && last == b'=';
+    if has_padding || has_b64_sym {
+        return true;
+    }
+    if !stripped_len.is_multiple_of(4) || stripped_len < 16 {
+        return false;
+    }
+    let classes = (has_upper as u8) + (has_lower as u8) + (has_digit as u8) + (has_url_sym as u8);
+    classes >= 2 && (has_upper || has_digit || has_url_sym)
+}
+
+fn looks_like_b32_payload_bytes(b: &[u8]) -> bool {
+    let mut stripped_len = 0usize;
+    let mut last = 0u8;
+    let mut has_digit = false;
+    for &c in b {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let u = c.to_ascii_uppercase();
+        if !matches!(u, b'A'..=b'Z' | b'2'..=b'7' | b'=') {
+            return false;
+        }
+        stripped_len += 1;
+        last = c;
+        if matches!(c, b'2'..=b'7') {
+            has_digit = true;
+        }
+    }
+    if stripped_len < 16 {
+        return false;
+    }
+    let has_padding = last == b'=';
+    has_padding || (stripped_len.is_multiple_of(8) && has_digit)
+}
+
+fn md5_digest16(bytes: &[u8]) -> [u8; 16] {
+    let digest = Md5::digest(bytes);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Bytes-only bounded auto decoder for custom high-entropy Webshell payloads.
+///
+/// Mirrors the decode pipeline detection order while enforcing
+/// [`CUSTOM_DECODE_LIMITS`] and never materializing the unused lossy
+/// `DecodeResult::final_text` string copy of the payload.
+fn auto_decode_webshell_bytes(input: &[u8], cancel: Option<&AtomicBool>) -> (Vec<u8>, usize) {
+    let limits = CUSTOM_DECODE_LIMITS;
+    let mut current = input[..input.len().min(limits.max_step_bytes)].to_vec();
+    let mut step_count = 0usize;
+    let orig_len = input.len().max(1);
+    let max_expanded = orig_len.saturating_mul(limits.max_expansion_ratio.max(1));
+    let step_cap = limits.max_step_bytes.min(max_expanded);
+    let expansion_limited = max_expanded <= limits.max_step_bytes;
+    let mut seen: HashSet<[u8; 16]> = HashSet::new();
+    seen.insert(md5_digest16(&current));
+
+    for _depth in 0..limits.max_depth {
+        if is_cancelled(cancel) || current.is_empty() {
+            break;
+        }
+        let mut chosen: Option<(Vec<u8>, bool, [u8; 16])> = None;
+
+        if is_gzip_magic_bytes(&current) {
+            if let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::GzipDecompress, step_cap)
+                && !out.is_empty()
+            {
+                let digest = md5_digest16(&out);
+                if !seen.contains(&digest) {
+                    chosen = Some((out, trunc, digest));
+                }
+            }
+        } else if is_zstd_magic_bytes(&current) {
+            if let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::ZstdDecompress, step_cap)
+                && !out.is_empty()
+            {
+                let digest = md5_digest16(&out);
+                if !seen.contains(&digest) {
+                    chosen = Some((out, trunc, digest));
+                }
+            }
+        } else if is_zlib_magic_bytes(&current)
+            && let Ok((out, trunc)) =
+                apply_decode_op(&current, &DecodeOp::DeflateDecompress, step_cap)
+            && !out.is_empty()
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+
+        if chosen.is_none()
+            && current.contains(&b'%')
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::UrlDecode, step_cap)
+            && out != current
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+        if chosen.is_none()
+            && (current.windows(2).any(|w| w == b"\\u" || w == b"\\x"))
+            && let Ok((out, trunc)) =
+                apply_decode_op(&current, &DecodeOp::UnicodeUnescape, step_cap)
+            && out != current
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+        if chosen.is_none()
+            && current.contains(&b'&')
+            && current.contains(&b';')
+            && let Ok((out, trunc)) =
+                apply_decode_op(&current, &DecodeOp::HtmlEntityDecode, step_cap)
+            && out != current
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+        if chosen.is_none()
+            && looks_like_hex_payload_bytes(&current)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::HexDecode, step_cap)
+            && (is_mostly_readable_bytes_auto(&out)
+                || is_gzip_magic_bytes(&out)
+                || is_zstd_magic_bytes(&out)
+                || is_zlib_magic_bytes(&out))
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+        if chosen.is_none()
+            && looks_like_b64_payload_bytes(&current)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::Base64Decode, step_cap)
+            && (is_mostly_readable_bytes_auto(&out)
+                || is_gzip_magic_bytes(&out)
+                || is_zstd_magic_bytes(&out)
+                || is_zlib_magic_bytes(&out))
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+        if chosen.is_none()
+            && looks_like_b32_payload_bytes(&current)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::Base32Decode, step_cap)
+            && (is_mostly_readable_bytes_auto(&out)
+                || is_gzip_magic_bytes(&out)
+                || is_zstd_magic_bytes(&out)
+                || is_zlib_magic_bytes(&out))
+        {
+            let digest = md5_digest16(&out);
+            if !seen.contains(&digest) {
+                chosen = Some((out, trunc, digest));
+            }
+        }
+
+        let Some((next, truncated, digest)) = chosen else {
+            break;
+        };
+        if next.len() > max_expanded || (truncated && expansion_limited) {
+            break;
+        }
+        step_count += 1;
+        seen.insert(digest);
+        current = next;
+        if truncated {
+            break;
+        }
+    }
+
+    (current, step_count)
+}
+
+fn path_has_script_extension_lower(path_lower: &str) -> bool {
+    let p = path_lower.split('?').next().unwrap_or(path_lower);
     [
         ".php", ".php5", ".phtml", ".jsp", ".jspx", ".aspx", ".ashx", ".asp", ".do", ".action",
     ]
@@ -1351,8 +1499,13 @@ fn has_script_extension(path: &str) -> bool {
     .any(|ext| p.ends_with(ext))
 }
 
-fn is_normal_json_or_multipart(txn: &HttpTransaction, body: &[u8]) -> bool {
-    let ct = txn.req_content_type.to_ascii_lowercase();
+fn has_script_extension(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
+    path_has_script_extension_lower(&p)
+}
+
+fn is_normal_json_or_multipart(req_ct_low: &str, body: &[u8]) -> bool {
+    let ct = req_ct_low;
     if ct.contains("multipart/form-data")
         || ct.starts_with("image/")
         || ct.starts_with("video/")
@@ -1378,7 +1531,7 @@ fn is_normal_json_or_multipart(txn: &HttpTransaction, body: &[u8]) -> bool {
 }
 
 fn contains_script_features(text: &str) -> bool {
-    let low = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
     [
         "<?php",
         "<%@",
@@ -1401,7 +1554,7 @@ fn contains_script_features(text: &str) -> bool {
         "javascript:",
     ]
     .iter()
-    .any(|marker| low.contains(marker))
+    .any(|marker| contains_ascii_ci(bytes, marker.as_bytes()))
 }
 
 fn field_is_high_entropy_long(value: &str) -> bool {
@@ -1411,19 +1564,22 @@ fn field_is_high_entropy_long(value: &str) -> bool {
     if shannon_entropy(value.as_bytes()) >= 4.5 {
         return true;
     }
+    if !value.as_bytes().contains(&b'%') {
+        return false;
+    }
     let decoded = url_decode_bytes(value.as_bytes());
     decoded.len() >= 64 && shannon_entropy(&decoded) >= 4.5
 }
 
 fn is_likely_benign_form_or_compressed_json(
-    txn: &HttpTransaction,
+    req_ct_low: &str,
     req_lossy: &str,
     dec_bytes: Option<&[u8]>,
 ) -> bool {
     if req_lossy.is_empty() {
         return false;
     }
-    let ct = txn.req_content_type.to_ascii_lowercase();
+    let ct = req_ct_low;
     if ct.contains("application/x-www-form-urlencoded") {
         if contains_script_features(req_lossy) {
             return false;
@@ -1473,8 +1629,8 @@ fn is_likely_benign_form_or_compressed_json(
         return saw_boundary;
     }
     if let Some(b) = dec_bytes {
-        let trimmed = String::from_utf8_lossy(b);
-        let t = trimmed.trim_start();
+        let t = String::from_utf8_lossy(b);
+        let t = t.trim_start();
         if (t.starts_with('{') || t.starts_with('[')) && !contains_script_features(t) {
             return true;
         }
@@ -1521,37 +1677,24 @@ fn has_standard_encrypted_boundary(body: &[u8]) -> bool {
 /// Standard WinRM `/wsman` envelope traffic: suppress only the heuristic
 /// `CustomHighEntropy` fallback while keeping all known webshell detectors active.
 ///
-/// Suppression requires a genuine server-side response signal (WinRM response
-/// headers/status, strict SOAP/WinRM namespaces, or a matching encrypted
-/// multipart response) so a client cannot bypass detection with forged path,
-/// headers, or an `<?xml`/boundary request prefix alone.
-fn is_standard_winrm_wsman(txn: &HttpTransaction) -> bool {
-    let path = txn
-        .path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(txn.path.as_str())
-        .to_ascii_lowercase();
+/// Suppression requires the full WinRM `/wsman` envelope context: an exact
+/// `/wsman` path, a WinRM request content type, a 5985/5986 listener port, and
+/// at least one genuine server-side response signal (MS-HTTPAPI server header,
+/// WinRM `WWW-Authenticate`, strict SOAP/WinRM response namespaces, or a
+/// two-sided encrypted multipart boundary matched between request and
+/// response). Client-only headers, a forged XML request prefix, or partial
+/// headers therefore never suppress custom high-entropy detection.
+fn is_standard_winrm_wsman(txn: &HttpTransaction, path_low: &str, req_ct_low: &str) -> bool {
+    let path = path_low.split(['?', '#']).next().unwrap_or(path_low);
     if path != "/wsman" {
         return false;
     }
 
-    let req_ct = txn.req_content_type.to_ascii_lowercase();
-    if !content_type_is_winrm(&req_ct) {
+    if !content_type_is_winrm(req_ct_low) {
         return false;
     }
 
-    let ua_is_winrm = header_val(&txn.req_headers, "User-Agent").is_some_and(|ua| {
-        let ua = ua.to_ascii_lowercase();
-        ua.contains("microsoft winrm") || ua.contains("windows remote management")
-    });
-    let auth_is_winrm = header_val(&txn.req_headers, "Authorization").is_some_and(|auth| {
-        let auth = auth.trim_start().to_ascii_lowercase();
-        ["negotiate ", "kerberos ", "credssp ", "ntlm "]
-            .iter()
-            .any(|prefix| auth.starts_with(prefix))
-    });
-    let host_is_winrm = {
+    let host_is_winrm_port = {
         let host = header_val(&txn.req_headers, "Host")
             .map(str::trim)
             .filter(|h| !h.is_empty())
@@ -1559,30 +1702,29 @@ fn is_standard_winrm_wsman(txn: &HttpTransaction) -> bool {
             .to_ascii_lowercase();
         host.ends_with(":5985") || host.ends_with(":5986")
     };
-    if !(ua_is_winrm || auth_is_winrm || host_is_winrm) {
+    if !host_is_winrm_port {
         return false;
     }
 
     let server_is_httpapi = header_val(&txn.resp_headers, "Server")
-        .is_some_and(|server| server.to_ascii_lowercase().contains("microsoft-httpapi"));
+        .is_some_and(|server| contains_ascii_ci(server.as_bytes(), b"microsoft-httpapi"));
     let resp_ct = txn.content_type.to_ascii_lowercase();
-    let resp_ct_is_winrm = content_type_is_winrm(&resp_ct);
+    let resp_ct_is_winrm_multipart =
+        content_type_is_winrm(&resp_ct) && resp_ct.contains("multipart/encrypted");
     let www_auth_is_winrm =
         header_val(&txn.resp_headers, "WWW-Authenticate").is_some_and(|value| {
-            let value = value.to_ascii_lowercase();
-            ["negotiate", "kerberos", "credssp"]
+            let value = value.as_bytes();
+            const MARKERS: &[&[u8]] = &[b"negotiate", b"kerberos", b"credssp"];
+            MARKERS
                 .iter()
-                .any(|marker| value.contains(marker))
+                .any(|marker| contains_ascii_ci(value, marker))
         });
     let resp_soap_namespaces = has_strict_winrm_soap_namespaces(&txn.resp_body);
-    let resp_encrypted_boundary =
-        has_standard_encrypted_boundary(&txn.resp_body) && resp_ct.contains("multipart/encrypted");
+    let encrypted_boundary_matched = resp_ct_is_winrm_multipart
+        && (has_standard_encrypted_boundary(&txn.req_body)
+            || has_standard_encrypted_boundary(&txn.resp_body));
 
-    server_is_httpapi
-        || resp_ct_is_winrm
-        || www_auth_is_winrm
-        || resp_soap_namespaces
-        || resp_encrypted_boundary
+    server_is_httpapi || www_auth_is_winrm || resp_soap_namespaces || encrypted_boundary_matched
 }
 
 // ---------------------------------------------------------------------------
@@ -1642,10 +1784,9 @@ pub fn analyze_webshells_with_extra_keys(
         if out.len() >= MAX_WEBSHELL_FINDINGS {
             break;
         }
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if is_cancelled(cancel) {
             break;
         }
-        decrypt_budget.start_txn();
         if !txn.method.eq_ignore_ascii_case("POST") && !txn.method.eq_ignore_ascii_case("PUT") {
             continue;
         }
@@ -1657,10 +1798,26 @@ pub fn analyze_webshells_with_extra_keys(
         if req.is_empty() && resp.is_empty() {
             continue;
         }
+        decrypt_budget.start_txn();
+
         let req_entropy = shannon_entropy(req);
-        let resp_entropy = shannon_entropy(resp);
         let req_lossy = String::from_utf8_lossy(req);
         let resp_lossy = String::from_utf8_lossy(resp);
+        let req_ct_low = txn.req_content_type.to_ascii_lowercase();
+        let path_low = txn.path.to_ascii_lowercase();
+        let script_path = path_has_script_extension_lower(&path_low);
+
+        // Decode/lowercase request text once per transaction and share it across detectors.
+        let req_dec_bytes = url_decode_bytes(req_lossy.as_bytes());
+        let req_dec_owned = String::from_utf8_lossy(&req_dec_bytes);
+        let has_ctrl_x01 = req_dec_owned.as_bytes().contains(&0x01);
+        let req_clean: Cow<'_, str> = if req_dec_owned.chars().any(|c| c.is_control()) {
+            Cow::Owned(req_dec_owned.chars().filter(|c| !c.is_control()).collect())
+        } else {
+            Cow::Borrowed(req_dec_owned.as_ref())
+        };
+        let req_low = req_clean.to_ascii_lowercase();
+
         let post_count = path_post_counts
             .get(&(txn.host.as_str(), txn.path.as_str()))
             .copied()
@@ -1673,11 +1830,14 @@ pub fn analyze_webshells_with_extra_keys(
         if let Some(mut f) = detect_chopper_or_oneliner(
             txn,
             resp,
-            &req_lossy,
+            &req_dec_owned,
+            &req_clean,
+            &req_low,
             &resp_lossy,
+            has_ctrl_x01,
             req_entropy,
-            resp_entropy,
             truncated,
+            cancel,
         ) {
             f.frame_number = frame_number;
             if seen.insert((
@@ -1695,13 +1855,13 @@ pub fn analyze_webshells_with_extra_keys(
         // 2. AntSword (蚁剑) & Modified nested PHP wrappers
         if let Some(mut f) = detect_antsword_or_modified(
             txn,
-            req,
             resp,
-            &req_lossy,
+            &req_dec_owned,
+            &req_low,
             &resp_lossy,
             req_entropy,
-            resp_entropy,
             truncated,
+            cancel,
         ) {
             f.frame_number = frame_number;
             if seen.insert((
@@ -1716,18 +1876,30 @@ pub fn analyze_webshells_with_extra_keys(
             continue;
         }
 
-        // 3. Godzilla (哥斯拉) — 16-hex envelope or keyed decrypt
-        if let Some(mut f) = detect_godzilla(
-            txn,
-            req,
-            resp,
-            &keys,
-            key_cfg.try_xor_fallback,
-            &decrypt_budget,
-            req_entropy,
-            resp_entropy,
-            truncated,
-        ) {
+        // 3. Godzilla (哥斯拉) — 16-hex envelope or keyed decrypt.
+        // Reserve at least half of the per-transaction decrypt budget for Behinder
+        // so a large dictionary in the Godzilla detector cannot starve it.
+        let godzilla_finding = {
+            let (remaining_attempts, remaining_bytes) = decrypt_budget.txn_remaining();
+            let godzilla_attempts = remaining_attempts / 2;
+            let godzilla_bytes = remaining_bytes / 2;
+            decrypt_budget.begin_stage(godzilla_attempts, godzilla_bytes);
+            let result = detect_godzilla(
+                txn,
+                req,
+                resp,
+                &keys,
+                key_cfg.try_xor_fallback,
+                &decrypt_budget,
+                req_entropy,
+                shannon_entropy(resp),
+                truncated,
+                cancel,
+            );
+            decrypt_budget.end_stage();
+            result
+        };
+        if let Some(mut f) = godzilla_finding {
             f.frame_number = frame_number;
             if seen.insert((
                 txn.stream_id,
@@ -1749,9 +1921,11 @@ pub fn analyze_webshells_with_extra_keys(
             &keys,
             key_cfg.try_xor_fallback,
             &decrypt_budget,
+            &req_ct_low,
             req_entropy,
-            resp_entropy,
+            shannon_entropy(resp),
             truncated,
+            cancel,
         ) {
             f.frame_number = frame_number;
             if seen.insert((
@@ -1766,12 +1940,19 @@ pub fn analyze_webshells_with_extra_keys(
             continue;
         }
 
+        if is_cancelled(cancel) {
+            break;
+        }
+
         // 5. Modified / High-Entropy unknown Webshell (strictly guarded against JSON/multipart/media/login FPs)
-        let path_low = txn.path.to_ascii_lowercase();
-        if !is_normal_json_or_multipart(txn, req)
-            && !is_likely_benign_form_or_compressed_json(txn, &req_lossy, None)
-            && !is_standard_winrm_wsman(txn)
-            && (has_script_extension(&txn.path) || post_count >= 2)
+        let is_form_ct = req_ct_low.contains("application/x-www-form-urlencoded")
+            || req_ct_low.contains("multipart/form-data");
+        let benign_form =
+            is_form_ct && is_likely_benign_form_or_compressed_json(&req_ct_low, &req_lossy, None);
+        if !is_normal_json_or_multipart(&req_ct_low, req)
+            && !benign_form
+            && !is_standard_winrm_wsman(txn, &path_low, &req_ct_low)
+            && (script_path || post_count >= 2)
             && (req_entropy >= 5.0
                 || (req_entropy >= 4.4
                     && req.len() >= 120
@@ -1780,18 +1961,20 @@ pub fn analyze_webshells_with_extra_keys(
             && !path_low.contains("/wp-login")
             && !path_low.contains("/media/upload")
         {
-            let auto_req = auto_decode(req, &crate::decode::DecodeLimits::default());
-            if is_likely_benign_form_or_compressed_json(
-                txn,
-                &req_lossy,
-                Some(&auto_req.final_bytes),
-            ) {
+            let (dec_bytes, dec_steps) = auto_decode_webshell_bytes(req, cancel);
+            if !is_form_ct
+                && is_likely_benign_form_or_compressed_json(
+                    &req_ct_low,
+                    &req_lossy,
+                    Some(&dec_bytes),
+                )
+            {
                 continue;
             }
             // Skip raw gzip/zlib-compressed payloads that decoded cleanly without script markers.
             let is_gzip_telemetry = req.starts_with(b"\x1f\x8b")
-                && !auto_req.steps.is_empty()
-                && !looks_like_webshell_plaintext(&auto_req.final_bytes);
+                && dec_steps > 0
+                && !looks_like_webshell_plaintext(&dec_bytes);
             if is_gzip_telemetry {
                 continue;
             }
@@ -1802,19 +1985,18 @@ pub fn analyze_webshells_with_extra_keys(
             if post_count >= 2 {
                 indicators.push(format!("同路径重复 POST {post_count} 次"));
             }
-            if has_script_extension(&txn.path) {
+            if script_path {
                 indicators.push("目标为动态脚本路径".to_string());
             }
-            let dec_req =
-                if !auto_req.steps.is_empty() && is_readable_payload(&auto_req.final_bytes) {
-                    indicators.push(format!("自动解码成功 ({} 步)", auto_req.steps.len()));
-                    Some(preview_bytes(
-                        &auto_req.final_bytes,
-                        MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES,
-                    ))
-                } else {
-                    None
-                };
+            let dec_req = if dec_steps > 0 && is_readable_payload(&dec_bytes) {
+                indicators.push(format!("自动解码成功 ({dec_steps} 步)"));
+                Some(preview_bytes(
+                    &dec_bytes,
+                    MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES,
+                ))
+            } else {
+                None
+            };
             let f = WebshellFinding {
                 stream_id: txn.stream_id,
                 frame_number,
@@ -1833,7 +2015,7 @@ pub fn analyze_webshells_with_extra_keys(
                 decrypted_request: dec_req,
                 decrypted_response: None,
                 entropy_req: req_entropy,
-                entropy_resp: resp_entropy,
+                entropy_resp: shannon_entropy(resp),
                 truncated,
             };
             if seen.insert((
@@ -1862,18 +2044,15 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn detect_chopper_or_oneliner(
     txn: &HttpTransaction,
     resp_raw: &[u8],
-    req_lossy: &str,
+    req_dec: &str,
+    req_clean: &str,
+    req_low: &str,
     resp_lossy: &str,
+    has_ctrl_x01: bool,
     req_entropy: f32,
-    resp_entropy: f32,
     truncated: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<WebshellFinding> {
-    let req_dec_bytes = url_decode_bytes(req_lossy.as_bytes());
-    let req_dec = String::from_utf8_lossy(&req_dec_bytes);
-    // Strip control bytes like \x01 inserted by Chopper/菜刀 to evade WAF (`@eval\x01(base64_decode(...))`).
-    let req_clean: String = req_dec.chars().filter(|c| !c.is_control()).collect();
-    let low = req_clean.to_ascii_lowercase();
-
     // Require ordered `->|` followed by `|<-` in raw response bytes.
     let resp_delim_slice = find_bytes(resp_raw, b"->|").and_then(|s| {
         let after = &resp_raw[s + 3..];
@@ -1889,22 +2068,32 @@ fn detect_chopper_or_oneliner(
             .rposition(|b| !b.is_ascii_whitespace())
             .is_some_and(|i| resp_raw[..=i].ends_with(b"|<-"));
 
+    let low = req_low;
     let has_eval_b64 = low.contains("eval(base64_decode(")
         || low.contains("assert(base64_decode(")
         || (low.contains("@eval(") && low.contains("$_post"));
     let has_dropper = low.contains("file_put_contents(") && low.contains("base64_decode(");
     let has_x_at_y = resp_lossy.contains("X@Y");
-    let has_ctrl_x01 = req_dec.bytes().any(|b| b == 0x01);
+
+    // Lightweight feature pre-check: without any Chopper/one-liner marker there is
+    // no need to Base64-decode every form parameter in the request body.
+    if !(has_chopper_resp || has_x_at_y || has_eval_b64 || has_dropper) {
+        return None;
+    }
 
     // Decode first large Base64 parameter (e.g. `action=...`, `z0=...`, or `base64_decode("...")`)
     let mut dec_req_parts = Vec::new();
     let mut has_chopper_param_payload = false;
     for pair in req_dec.split('&') {
+        if is_cancelled(cancel) {
+            return None;
+        }
         if let Some((k, v)) = pair.split_once('=') {
             let k_low = k.to_ascii_lowercase();
             let is_chopper_name = matches!(k_low.as_str(), "z0" | "z1" | "z2" | "action");
             if !k.eq_ignore_ascii_case("a")
                 && v.len() >= 16
+                && is_plausible_base64_value(v)
                 && let Ok(bytes) = base64_decode_lenient(v.as_bytes())
                 && is_readable_payload(&bytes)
             {
@@ -2018,22 +2207,23 @@ fn detect_chopper_or_oneliner(
         },
         matched_key: None,
         indicators,
-        request_preview: preview_str(&req_clean, 320),
+        request_preview: preview_str(req_clean, 320),
         response_preview: preview_str(resp_lossy, 320),
         decrypted_request: (!dec_req_parts.is_empty()).then(|| dec_req_parts.join(" | ")),
         decrypted_response: dec_resp,
         entropy_req: req_entropy,
-        entropy_resp: resp_entropy,
+        entropy_resp: shannon_entropy(resp_raw),
         truncated,
     })
 }
 
 fn try_decode_antsword_nested_wrapper(req_dec: &str) -> Option<(String, String)> {
     // Matches `eval(base64_decode(strrev(urldecode('...'))))` (classic modified AntSword PHP wrapper).
-    static WRAP_RE: OnceLock<Regex> = OnceLock::new();
-    let re = WRAP_RE.get_or_init(|| {
-        Regex::new(r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*urldecode\s*\(\s*['"]([^'"]+)['"]"#).unwrap()
-    });
+    static WRAP_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = cached_regex(
+        &WRAP_RE,
+        r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*urldecode\s*\(\s*['"]([^'"]+)['"]"#,
+    )?;
     if let Some(cap) = re.captures(req_dec) {
         let inner = cap.get(1)?.as_str();
         let u = url_decode_bytes(inner.as_bytes());
@@ -2048,11 +2238,11 @@ fn try_decode_antsword_nested_wrapper(req_dec: &str) -> Option<(String, String)>
         }
     }
     // Also handle `eval(base64_decode(strrev('...')))` without urldecode
-    static WRAP_RE2: OnceLock<Regex> = OnceLock::new();
-    let re2 = WRAP_RE2.get_or_init(|| {
-        Regex::new(r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*['"]([^'"]+)['"]"#)
-            .unwrap()
-    });
+    static WRAP_RE2: OnceLock<Option<Regex>> = OnceLock::new();
+    let re2 = cached_regex(
+        &WRAP_RE2,
+        r#"(?is)eval\s*\(\s*base64_decode\s*\(\s*strrev\s*\(\s*['"]([^'"]+)['"]"#,
+    )?;
     if let Some(cap) = re2.captures(req_dec) {
         let inner = cap.get(1)?.as_str();
         let rev: Vec<u8> = inner.bytes().rev().collect();
@@ -2068,23 +2258,46 @@ fn try_decode_antsword_nested_wrapper(req_dec: &str) -> Option<(String, String)>
     None
 }
 
+fn antsword_b64_prefix_matches(rest: &[u8]) -> bool {
+    let take = rest.len().min(128);
+    let aligned = take - (take % 4);
+    let probe = if aligned >= 8 { &rest[..aligned] } else { rest };
+    let Ok(prefix) = base64_decode_lenient(probe) else {
+        return false;
+    };
+    if prefix.starts_with(b"\xca\xfe\xba\xbe") {
+        return true;
+    }
+    const PHP_MARKERS: &[&[u8]] = &[
+        b"@ini_set(\"display_errors\"",
+        b"@ini_set('display_errors'",
+        b"set_time_limit(0)",
+        b"asenc(",
+    ];
+    PHP_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ci(&prefix, marker))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detect_antsword_or_modified(
     txn: &HttpTransaction,
-    _req: &[u8],
     resp: &[u8],
-    req_lossy: &str,
+    req_dec: &str,
+    req_low: &str,
     resp_lossy: &str,
     req_entropy: f32,
-    resp_entropy: f32,
     truncated: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<WebshellFinding> {
-    let req_dec_bytes = url_decode_bytes(req_lossy.as_bytes());
-    let req_dec = String::from_utf8_lossy(&req_dec_bytes);
-    let low = req_dec.to_ascii_lowercase();
+    let low = req_low;
 
     // Case A: Modified wrapper `eval(base64_decode(strrev(urldecode('...'))))`
-    if let Some((chain, pt)) = try_decode_antsword_nested_wrapper(&req_dec) {
+    if low.contains("strrev")
+        && low.contains("base64_decode")
+        && low.contains("eval")
+        && let Some((chain, pt)) = try_decode_antsword_nested_wrapper(req_dec)
+    {
         let mut indicators = vec![format!("命中魔改嵌套执行链 `{chain}`")];
         let mut dec_resp = None;
         if let Some((p, mid, s)) = extract_hex_envelope(resp) {
@@ -2112,12 +2325,12 @@ fn detect_antsword_or_modified(
             cipher: chain,
             matched_key: None,
             indicators,
-            request_preview: preview_str(&req_dec, 320),
+            request_preview: preview_str(req_dec, 320),
             response_preview: preview_str(resp_lossy, 320),
             decrypted_request: Some(pt),
             decrypted_response: dec_resp,
             entropy_req: req_entropy,
-            entropy_resp: resp_entropy,
+            entropy_resp: shannon_entropy(resp),
             truncated,
         });
     }
@@ -2154,12 +2367,12 @@ fn detect_antsword_or_modified(
             cipher: "url-encode".to_string(),
             matched_key: None,
             indicators,
-            request_preview: preview_str(&req_dec, 320),
+            request_preview: preview_str(req_dec, 320),
             response_preview: preview_str(resp_lossy, 320),
-            decrypted_request: Some(preview_str(&req_dec, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)),
+            decrypted_request: Some(preview_str(req_dec, MAX_WEBSHELL_DECRYPTED_PREVIEW_BYTES)),
             decrypted_response: dec_resp,
             entropy_req: req_entropy,
-            entropy_resp: resp_entropy,
+            entropy_resp: shannon_entropy(resp),
             truncated,
         });
     }
@@ -2167,6 +2380,9 @@ fn detect_antsword_or_modified(
     // Case C: AntSword Base64 / Random-prefix(0..=4) + Base64 in form parameter
     // (covers both PHP `QGluaV9zZXQo...` and JSP `6WeXY2Nn...` -> JVM `0xCAFEBABE`).
     for pair in req_dec.split('&') {
+        if is_cancelled(cancel) {
+            return None;
+        }
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
@@ -2175,19 +2391,27 @@ fn detect_antsword_or_modified(
             continue;
         }
         for skip in 0..=4usize {
+            if is_cancelled(cancel) {
+                return None;
+            }
             if skip >= v_trim.len() {
                 break;
             }
-            let Ok(bytes) = base64_decode_lenient(&v_trim.as_bytes()[skip..]) else {
+            let rest = &v_trim.as_bytes()[skip..];
+            // Lightweight bounded prefix decode before allocating/decoding the full value.
+            if !antsword_b64_prefix_matches(rest) {
+                continue;
+            }
+            let Ok(bytes) = base64_decode_lenient(rest) else {
                 continue;
             };
             let is_jvm = bytes.starts_with(b"\xca\xfe\xba\xbe");
-            let dec_low =
-                String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).to_ascii_lowercase();
-            let is_php_as = dec_low.contains("@ini_set(\"display_errors\"")
-                || dec_low.contains("@ini_set('display_errors'")
-                || dec_low.contains("set_time_limit(0)")
-                || dec_low.contains("asenc(");
+            let dec_prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+            let is_php_as =
+                contains_ascii_ci(dec_prefix.as_bytes(), b"@ini_set(\"display_errors\"")
+                    || contains_ascii_ci(dec_prefix.as_bytes(), b"@ini_set('display_errors'")
+                    || contains_ascii_ci(dec_prefix.as_bytes(), b"set_time_limit(0)")
+                    || contains_ascii_ci(dec_prefix.as_bytes(), b"asenc(");
             if !is_jvm && !is_php_as {
                 continue;
             }
@@ -2227,12 +2451,12 @@ fn detect_antsword_or_modified(
                 },
                 matched_key: None,
                 indicators,
-                request_preview: preview_str(&req_dec, 320),
+                request_preview: preview_str(req_dec, 320),
                 response_preview: preview_str(resp_lossy, 320),
                 decrypted_request: Some(postprocess_decrypted(bytes)),
                 decrypted_response: dec_resp,
                 entropy_req: req_entropy,
-                entropy_resp: resp_entropy,
+                entropy_resp: shannon_entropy(resp),
                 truncated,
             });
         }
@@ -2252,6 +2476,7 @@ fn detect_godzilla(
     req_entropy: f32,
     resp_entropy: f32,
     truncated: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<WebshellFinding> {
     let (prefix, mid, suffix) = extract_hex_envelope(resp)?;
     // Godzilla strictly uses 16+16 hex chars (`md5(pass+key)[0..16]` and `[16..32]`).
@@ -2277,7 +2502,7 @@ fn detect_godzilla(
     let mut dec_resp = None;
 
     if let Some(ref ct) = resp_ct
-        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget)
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget, cancel)
     {
         matched_cipher = hit.cipher.to_string();
         matched_key = Some(hit.key_label);
@@ -2286,7 +2511,7 @@ fn detect_godzilla(
         indicators.push(format!("响应使用 {matched_cipher} 成功解密"));
     }
     if let Some(ref ct) = req_ct
-        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget)
+        && let Some(hit) = try_decrypt_ciphertext(ct, keys, try_xor, budget, cancel)
     {
         let c = hit.cipher;
         if matched_key.is_none() {
@@ -2367,31 +2592,32 @@ fn detect_behinder(
     keys: &[DerivedKey],
     try_xor: bool,
     budget: &DecryptBudget,
+    req_ct_low: &str,
     req_entropy: f32,
     resp_entropy: f32,
     truncated: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<WebshellFinding> {
     let req_ct = try_extract_base64_body(req);
     let resp_ct = try_extract_base64_body(resp);
-    let ct_header = txn.req_content_type.to_ascii_lowercase();
-    let is_v2_like = ct_header.contains("application/octet-stream")
+    let is_v2_like = req_ct_low.contains("application/octet-stream")
         && header_val(&txn.req_headers, "Accept")
             .is_some_and(|a| a.contains("image/gif, image/jpeg, *; q=.2"));
 
     // Fast path: raw Base64 ciphertext successfully decrypts with Behinder AES/SM4/DES/XOR key.
     let mut dec_req_hit = req_ct
         .as_deref()
-        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget));
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget, cancel));
     let mut dec_resp_hit = resp_ct
         .as_deref()
-        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget));
+        .and_then(|ct| try_decrypt_ciphertext(ct, keys, try_xor, budget, cancel));
 
     // Behinder v2 raw binary octet-stream ciphertext (without Base64)
     if dec_req_hit.is_none() && is_v2_like && !req.is_empty() {
-        dec_req_hit = try_decrypt_ciphertext(req, keys, try_xor, budget);
+        dec_req_hit = try_decrypt_ciphertext(req, keys, try_xor, budget, cancel);
     }
     if dec_resp_hit.is_none() && is_v2_like && !resp.is_empty() {
-        dec_resp_hit = try_decrypt_ciphertext(resp, keys, try_xor, budget);
+        dec_resp_hit = try_decrypt_ciphertext(resp, keys, try_xor, budget, cancel);
     }
 
     if dec_req_hit.is_none() && dec_resp_hit.is_none() && !is_v2_like {
@@ -3366,7 +3592,7 @@ mod tests {
         let f1 = analyze_webshells(&[mk_post(1, "/d.aspx", b64.as_bytes(), b"")], &cfg_raw8);
         assert_eq!(f1.len(), 1);
         assert_eq!(f1[0].cipher, "DES-ECB");
-        assert_eq!(f1[0].matched_key.as_deref(), Some("raw8:01234567"));
+        assert_eq!(f1[0].matched_key.as_deref(), Some("raw8:01***(len=8)"));
 
         let cfg_hex8 = WebshellKeyConfig {
             keys: vec!["3031323334353637".to_string()],
@@ -3376,7 +3602,7 @@ mod tests {
         let f2 = analyze_webshells(&[mk_post(2, "/d2.aspx", b64.as_bytes(), b"")], &cfg_hex8);
         assert_eq!(f2.len(), 1);
         assert_eq!(f2[0].cipher, "DES-ECB");
-        assert_eq!(f2[0].matched_key.as_deref(), Some("hex8:3031323334353637"));
+        assert_eq!(f2[0].matched_key.as_deref(), Some("hex8:30***(len=16)"));
 
         // Excess keys capped cleanly
         let many_keys = (0..100).map(|i| format!("k{i}")).collect();
@@ -3966,19 +4192,31 @@ mod tests {
 
         let zero_attempts = DecryptBudget::new(0, MAX_DECRYPT_CIPHERTEXT_BYTES);
         assert!(
-            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &zero_attempts)
-                .is_none()
+            try_decrypt_ciphertext(
+                &ct,
+                std::slice::from_ref(&right),
+                false,
+                &zero_attempts,
+                None
+            )
+            .is_none()
         );
 
         let too_few_bytes = DecryptBudget::new(16, ct.len() - 1);
         assert!(
-            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &too_few_bytes)
-                .is_none()
+            try_decrypt_ciphertext(
+                &ct,
+                std::slice::from_ref(&right),
+                false,
+                &too_few_bytes,
+                None
+            )
+            .is_none()
         );
 
         let enough = DecryptBudget::new(1, ct.len());
         assert!(
-            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &enough)
+            try_decrypt_ciphertext(&ct, std::slice::from_ref(&right), false, &enough, None)
                 .is_some_and(|hit| hit.cipher == "AES-128-ECB")
         );
 
@@ -3989,12 +4227,15 @@ mod tests {
                 &ct,
                 &[wrong.clone(), right.clone()],
                 false,
-                &cut_before_right
+                &cut_before_right,
+                None
             )
             .is_none()
         );
         let reaches_right = DecryptBudget::new(5, ct.len() * 8);
-        assert!(try_decrypt_ciphertext(&ct, &[wrong, right], false, &reaches_right).is_some());
+        assert!(
+            try_decrypt_ciphertext(&ct, &[wrong, right], false, &reaches_right, None).is_some()
+        );
     }
 
     #[test]
@@ -4150,38 +4391,14 @@ mod tests {
         std::fs::write(&a, b"key_a\n").unwrap();
         std::fs::write(&b, b"key_b\n").unwrap();
 
-        validate_key_file_ancestors(&a).expect("normal ancestors");
-        let id_a = key_file_win::file_id_from_path_no_reparse(&a).expect("pre id a");
-        let file_a = std::fs::File::open(&a).unwrap();
-        let open_a = key_file_win::file_id_from_handle(&file_a).expect("open id a");
+        crate::fs_safe::validate_ancestors_real_dirs(&a, "密钥文件").expect("normal ancestors");
+        let keys_a = load_webshell_key_file(&a).expect("regular key file a");
+        assert_eq!(keys_a, vec!["key_a".to_string()]);
+        let keys_b = load_webshell_key_file(&b).expect("regular key file b");
+        assert_eq!(keys_b, vec!["key_b".to_string()]);
         assert!(
-            key_file_win::verify_same_regular_file(id_a, open_a, &a).is_ok(),
-            "same regular file id must verify"
-        );
-        let id_b = key_file_win::file_id_from_path_no_reparse(&b).expect("pre id b");
-        assert!(
-            key_file_win::verify_same_regular_file(id_a, id_b, &a).is_err(),
-            "different file id must be rejected"
-        );
-        let reparse = key_file_win::WinFileId {
-            attributes: id_a.attributes | key_file_win::FILE_ATTRIBUTE_REPARSE_POINT,
-            ..id_a
-        };
-        assert!(
-            key_file_win::verify_same_regular_file(reparse, open_a, &a).is_err(),
-            "reparse attribute must be rejected"
-        );
-        assert!(
-            key_file_win::verify_same_regular_file(
-                id_a,
-                key_file_win::WinFileId {
-                    attributes: open_a.attributes | key_file_win::FILE_ATTRIBUTE_REPARSE_POINT,
-                    ..open_a
-                },
-                &a
-            )
-            .is_err(),
-            "open reparse attribute must be rejected"
+            load_webshell_key_file(&dir).is_err(),
+            "directory must be rejected as key file"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

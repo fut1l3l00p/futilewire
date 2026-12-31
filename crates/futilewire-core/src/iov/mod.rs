@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dbc::{DbcDatabase, DecodedDbcSignal, decode_can_signals};
+use crate::dbc::{DbcDatabase, DbcSignal, decode_can_signals_with};
 use crate::error::CoreError;
-use crate::model::{CaptureIndex, NO_STREAM, TransportProto};
+use crate::model::{CaptureIndex, NO_STREAM, TransportProto, linktype, proto};
 use crate::protocols::{CanFrameInfo, parse_packet, reparse_reassembled};
 use crate::web_audit::Severity;
 
@@ -24,8 +24,9 @@ mod tests;
 pub use self::parsers::probe_iov_packet;
 use self::parsers::{
     IsoTpOutcome, IsoTpReassembler, J1939Tracker, ParsedAnomaly, ParsedIovFrame,
-    is_common_non_someip_port, parse_can_diagnostic_pdu, parse_doip_datagram, parse_doip_stream,
-    parse_j1939_header, parse_someip_heuristic, parse_someip_stream,
+    is_common_non_someip_port, parse_can_diagnostic_pdu, parse_doip_datagram, parse_doip_header,
+    parse_doip_stream_checked, parse_j1939_header, parse_someip_heuristic,
+    parse_someip_stream_checked, someip_heuristic_matches, someip_prefix_matches,
 };
 
 /// Maximum stored IoV events.
@@ -293,7 +294,7 @@ struct Analyzer<'a> {
     total_can_fd_frames: u64,
     can_ids: BTreeMap<(u32, bool), CanIdAccum>,
     dbc_series: Vec<DbcSignalSeries>,
-    dbc_series_index: HashMap<(u32, bool, String), usize>,
+    dbc_series_index: HashMap<(u32, bool), HashMap<String, usize>>,
     iso_tp: IsoTpReassembler,
     j1939: J1939Tracker,
     proto_stats: BTreeMap<IovProtocol, ProtoAccum>,
@@ -395,20 +396,45 @@ impl<'a> Analyzer<'a> {
             if stream.proto != TransportProto::Tcp {
                 continue;
             }
-            let stream_kind = if stream.src_port == 13400 || stream.dst_port == 13400 {
+            let explicit_kind = if stream.src_port == 13400 || stream.dst_port == 13400 {
                 Some(StreamKind::DoIp)
             } else if stream.src_port == 30490 || stream.dst_port == 30490 {
                 Some(StreamKind::SomeIp)
             } else {
                 None
             };
-            let Some(kind) = stream_kind else {
-                continue;
-            };
             let pkt_list = index.packets_for_stream(stream.id);
             if pkt_list.is_empty() {
                 continue;
             }
+            let (kind, strict_probe) = if let Some(kind) = explicit_kind {
+                (kind, false)
+            } else {
+                let common_port = is_common_non_someip_port(stream.src_port)
+                    || is_common_non_someip_port(stream.dst_port);
+                match sniff_nonstandard_stream_kind(
+                    &mut self.file,
+                    index,
+                    pkt_list,
+                    common_port,
+                    self.cancel,
+                    &mut self.total_scan_bytes,
+                    &mut self.scan_truncated,
+                ) {
+                    Some(kind) => (kind, true),
+                    None => {
+                        if self.is_cancelled() {
+                            self.mark_cancelled();
+                            break;
+                        }
+                        if self.total_scan_bytes >= MAX_IOV_TOTAL_SCAN_BYTES {
+                            self.note_global_cap();
+                            break;
+                        }
+                        continue;
+                    }
+                }
+            };
             let max_dir_bytes = MAX_IOV_TCP_STREAM_BYTES.saturating_mul(2);
             let mut a2b: Vec<Segment> = Vec::new();
             let mut b2a: Vec<Segment> = Vec::new();
@@ -468,6 +494,13 @@ impl<'a> Analyzer<'a> {
                         parsed.l4_payload(normalized.as_ref())
                     };
                 if payload.is_empty() {
+                    let remaining = MAX_IOV_TOTAL_SCAN_BYTES.saturating_sub(self.total_scan_bytes);
+                    if remaining == 0 {
+                        self.scan_truncated = true;
+                        self.note_global_cap();
+                        break;
+                    }
+                    self.total_scan_bytes = self.total_scan_bytes.saturating_add(1);
                     continue;
                 }
                 let (segs, dir_bytes) = if is_b2a_pkt {
@@ -522,15 +555,16 @@ impl<'a> Analyzer<'a> {
                 }
                 let frame_number = segs[0].frame_number;
                 let ts_rel_us = segs[0].ts_rel_us;
-                let (buf, truncated) = reassemble_direction(segs);
-                if truncated {
+                let reassembled = reassemble_direction_spans(segs);
+                if reassembled.truncated {
                     self.scan_truncated = true;
                     self.push_note(format!(
-                        "流 {} 方向 {} 重组超过单流上限，已截断。",
+                        "流 {} 方向 {} 重组超过单流上限或存在缺段，已截断。",
                         stream.id,
                         if is_b2a { "B->A" } else { "A->B" }
                     ));
                 }
+                let buf = reassembled.data;
                 if buf.is_empty() {
                     continue;
                 }
@@ -540,12 +574,32 @@ impl<'a> Analyzer<'a> {
                 if capped {
                     self.scan_truncated = true;
                 }
+                // Charge reassembled bytes before strict probing so a failed probe
+                // cannot bypass the global 32 MiB scan budget.
                 self.total_scan_bytes = self.total_scan_bytes.saturating_add(slice_len);
+                if strict_probe {
+                    let scanned = &buf[..slice_len];
+                    let matched = !scanned.is_empty()
+                        && match kind {
+                            StreamKind::DoIp => doip_stream_probe_matches(scanned),
+                            StreamKind::SomeIp => someip_heuristic_matches(scanned),
+                        };
+                    if !matched {
+                        if capped {
+                            self.note_global_cap();
+                            break;
+                        }
+                        continue;
+                    }
+                }
                 if slice_len > 0 {
-                    let frames = match kind {
-                        StreamKind::DoIp => parse_doip_stream(&buf[..slice_len]),
-                        StreamKind::SomeIp => parse_someip_stream(&buf[..slice_len]),
+                    let parsed_stream = match kind {
+                        StreamKind::DoIp => parse_doip_stream_checked(&buf[..slice_len]),
+                        StreamKind::SomeIp => parse_someip_stream_checked(&buf[..slice_len]),
                     };
+                    if parsed_stream.truncated {
+                        self.scan_truncated = true;
+                    }
                     let (src_ip, dst_ip, src_port, dst_port) = if is_b2a {
                         (
                             stream.dst_ip.to_string(),
@@ -564,15 +618,21 @@ impl<'a> Analyzer<'a> {
                     let source = format!("{src_ip}:{src_port}");
                     let target = format!("{dst_ip}:{dst_port}");
                     let track_key = format!("{source}->{target}");
-                    let meta = FrameMeta {
-                        frame_number,
-                        stream_id: Some(stream.id),
-                        ts_rel_us,
-                        source: &source,
-                        target: &target,
-                        track_key: &track_key,
-                    };
-                    for frame in frames {
+                    for frame in parsed_stream.frames {
+                        let (frame_number, ts_rel_us) = span_for_offset(
+                            &reassembled.spans,
+                            frame.stream_offset,
+                            frame_number,
+                            ts_rel_us,
+                        );
+                        let meta = FrameMeta {
+                            frame_number,
+                            stream_id: Some(stream.id),
+                            ts_rel_us,
+                            source: &source,
+                            target: &target,
+                            track_key: &track_key,
+                        };
                         self.record_parsed(&meta, frame);
                     }
                 }
@@ -596,6 +656,7 @@ impl<'a> Analyzer<'a> {
         self.stopped = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_dbc_signal(
         &mut self,
         can_id: u32,
@@ -603,13 +664,19 @@ impl<'a> Analyzer<'a> {
         message_name: &str,
         t_sec: f32,
         frame_number: u32,
-        sig: &DecodedDbcSignal,
+        sig: &DbcSignal,
+        physical_value: f64,
     ) {
-        if !sig.physical_value.is_finite() {
+        if !physical_value.is_finite() {
             return;
         }
-        let key = (can_id, is_extended, sig.signal_name.clone());
-        let idx = if let Some(&i) = self.dbc_series_index.get(&key) {
+        let series_key = (can_id, is_extended);
+        let existing = self
+            .dbc_series_index
+            .get(&series_key)
+            .and_then(|m| m.get(sig.name.as_str()))
+            .copied();
+        let idx = if let Some(i) = existing {
             i
         } else {
             if self.dbc_series.len() >= MAX_IOV_DBC_SERIES {
@@ -621,31 +688,34 @@ impl<'a> Analyzer<'a> {
                 can_id,
                 is_extended,
                 message_name: message_name.to_string(),
-                signal_name: sig.signal_name.clone(),
+                signal_name: sig.name.clone(),
                 unit: sig.unit.clone(),
-                min_value: sig.physical_value,
-                max_value: sig.physical_value,
-                last_value: sig.physical_value,
+                min_value: physical_value,
+                max_value: physical_value,
+                last_value: physical_value,
                 sample_count: 0,
                 truncated: false,
                 points: Vec::new(),
             });
-            self.dbc_series_index.insert(key, i);
+            self.dbc_series_index
+                .entry(series_key)
+                .or_default()
+                .insert(sig.name.clone(), i);
             i
         };
         let series = &mut self.dbc_series[idx];
         series.sample_count = series.sample_count.saturating_add(1);
-        if sig.physical_value < series.min_value {
-            series.min_value = sig.physical_value;
+        if physical_value < series.min_value {
+            series.min_value = physical_value;
         }
-        if sig.physical_value > series.max_value {
-            series.max_value = sig.physical_value;
+        if physical_value > series.max_value {
+            series.max_value = physical_value;
         }
-        series.last_value = sig.physical_value;
+        series.last_value = physical_value;
         if series.points.len() < MAX_IOV_DBC_POINTS_PER_SERIES {
             series.points.push(DbcSignalPoint {
                 t_sec,
-                value: sig.physical_value,
+                value: physical_value,
                 frame_number,
             });
         } else {
@@ -660,6 +730,104 @@ enum StreamKind {
     SomeIp,
 }
 
+fn is_doip_version_pair(version: u8, inverse: u8) -> bool {
+    matches!(version, 0x02 | 0x03 | 0xFF) && inverse == !version
+}
+
+fn doip_stream_probe_matches(data: &[u8]) -> bool {
+    let mut offset = 0usize;
+    let mut count = 0usize;
+    while offset < data.len() {
+        if count >= 256 {
+            return false;
+        }
+        let Some(hdr) = parse_doip_header(&data[offset..]) else {
+            return false;
+        };
+        let total = 8usize.saturating_add(hdr.payload_len);
+        let Some(end) = offset.checked_add(total) else {
+            return false;
+        };
+        if end > data.len() {
+            return false;
+        }
+        offset = end;
+        count += 1;
+    }
+    count > 0
+}
+
+fn sniff_nonstandard_stream_kind(
+    file: &mut File,
+    index: &CaptureIndex,
+    pkt_list: &[u32],
+    common_port: bool,
+    cancel: Option<&AtomicBool>,
+    total_scan_bytes: &mut usize,
+    scan_truncated: &mut bool,
+) -> Option<StreamKind> {
+    let mut prefix: Vec<u8> = Vec::with_capacity(16);
+    let mut budget_exhausted = false;
+    for &pkt_idx_u32 in pkt_list.iter().take(16) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let pkt_idx = pkt_idx_u32 as usize;
+        let Some(rec) = index.packets.get(pkt_idx) else {
+            continue;
+        };
+        let raw = match index.read_packet_bytes_from(file, pkt_idx) {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let normalized = index.normalize_btsnoop_bytes(pkt_idx, rec, &raw);
+        let mut parsed = parse_packet(normalized.as_ref(), rec.link_type);
+        if let Some((proto_num, full)) = index.reassembled_frags.get(&pkt_idx_u32) {
+            reparse_reassembled(&mut parsed, *proto_num, full);
+        }
+        if parsed.transport != Some(TransportProto::Tcp) {
+            continue;
+        }
+        let payload: &[u8] = if let Some((_, full)) = index.reassembled_frags.get(&pkt_idx_u32) {
+            let start = parsed.l4_payload_offset.min(full.len());
+            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
+            &full[start..end]
+        } else {
+            parsed.l4_payload(normalized.as_ref())
+        };
+        if payload.is_empty() {
+            continue;
+        }
+        let remaining = MAX_IOV_TOTAL_SCAN_BYTES.saturating_sub(*total_scan_bytes);
+        if remaining == 0 {
+            *scan_truncated = true;
+            budget_exhausted = true;
+            break;
+        }
+        let inspected = payload.len().min(remaining);
+        *total_scan_bytes = total_scan_bytes.saturating_add(inspected);
+        if inspected < payload.len() {
+            *scan_truncated = true;
+            budget_exhausted = true;
+        }
+        let need = 16usize.saturating_sub(prefix.len());
+        prefix.extend_from_slice(&payload[..inspected.min(need)]);
+        if prefix.len() >= 16 || budget_exhausted {
+            break;
+        }
+    }
+    if budget_exhausted {
+        return None;
+    }
+    if prefix.len() >= 2 && is_doip_version_pair(prefix[0], prefix[1]) {
+        return Some(StreamKind::DoIp);
+    }
+    if !common_port && prefix.len() >= 16 && someip_prefix_matches(&prefix) {
+        return Some(StreamKind::SomeIp);
+    }
+    None
+}
+
 #[derive(Clone, Debug)]
 struct Segment {
     seq: u32,
@@ -669,9 +837,40 @@ struct Segment {
     payload: Vec<u8>,
 }
 
-fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
+struct SegmentSpan {
+    start: usize,
+    end: usize,
+    frame_number: u32,
+    ts_rel_us: i64,
+}
+
+struct ReassembledStream {
+    data: Vec<u8>,
+    truncated: bool,
+    spans: Vec<SegmentSpan>,
+}
+
+fn span_for_offset(
+    spans: &[SegmentSpan],
+    offset: usize,
+    fallback_frame: u32,
+    fallback_ts: i64,
+) -> (u32, i64) {
+    spans
+        .iter()
+        .find(|span| offset >= span.start && offset < span.end)
+        .or_else(|| spans.iter().rev().find(|span| span.start <= offset))
+        .map(|span| (span.frame_number, span.ts_rel_us))
+        .unwrap_or((fallback_frame, fallback_ts))
+}
+
+fn reassemble_direction_spans(mut segs: Vec<Segment>) -> ReassembledStream {
     if segs.is_empty() {
-        return (Vec::new(), false);
+        return ReassembledStream {
+            data: Vec::new(),
+            truncated: false,
+            spans: Vec::new(),
+        };
     }
     let window = (MAX_IOV_TCP_STREAM_BYTES as u32)
         .saturating_mul(4)
@@ -687,7 +886,11 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         truncated = true;
     }
     if segs.is_empty() {
-        return (Vec::new(), truncated);
+        return ReassembledStream {
+            data: Vec::new(),
+            truncated,
+            spans: Vec::new(),
+        };
     }
     let min_rel = segs
         .iter()
@@ -701,6 +904,7 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         ra.cmp(&rb).then_with(|| a.arrival_idx.cmp(&b.arrival_idx))
     });
     let mut out = Vec::new();
+    let mut spans = Vec::new();
     for seg in segs {
         let rel = seg.seq.wrapping_sub(base) as i32;
         if rel < 0 {
@@ -712,14 +916,9 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
             break;
         }
         if offset > out.len() {
-            let fill = (offset - out.len()).min(MAX_IOV_TCP_STREAM_BYTES - out.len());
-            if fill > 0 {
-                out.resize(out.len() + fill, 0);
-            }
-            if out.len() >= MAX_IOV_TCP_STREAM_BYTES {
-                truncated = true;
-                break;
-            }
+            // Missing TCP segment: stop instead of zero-filling a fake stream.
+            truncated = true;
+            break;
         }
         let skip = out.len().saturating_sub(offset);
         if skip >= seg.payload.len() {
@@ -727,14 +926,41 @@ fn reassemble_direction(mut segs: Vec<Segment>) -> (Vec<u8>, bool) {
         }
         let src = &seg.payload[skip..];
         let room = MAX_IOV_TCP_STREAM_BYTES.saturating_sub(out.len());
+        let start = out.len();
         if src.len() > room {
-            out.extend_from_slice(&src[..room]);
+            if room > 0 {
+                out.extend_from_slice(&src[..room]);
+                spans.push(SegmentSpan {
+                    start,
+                    end: out.len(),
+                    frame_number: seg.frame_number,
+                    ts_rel_us: seg.ts_rel_us,
+                });
+            }
             truncated = true;
             break;
         }
         out.extend_from_slice(src);
+        if out.len() > start {
+            spans.push(SegmentSpan {
+                start,
+                end: out.len(),
+                frame_number: seg.frame_number,
+                ts_rel_us: seg.ts_rel_us,
+            });
+        }
     }
-    (out, truncated)
+    ReassembledStream {
+        data: out,
+        truncated,
+        spans,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn reassemble_direction(segs: Vec<Segment>) -> (Vec<u8>, bool) {
+    let reassembled = reassemble_direction_spans(segs);
+    (reassembled.data, reassembled.truncated)
 }
 
 fn is_diag_can_id(can_id: u32, is_extended: bool) -> bool {
@@ -764,6 +990,22 @@ impl<'a> Analyzer<'a> {
                 self.mark_cancelled();
                 break;
             }
+            if self.total_scan_bytes >= MAX_IOV_TOTAL_SCAN_BYTES {
+                self.note_global_cap();
+                break;
+            }
+            let is_udp = rec.proto_flags & proto::UDP != 0;
+            let is_tcp = rec.proto_flags & proto::TCP != 0;
+            if is_tcp && rec.stream_id != NO_STREAM {
+                continue;
+            }
+            let can_candidate = matches!(
+                rec.link_type,
+                linktype::CAN_SOCKETCAN | linktype::LINUX_SLL | linktype::LINUX_SLL2
+            ) || index.reassembled_frags.contains_key(&(idx as u32));
+            if !is_udp && !is_tcp && !can_candidate {
+                continue;
+            }
             let raw = match index.read_packet_bytes_from(&mut self.file, idx) {
                 Ok(bytes) => bytes,
                 Err(_) => continue,
@@ -775,6 +1017,13 @@ impl<'a> Analyzer<'a> {
             }
             let frame_number = (idx as u32).saturating_add(1);
             if let Some(can) = parsed.can.as_ref() {
+                let frame_cost = can.data.len().max(8);
+                if self.total_scan_bytes.saturating_add(frame_cost) > MAX_IOV_TOTAL_SCAN_BYTES {
+                    self.scan_truncated = true;
+                    self.note_global_cap();
+                    break;
+                }
+                self.total_scan_bytes = self.total_scan_bytes.saturating_add(frame_cost);
                 self.handle_can(frame_number, rec.ts_rel_us, can);
                 continue;
             }
@@ -792,17 +1041,28 @@ impl<'a> Analyzer<'a> {
             } else {
                 parsed.l4_payload(normalized.as_ref())
             };
-            if payload.is_empty() {
-                continue;
-            }
             let src_port = parsed.src_port.unwrap_or(0);
             let dst_port = parsed.dst_port.unwrap_or(0);
-            let src_ip = parsed.src_ip.map(|ip| ip.to_string()).unwrap_or_default();
-            let dst_ip = parsed.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
             let on_13400 = src_port == 13400 || dst_port == 13400;
             let on_30490 = src_port == 30490 || dst_port == 30490;
             let common_port =
                 is_common_non_someip_port(src_port) || is_common_non_someip_port(dst_port);
+            if !on_13400 && !on_30490 && common_port {
+                // Skip common non-IoV ports without touching the global scan
+                // budget or allocating IP strings.
+                continue;
+            }
+            if payload.is_empty() {
+                let remaining = MAX_IOV_TOTAL_SCAN_BYTES.saturating_sub(self.total_scan_bytes);
+                if remaining == 0 {
+                    self.scan_truncated = true;
+                    self.note_global_cap();
+                    break;
+                }
+                // Bound floods of zero-payload packets with the global budget.
+                self.total_scan_bytes = self.total_scan_bytes.saturating_add(1);
+                continue;
+            }
 
             let (frames, capped) = if on_13400 || on_30490 {
                 if self.total_scan_bytes >= MAX_IOV_TOTAL_SCAN_BYTES {
@@ -821,36 +1081,34 @@ impl<'a> Analyzer<'a> {
                     if is_udp {
                         parse_doip_datagram(data)
                     } else {
-                        parse_doip_stream(data)
+                        let parsed_stream = parse_doip_stream_checked(data);
+                        if parsed_stream.truncated {
+                            self.scan_truncated = true;
+                        }
+                        parsed_stream.frames
                     }
                 } else {
-                    parse_someip_stream(data)
+                    let parsed_stream = parse_someip_stream_checked(data);
+                    if parsed_stream.truncated {
+                        self.scan_truncated = true;
+                    }
+                    parsed_stream.frames
                 };
                 (frames, capped)
-            } else if !common_port {
+            } else {
+                // Non-automotive ports: probe allocation-free first and only
+                // charge the budget when the strict SOME/IP match succeeds.
                 let scan_len = payload.len().min(MAX_IOV_HEURISTIC_SCAN_BYTES);
-                let candidate = if scan_len == payload.len() {
-                    parse_someip_heuristic(payload)
-                } else {
-                    Vec::new()
-                };
-                if candidate.is_empty() {
+                if scan_len != payload.len() || !someip_heuristic_matches(payload) {
                     continue;
                 }
-                if self.total_scan_bytes >= MAX_IOV_TOTAL_SCAN_BYTES {
-                    self.note_global_cap();
-                    break;
-                }
-                let remaining = MAX_IOV_TOTAL_SCAN_BYTES.saturating_sub(self.total_scan_bytes);
-                if scan_len > remaining {
+                if self.total_scan_bytes.saturating_add(payload.len()) > MAX_IOV_TOTAL_SCAN_BYTES {
                     self.scan_truncated = true;
                     self.note_global_cap();
                     break;
                 }
-                self.total_scan_bytes = self.total_scan_bytes.saturating_add(scan_len);
-                (candidate, false)
-            } else {
-                continue;
+                self.total_scan_bytes = self.total_scan_bytes.saturating_add(payload.len());
+                (parse_someip_heuristic(payload), false)
             };
             if frames.is_empty() {
                 if capped {
@@ -859,6 +1117,8 @@ impl<'a> Analyzer<'a> {
                 }
                 continue;
             }
+            let src_ip = parsed.src_ip.map(|ip| ip.to_string()).unwrap_or_default();
+            let dst_ip = parsed.dst_ip.map(|ip| ip.to_string()).unwrap_or_default();
             let source = format!("{src_ip}:{src_port}");
             let target = format!("{dst_ip}:{dst_port}");
             let track_key = format!("{source}->{target}");
@@ -942,16 +1202,17 @@ impl<'a> Analyzer<'a> {
                 acc.dbc_message = Some(msg.name.clone());
             }
             let t_sec = ts_rel_us as f32 / 1_000_000.0;
-            for sig in decode_can_signals(msg, &info.data) {
+            decode_can_signals_with(msg, &info.data, |sig, _raw, physical_value| {
                 self.record_dbc_signal(
                     info.can_id,
                     info.is_extended,
                     &msg.name,
                     t_sec,
                     frame_number,
-                    &sig,
+                    sig,
+                    physical_value,
                 );
-            }
+            });
         }
 
         let source = format!("CAN 0x{:X}", info.can_id);
@@ -994,7 +1255,12 @@ impl<'a> Analyzer<'a> {
                     ),
                     false,
                 );
-                match parse_can_diagnostic_pdu(&pdu, info.can_id, info.is_extended) {
+                let diag = if is_diag_can_id(info.can_id, info.is_extended) {
+                    parse_can_diagnostic_pdu(&pdu, info.can_id, info.is_extended)
+                } else {
+                    None
+                };
+                match diag {
                     Some(diag) => vec![iso, diag],
                     None => vec![iso],
                 }
@@ -1036,6 +1302,7 @@ impl<'a> Analyzer<'a> {
             sec_access_req,
             sec_access_nrc,
             doip_reject,
+            stream_offset: _,
         } = frame;
 
         self.total_events = self.total_events.saturating_add(1);
@@ -1132,20 +1399,19 @@ impl<'a> Analyzer<'a> {
             }
         }
 
-        let event = IovEvent {
-            frame_number: meta.frame_number,
-            stream_id: meta.stream_id,
-            ts_rel_us: meta.ts_rel_us,
-            protocol,
-            source: meta.source.to_string(),
-            target: meta.target.to_string(),
-            operation,
-            service_or_pgn,
-            detail,
-            is_sensitive,
-        };
         if self.events.len() < MAX_IOV_EVENTS {
-            self.events.push(event);
+            self.events.push(IovEvent {
+                frame_number: meta.frame_number,
+                stream_id: meta.stream_id,
+                ts_rel_us: meta.ts_rel_us,
+                protocol,
+                source: meta.source.to_string(),
+                target: meta.target.to_string(),
+                operation,
+                service_or_pgn,
+                detail,
+                is_sensitive,
+            });
         } else {
             self.events_truncated = true;
         }
@@ -1166,22 +1432,21 @@ impl<'a> Analyzer<'a> {
             let stats = self.proto_stats.entry(protocol).or_default();
             stats.anomaly_count = stats.anomaly_count.saturating_add(1);
         }
-        let record = IovAnomaly {
-            protocol,
-            severity: anomaly.severity,
-            rule_id: anomaly.rule_id.to_string(),
-            title: anomaly.title,
-            detail: anomaly.detail,
-            source: meta.source.to_string(),
-            target: meta.target.to_string(),
-            frame_number: meta.frame_number,
-            stream_id: meta.stream_id,
-            count,
-            attack_tactic: anomaly.attack_tactic.to_string(),
-            attack_technique: anomaly.attack_technique.to_string(),
-        };
         if self.anomalies.len() < MAX_IOV_ANOMALIES {
-            self.anomalies.push(record);
+            self.anomalies.push(IovAnomaly {
+                protocol,
+                severity: anomaly.severity,
+                rule_id: anomaly.rule_id.to_string(),
+                title: anomaly.title,
+                detail: anomaly.detail,
+                source: meta.source.to_string(),
+                target: meta.target.to_string(),
+                frame_number: meta.frame_number,
+                stream_id: meta.stream_id,
+                count,
+                attack_tactic: anomaly.attack_tactic.to_string(),
+                attack_technique: anomaly.attack_technique.to_string(),
+            });
         } else {
             self.anomalies_truncated = true;
         }

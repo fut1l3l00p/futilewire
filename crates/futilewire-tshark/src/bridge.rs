@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::discovery;
-use crate::fields::FieldMap;
+use crate::fields::{FIELD_FALLBACKS, FieldMap};
 use crate::{TsharkError, TsharkInfo, TsharkStatus};
 
 const DEFAULT_FILTER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -164,14 +165,10 @@ struct NtlmColSpec {
     domain: Option<usize>,
 }
 
-fn parse_ntlm_row_with_spec(
-    line: &str,
+fn parse_ntlm_cols_with_spec(
+    cols: &[&str],
     spec: &NtlmColSpec,
 ) -> Result<Option<NtlmMetaRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
     // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, username [+ optional domain]
     if cols.len() != spec.expected {
         return Err("NTLM 行列数异常");
@@ -180,7 +177,7 @@ fn parse_ntlm_row_with_spec(
         return Ok(None);
     };
     let username = cols[5].trim().to_string();
-    let domain = col_opt(&cols, spec.domain);
+    let domain = col_opt(cols, spec.domain);
     if username.is_empty() && domain.is_empty() {
         return Ok(None);
     }
@@ -191,6 +188,18 @@ fn parse_ntlm_row_with_spec(
         username,
         domain,
     }))
+}
+
+#[cfg(test)]
+fn parse_ntlm_row_with_spec(
+    line: &str,
+    spec: &NtlmColSpec,
+) -> Result<Option<NtlmMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_ntlm_cols_with_spec(&cols, spec)
 }
 
 #[cfg(test)]
@@ -210,14 +219,10 @@ struct KerberosColSpec {
     error_code: Option<usize>,
 }
 
-fn parse_kerberos_row_with_spec(
-    line: &str,
+fn parse_kerberos_cols_with_spec(
+    cols: &[&str],
     spec: &KerberosColSpec,
 ) -> Result<Option<KerberosMetaRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
     // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, cname [+ optional realm, error_code]
     if cols.len() != spec.expected {
         return Err("Kerberos 行列数异常");
@@ -226,8 +231,8 @@ fn parse_kerberos_row_with_spec(
         return Ok(None);
     };
     let cname = cols[5].trim().to_string();
-    let realm = col_opt(&cols, spec.realm);
-    let error_code = col_opt(&cols, spec.error_code);
+    let realm = col_opt(cols, spec.realm);
+    let error_code = col_opt(cols, spec.error_code);
     if cname.is_empty() && realm.is_empty() && error_code.is_empty() {
         return Ok(None);
     }
@@ -239,6 +244,18 @@ fn parse_kerberos_row_with_spec(
         realm,
         error_code,
     }))
+}
+
+#[cfg(test)]
+fn parse_kerberos_row_with_spec(
+    line: &str,
+    spec: &KerberosColSpec,
+) -> Result<Option<KerberosMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_kerberos_cols_with_spec(&cols, spec)
 }
 
 #[cfg(test)]
@@ -260,14 +277,10 @@ struct Smb2ColSpec {
     nt_status: Option<usize>,
 }
 
-fn parse_smb2_row_with_spec(
-    line: &str,
+fn parse_smb2_cols_with_spec(
+    cols: &[&str],
     spec: &Smb2ColSpec,
 ) -> Result<Option<Smb2MetaRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
     // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, cmd [+ optional filename, tree, nt_status]
     if cols.len() != spec.expected {
         return Err("SMB2 行列数异常");
@@ -276,9 +289,9 @@ fn parse_smb2_row_with_spec(
         return Ok(None);
     };
     let cmd = cols[5].trim().to_string();
-    let filename = col_opt(&cols, spec.filename);
-    let tree = col_opt(&cols, spec.tree);
-    let nt_status = col_opt(&cols, spec.nt_status);
+    let filename = col_opt(cols, spec.filename);
+    let tree = col_opt(cols, spec.tree);
+    let nt_status = col_opt(cols, spec.nt_status);
     if cmd.is_empty() && filename.is_empty() && tree.is_empty() && nt_status.is_empty() {
         return Ok(None);
     }
@@ -291,6 +304,18 @@ fn parse_smb2_row_with_spec(
         tree,
         nt_status,
     }))
+}
+
+#[cfg(test)]
+fn parse_smb2_row_with_spec(
+    line: &str,
+    spec: &Smb2ColSpec,
+) -> Result<Option<Smb2MetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_smb2_cols_with_spec(&cols, spec)
 }
 
 #[cfg(test)]
@@ -313,14 +338,10 @@ struct Http2LateralColSpec {
     status: Option<usize>,
 }
 
-fn parse_http2_lateral_row_with_spec(
-    line: &str,
+fn parse_http2_lateral_cols_with_spec(
+    cols: &[&str],
     spec: &Http2LateralColSpec,
 ) -> Result<Option<Http2QuicMetaRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
     // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, method [+ optional authority, path, status]
     if cols.len() != spec.expected {
         return Err("HTTP/2 行列数异常");
@@ -329,9 +350,9 @@ fn parse_http2_lateral_row_with_spec(
         return Ok(None);
     };
     let method = cols[5].trim().to_string();
-    let host = col_opt(&cols, spec.authority);
-    let path = col_opt(&cols, spec.path);
-    let status = col_opt(&cols, spec.status);
+    let host = col_opt(cols, spec.authority);
+    let path = col_opt(cols, spec.path);
+    let status = col_opt(cols, spec.status);
     if method.is_empty() && host.is_empty() && path.is_empty() && status.is_empty() {
         return Ok(None);
     }
@@ -345,6 +366,18 @@ fn parse_http2_lateral_row_with_spec(
         path,
         status,
     }))
+}
+
+#[cfg(test)]
+fn parse_http2_lateral_row_with_spec(
+    line: &str,
+    spec: &Http2LateralColSpec,
+) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_http2_lateral_cols_with_spec(&cols, spec)
 }
 
 #[cfg(test)]
@@ -365,14 +398,10 @@ struct QuicLateralColSpec {
     sni: Option<usize>,
 }
 
-fn parse_quic_lateral_row_with_spec(
-    line: &str,
+fn parse_quic_lateral_cols_with_spec(
+    cols: &[&str],
     spec: &QuicLateralColSpec,
 ) -> Result<Option<Http2QuicMetaRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
     // Base 6 cols: frame, ip.src, ipv6.src, ip.dst, ipv6.dst, quic.version [+ optional sni]
     if cols.len() != spec.expected {
         return Err("QUIC 行列数异常");
@@ -381,7 +410,7 @@ fn parse_quic_lateral_row_with_spec(
         return Ok(None);
     };
     let version = cols[5].trim().to_string();
-    let sni = col_opt(&cols, spec.sni);
+    let sni = col_opt(cols, spec.sni);
     if version.is_empty() && sni.is_empty() {
         return Ok(None);
     }
@@ -395,6 +424,18 @@ fn parse_quic_lateral_row_with_spec(
         path: String::new(),
         status: String::new(),
     }))
+}
+
+#[cfg(test)]
+fn parse_quic_lateral_row_with_spec(
+    line: &str,
+    spec: &QuicLateralColSpec,
+) -> Result<Option<Http2QuicMetaRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_quic_lateral_cols_with_spec(&cols, spec)
 }
 
 #[cfg(test)]
@@ -413,7 +454,14 @@ struct PrivateTempDir(std::path::PathBuf);
 
 impl Drop for PrivateTempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(err) = std::fs::remove_dir_all(&self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!(
+                "警告：无法清理 tshark 私有临时目录 {}：{err}",
+                self.0.display()
+            );
+        }
     }
 }
 
@@ -1115,6 +1163,18 @@ fn validate_keylog_file(
     })
 }
 
+#[cfg(unix)]
+fn keylog_safe_open_flags() -> i32 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0o400000 | 0o4000
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        0x0100 | 0x0004
+    }
+}
+
 fn open_and_stage_keylog_with_candidates(
     captures: &[&Path],
     keylog_path: &Path,
@@ -1129,6 +1189,13 @@ fn open_and_stage_keylog_with_candidates(
         use std::os::windows::fs::OpenOptionsExt as _;
         // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000): do not follow symlinks/junctions.
         src_opts.custom_flags(0x0020_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // O_NOFOLLOW | O_NONBLOCK: never follow a swapped symlink and never block
+        // when the path is replaced with a FIFO between validation and open.
+        src_opts.custom_flags(keylog_safe_open_flags());
     }
     let src_file = src_opts
         .open(keylog_path)
@@ -1221,11 +1288,7 @@ fn stage_keylog_file(
     open_and_stage_keylog_with_candidates(&captures, keylog_path, &meta, &candidates)
 }
 
-fn parse_tls_metadata_row(line: &str) -> Result<Option<TlsMetadataRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
-    let cols: Vec<&str> = line.split('\t').collect();
+fn parse_tls_metadata_cols(cols: &[&str]) -> Result<Option<TlsMetadataRow>, &'static str> {
     // Exact 4 fields: frame.number, record_version, sni, alpn
     if cols.len() != 4 {
         return Err("检测到包含异常制表符或列数不匹配的 TLS 元数据行，已跳过以避免列错位");
@@ -1241,14 +1304,19 @@ fn parse_tls_metadata_row(line: &str) -> Result<Option<TlsMetadataRow>, &'static
     }))
 }
 
-fn parse_decrypted_http_row(
-    line: &str,
-    proto: &str,
-) -> Result<Option<TlsDecryptedHttpRow>, &'static str> {
+#[cfg(test)]
+fn parse_tls_metadata_row(line: &str) -> Result<Option<TlsMetadataRow>, &'static str> {
     if line.trim().is_empty() {
         return Ok(None);
     }
     let cols: Vec<&str> = line.split('\t').collect();
+    parse_tls_metadata_cols(&cols)
+}
+
+fn parse_decrypted_http_cols(
+    cols: &[&str],
+    proto: &str,
+) -> Result<Option<TlsDecryptedHttpRow>, &'static str> {
     // Exact 11 fields:
     // 0: frame.number, 1: ip.src, 2: ipv6.src, 3: ip.dst, 4: ipv6.dst,
     // 5: tcp.stream, 6: method, 7: host/authority, 8: uri/path, 9: status, 10: content_type
@@ -1278,6 +1346,18 @@ fn parse_decrypted_http_row(
         status,
         content_type,
     }))
+}
+
+#[cfg(test)]
+fn parse_decrypted_http_row(
+    line: &str,
+    proto: &str,
+) -> Result<Option<TlsDecryptedHttpRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_decrypted_http_cols(&cols, proto)
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
@@ -1319,17 +1399,13 @@ pub struct TsharkBtObexRow {
     pub header_ids: String,
 }
 
-fn parse_bt_obex_row(
-    line: &str,
+fn parse_bt_obex_cols(
+    cols: &[&str],
     has_name: bool,
     has_type: bool,
     has_hdr: bool,
 ) -> Result<Option<TsharkBtObexRow>, &'static str> {
-    if line.trim().is_empty() {
-        return Ok(None);
-    }
     let expected = 2 + usize::from(has_name) + usize::from(has_type) + usize::from(has_hdr);
-    let cols: Vec<&str> = line.split('\t').collect();
     if cols.len() != expected {
         return Err("OBEX 行列数异常");
     }
@@ -1366,17 +1442,101 @@ fn parse_bt_obex_row(
     }))
 }
 
-/// Escape a value for Wireshark UAT string fields (`\` and `"`).
+#[cfg(test)]
+fn parse_bt_obex_row(
+    line: &str,
+    has_name: bool,
+    has_type: bool,
+    has_hdr: bool,
+) -> Result<Option<TsharkBtObexRow>, &'static str> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let cols: Vec<&str> = line.split('\t').collect();
+    parse_bt_obex_cols(&cols, has_name, has_type, has_hdr)
+}
+
+/// Escape a value for Wireshark UAT string fields (`\` and `"`) and strip CR/LF/NUL controls.
 pub fn escape_uat_value(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\r' | '\n' | '\0' => {}
             _ => out.push(ch),
         }
     }
     out
+}
+
+/// Remove a newly created file only when its on-disk identity still matches the
+/// opened creation handle (mirrors `futilewire_core::fs_safe::remove_file_if_same_identity`).
+fn remove_created_file_if_same_identity(path: &Path, file: std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let expected = {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = file.metadata()?;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let expected = {
+        let id = win_security::file_id_from_handle(&file).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
+        (id.volume_serial_number, id.file_index)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let expected = {
+        let _ = &file;
+        ()
+    };
+    drop(file);
+
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "安全拒绝：待清理目标已变为非普通文件或符号链接：{}",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (link_meta.dev(), link_meta.ino()) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "安全拒绝：待清理目标身份与创建句柄不一致：{}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let path_id = win_security::file_id_from_path_no_reparse(path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
+        win_security::validate_non_reparse_regular_id(&path_id).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
+        if (path_id.volume_serial_number, path_id.file_index) != expected {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "安全拒绝：待清理目标身份与创建句柄不一致：{}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = expected;
+    std::fs::remove_file(path)
 }
 
 fn resolve_dir_fail_closed(path: &Path) -> Result<std::path::PathBuf, TsharkError> {
@@ -1489,6 +1649,45 @@ fn ensure_out_target_safe(capture: &Path, out_path: &Path) -> Result<(), TsharkE
     }
 }
 
+/// Exclusively create `out_pcap` and copy `src_file` into it, syncing to disk.
+/// Used as fallback when the validated staged output cannot be published by an
+/// atomic same-filesystem link/rename (for example across filesystems).
+fn copy_file_to_new_output(
+    capture: &Path,
+    out_pcap: &Path,
+    mut src_file: std::fs::File,
+) -> Result<(), TsharkError> {
+    ensure_out_target_safe(capture, out_pcap)?;
+    let mut out_opts = std::fs::OpenOptions::new();
+    out_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        out_opts.mode(0o600);
+    }
+    let mut dst_file = out_opts
+        .open(out_pcap)
+        .map_err(|e| TsharkError::ExecutionFailed(format!("无法排他创建输出文件：{e}")))?;
+    // Post-create containment check: if a concurrent parent swap redirected creation
+    // into the capture tree, remove our newly created file and fail closed.
+    if let Err(err) = ensure_out_outside_capture_dir(capture, out_pcap) {
+        let _ = remove_created_file_if_same_identity(out_pcap, dst_file);
+        return Err(err);
+    }
+    let copy_res = std::io::copy(&mut src_file, &mut dst_file).and_then(|_| {
+        use std::io::Write as _;
+        dst_file.flush()?;
+        dst_file.sync_all()
+    });
+    if let Err(e) = copy_res {
+        let _ = remove_created_file_if_same_identity(out_pcap, dst_file);
+        return Err(TsharkError::ExecutionFailed(format!(
+            "写入解密输出文件失败：{e}"
+        )));
+    }
+    Ok(())
+}
+
 fn env_timeout_secs() -> Option<u64> {
     std::env::var("FUTILEWIRE_TSHARK_TIMEOUT_SECS")
         .ok()
@@ -1514,36 +1713,52 @@ fn create_wifi_decrypt_stage_dir(
         ts_ns,
         seq
     );
-    let temp_candidate = std::env::temp_dir().join(&stage_name);
-    let priv_dir_path = if ensure_out_outside_capture_dir(capture, &temp_candidate).is_ok()
-        && ensure_out_outside_capture_dir(capture, &temp_candidate.join("decrypted.pcap")).is_ok()
-    {
-        temp_candidate
-    } else {
-        let out_parent = out_pcap
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let sibling_candidate = out_parent.join(&stage_name);
-        ensure_out_outside_capture_dir(capture, &sibling_candidate)?;
-        ensure_out_outside_capture_dir(capture, &sibling_candidate.join("decrypted.pcap"))?;
-        sibling_candidate
-    };
-    {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut db = std::fs::DirBuilder::new();
-        #[cfg(unix)]
+    // Prefer a private sibling directory in the output file's own directory so the
+    // validated output can be published with an atomic same-filesystem rename
+    // instead of copying the entire decrypted capture across filesystems.
+    let out_parent = out_pcap
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let candidates = vec![
+        out_parent.join(&stage_name),
+        std::env::temp_dir().join(&stage_name),
+    ];
+
+    let mut last_error: Option<TsharkError> = None;
+    for priv_dir_path in candidates {
+        if ensure_out_outside_capture_dir(capture, &priv_dir_path).is_err()
+            || ensure_out_outside_capture_dir(capture, &priv_dir_path.join("decrypted.pcap"))
+                .is_err()
         {
-            use std::os::unix::fs::DirBuilderExt as _;
-            db.mode(0o700);
+            continue;
         }
-        db.create(&priv_dir_path)
-            .map_err(|e| TsharkError::ExecutionFailed(format!("无法创建私有临时解密目录：{e}")))?;
+        {
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut db = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                db.mode(0o700);
+            }
+            if let Err(err) = db.create(&priv_dir_path) {
+                last_error = Some(TsharkError::ExecutionFailed(format!(
+                    "无法创建私有临时解密目录：{err}"
+                )));
+                continue;
+            }
+        }
+        let priv_dir = PrivateTempDir(priv_dir_path);
+        #[cfg(windows)]
+        if let Err(err) = win_security::apply_private_dacl_to_dir(&priv_dir.0) {
+            last_error = Some(err);
+            continue;
+        }
+        return Ok(priv_dir);
     }
-    let priv_dir = PrivateTempDir(priv_dir_path);
-    #[cfg(windows)]
-    win_security::apply_private_dacl_to_dir(&priv_dir.0)?;
-    Ok(priv_dir)
+    Err(last_error.unwrap_or_else(|| {
+        TsharkError::ExecutionFailed("无法在抓包目录树之外找到安全的解密暂存目录".to_string())
+    }))
 }
 
 fn prepare_wifi_decrypt_config(
@@ -1602,12 +1817,38 @@ fn prepare_wifi_decrypt_config(
     Ok((cfg_root, keys_path))
 }
 
+#[derive(Clone, Debug)]
+enum BtExtractOutcome<T> {
+    Missing(String),
+    Rows(Vec<T>, bool),
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct BtExtractCacheEntry {
+    capture: PathBuf,
+    limit: usize,
+    att: BtExtractOutcome<TsharkBtAttRow>,
+    obex: BtExtractOutcome<TsharkBtObexRow>,
+}
+
+fn bt_outcome_to_result<T>(outcome: BtExtractOutcome<T>) -> Result<(Vec<T>, bool), TsharkError> {
+    match outcome {
+        BtExtractOutcome::Missing(field) => Err(TsharkError::FieldMissing(field)),
+        BtExtractOutcome::Rows(rows, truncated) => Ok((rows, truncated)),
+        BtExtractOutcome::Failed(message) => Err(TsharkError::ExecutionFailed(message)),
+    }
+}
+
 /// High-level tshark discovery and capture interrogation bridge.
 #[derive(Clone, Debug)]
 pub struct TsharkBridge {
     status: TsharkStatus,
     fields: FieldMap,
     timeout_secs: Option<u64>,
+    /// Single combined ATT+OBEX tshark scan cache so callers issuing the two
+    /// bounded extractors back-to-back only pay for one capture pass.
+    bt_cache: Arc<Mutex<Option<BtExtractCacheEntry>>>,
 }
 
 impl TsharkBridge {
@@ -1617,6 +1858,7 @@ impl TsharkBridge {
             status: TsharkStatus::NotFound,
             fields: FieldMap::default(),
             timeout_secs: env_timeout_secs(),
+            bt_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1636,6 +1878,7 @@ impl TsharkBridge {
             status,
             fields,
             timeout_secs: clamped,
+            bt_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -1664,14 +1907,21 @@ impl TsharkBridge {
     /// Concise Chinese summary suitable for a UI status bar.
     pub fn summary_line(&self) -> String {
         match &self.status {
-            TsharkStatus::Available(info) => format!(
-                "tshark 可用：{} (v{}.{}.{})，字段 {} 个",
-                info.path.display(),
-                info.version.major,
-                info.version.minor,
-                info.version.patch,
-                info.field_count
-            ),
+            TsharkStatus::Available(info) => {
+                let field_count = if info.field_count > 0 {
+                    info.field_count
+                } else {
+                    self.fields.cached_len()
+                };
+                format!(
+                    "tshark 可用：{} (v{}.{}.{})，字段 {} 个",
+                    info.path.display(),
+                    info.version.major,
+                    info.version.minor,
+                    info.version.patch,
+                    field_count
+                )
+            }
             TsharkStatus::NotFound => "未检测到 tshark（可选组件）".to_string(),
             TsharkStatus::TooOld { path, version } => format!(
                 "tshark 版本过旧：{} (v{}.{}.{})，需要 3.4 及以上",
@@ -1693,7 +1943,10 @@ impl TsharkBridge {
     }
 
     pub fn resolved_mappings(&self) -> Vec<(&'static str, Option<String>)> {
-        self.fields.resolved_mappings()
+        FIELD_FALLBACKS
+            .iter()
+            .map(|(key, _)| (*key, self.fields.cached_resolve(key).map(str::to_owned)))
+            .collect()
     }
 
     fn available_info(&self) -> Result<&TsharkInfo, TsharkError> {
@@ -1738,6 +1991,39 @@ impl TsharkBridge {
         ))
     }
 
+    fn run_on_capture_truncating_stdout(
+        &self,
+        capture: &Path,
+        extra_args: &[&str],
+        max_stdout_bytes: usize,
+        timeout: Option<Duration>,
+    ) -> Result<(String, bool), TsharkError> {
+        let info = self.available_info()?;
+        let mut cmd = discovery::new_command(&info.path);
+        cmd.arg("-n").arg("-r").arg(capture).args(extra_args);
+        let (output, truncated) = discovery::run_command_with_truncating_stdout(
+            &mut cmd,
+            timeout,
+            "tshark",
+            max_stdout_bytes,
+        )?;
+
+        if !truncated && !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                format!("tshark 退出状态：{}", output.status)
+            } else {
+                format!("tshark 退出状态：{}：{}", output.status, stderr.trim())
+            };
+            return Err(TsharkError::ExecutionFailed(detail));
+        }
+
+        Ok((
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            truncated,
+        ))
+    }
+
     fn run_on_capture(
         &self,
         capture: &Path,
@@ -1749,26 +2035,53 @@ impl TsharkBridge {
     }
 
     /// Run a display filter and return the matching 1-based frame numbers.
+    ///
+    /// Parses stdout line-by-line instead of buffering the full output, and
+    /// fails explicitly if the output exceeds the bounded byte limit.
     pub fn filter_frame_numbers(
         &self,
         capture: &Path,
         expr: &str,
     ) -> Result<Vec<u32>, TsharkError> {
-        let stdout = self.run_on_capture(
-            capture,
-            &["-Y", expr, "-T", "fields", "-e", "frame.number"],
-            self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
-        )?;
-
+        let info = self.available_info()?;
+        let mut cmd = discovery::new_command(&info.path);
+        cmd.arg("-n").arg("-r").arg(capture).args([
+            "-Y",
+            expr,
+            "-T",
+            "fields",
+            "-e",
+            "frame.number",
+        ]);
         let mut frames = Vec::new();
-        for token in stdout.split(|ch: char| ch.is_whitespace() || ch == ',') {
-            if token.is_empty() {
-                continue;
-            }
-            let frame = token
-                .parse::<u32>()
-                .map_err(|err| TsharkError::ParseError(format!("无法解析帧号 {token:?}：{err}")))?;
-            frames.push(frame);
+        let output = discovery::run_command_with_streaming_stdout(
+            &mut cmd,
+            self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
+            "tshark",
+            discovery::MAX_STDOUT_BYTES,
+            discovery::MAX_STDERR_BYTES,
+            |line| {
+                let text = String::from_utf8_lossy(line);
+                for token in text.split(|ch: char| ch.is_whitespace() || ch == ',') {
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let frame = token.parse::<u32>().map_err(|err| {
+                        TsharkError::ParseError(format!("无法解析帧号 {token:?}：{err}"))
+                    })?;
+                    frames.push(frame);
+                }
+                Ok(())
+            },
+        )?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                format!("tshark 退出状态：{}", output.status)
+            } else {
+                format!("tshark 退出状态：{}：{}", output.status, stderr.trim())
+            };
+            return Err(TsharkError::ExecutionFailed(detail));
         }
         Ok(frames)
     }
@@ -1924,35 +2237,58 @@ impl TsharkBridge {
             src_file.seek(SeekFrom::Start(0))?;
         }
 
-        // Re-check containment immediately before creating `out_pcap` to narrow the
+        // Re-check containment immediately before publishing `out_pcap` to narrow the
         // parent-directory symlink replacement window (R2-08 / HM2-06).
         ensure_out_target_safe(capture, out_pcap)?;
 
-        // Atomically create `out_pcap` without overwriting any existing file/link.
-        // Only remove `out_pcap` if this call actually created it and copying fails.
-        let mut out_opts = std::fs::OpenOptions::new();
-        out_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            out_opts.mode(0o600);
+        // If the staging directory sits next to `out_pcap`, publish the validated
+        // file with an atomic no-clobber hard link (same inode, zero extra disk I/O).
+        // Otherwise (cross-filesystem fallback) fall back to exclusive create + copy + sync.
+        let out_parent = out_pcap
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let same_fs_stage = std::fs::canonicalize(priv_dir.0.parent().unwrap_or(Path::new(".")))
+            .ok()
+            .zip(std::fs::canonicalize(out_parent).ok())
+            .is_some_and(|(stage_parent, target_parent)| stage_parent == target_parent);
+
+        if same_fs_stage {
+            drop(src_file);
+            match std::fs::hard_link(&staged_pcap, out_pcap) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&staged_pcap);
+                    Ok(())
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(TsharkError::ExecutionFailed(
+                        "安全拒绝：输出文件已存在，拒绝覆盖（可能为硬链接证据）".to_string(),
+                    ))
+                }
+                Err(_) => {
+                    // Filesystem without hard-link support: fall back to copy+sync below.
+                    let reopened = std::fs::File::open(&staged_pcap).map_err(|e| {
+                        TsharkError::ExecutionFailed(format!("无法重新打开临时解密输出：{e}"))
+                    })?;
+                    #[cfg(unix)]
+                    let reopened_meta = reopened.metadata()?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        if reopened_meta.dev() != staged_meta.dev()
+                            || reopened_meta.ino() != staged_meta.ino()
+                        {
+                            return Err(TsharkError::ExecutionFailed(
+                                "安全拒绝：临时解密输出文件在发布前发生替换".to_string(),
+                            ));
+                        }
+                    }
+                    copy_file_to_new_output(capture, out_pcap, reopened)
+                }
+            }
+        } else {
+            copy_file_to_new_output(capture, out_pcap, src_file)
         }
-        let mut dst_file = out_opts
-            .open(out_pcap)
-            .map_err(|e| TsharkError::ExecutionFailed(format!("无法排他创建输出文件：{e}")))?;
-        let copy_res = std::io::copy(&mut src_file, &mut dst_file).and_then(|_| {
-            use std::io::Write as _;
-            dst_file.flush()?;
-            dst_file.sync_all()
-        });
-        drop(dst_file);
-        if let Err(e) = copy_res {
-            let _ = std::fs::remove_file(out_pcap);
-            return Err(TsharkError::ExecutionFailed(format!(
-                "写入解密输出文件失败：{e}"
-            )));
-        }
-        Ok(())
     }
 
     /// Extract Bluetooth ATT rows via `tshark -T fields` for optional cross-enrichment.
@@ -1971,69 +2307,226 @@ impl TsharkBridge {
         capture: &Path,
         limit: usize,
     ) -> Result<(Vec<TsharkBtAttRow>, bool), TsharkError> {
-        let Some(handle_field) = self.resolve_field("bt_att_handle") else {
-            return Err(TsharkError::FieldMissing("btatt.handle".to_string()));
-        };
         if limit == 0 {
+            if self.resolve_field("bt_att_handle").is_none() {
+                return Err(TsharkError::FieldMissing("btatt.handle".to_string()));
+            }
             return Ok((Vec::new(), false));
         }
-        let opcode_field = self
-            .resolve_field("bt_att_opcode")
-            .unwrap_or("btatt.opcode");
-        let value_field = self.resolve_field("bt_att_value").unwrap_or("btatt.value");
-        let (stdout, line_truncated) = self.run_on_capture_limited(
-            capture,
-            &[
-                "-Y",
-                "btatt",
-                "-T",
-                "fields",
-                "-E",
-                "separator=/t",
-                "-e",
-                "frame.number",
-                "-e",
-                opcode_field,
-                "-e",
-                handle_field,
-                "-e",
-                value_field,
-            ],
-            Some(limit),
-            self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
-        )?;
+        let (att, _) = self.extract_bt_combined(capture, limit)?;
+        bt_outcome_to_result(att)
+    }
 
-        let mut rows = Vec::new();
-        let mut hit_cap = line_truncated;
-        for line in stdout.lines() {
-            if line.trim().is_empty() {
-                continue;
+    fn extract_bt_combined(
+        &self,
+        capture: &Path,
+        limit: usize,
+    ) -> Result<
+        (
+            BtExtractOutcome<TsharkBtAttRow>,
+            BtExtractOutcome<TsharkBtObexRow>,
+        ),
+        TsharkError,
+    > {
+        let _info = self.available_info()?;
+        {
+            let mut guard = self.bt_cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.capture == capture
+                && entry.limit == limit
+            {
+                let outcome = (entry.att.clone(), entry.obex.clone());
+                if matches!(entry.att, BtExtractOutcome::Failed(_))
+                    || matches!(entry.obex, BtExtractOutcome::Failed(_))
+                {
+                    *guard = None;
+                }
+                return Ok(outcome);
             }
-            if rows.len() >= limit {
-                hit_cap = true;
-                break;
-            }
-            let mut cols = line.split('\t');
-            let Some(frame_str) = cols.next() else {
-                continue;
-            };
-            let Ok(frame_number) = frame_str.trim().parse::<u32>() else {
-                continue;
-            };
-            let opcode = cols.next().unwrap_or("").trim().to_string();
-            let handle = cols.next().unwrap_or("").trim().to_string();
-            let value_hex = cols.next().unwrap_or("").trim().to_string();
-            if handle.is_empty() && value_hex.is_empty() {
-                continue;
-            }
-            rows.push(TsharkBtAttRow {
-                frame_number,
-                opcode,
-                handle,
-                value_hex,
-            });
         }
-        Ok((rows, hit_cap))
+
+        let att_handle = self.resolve_field("bt_att_handle");
+        let att_opcode = self.resolve_field("bt_att_opcode");
+        let att_value = self.resolve_field("bt_att_value");
+        let obex_opcode = self.resolve_field("bt_obex_opcode");
+        let obex_name = self.resolve_field("bt_obex_name");
+        let obex_type = self.resolve_field("bt_obex_type");
+        let obex_hdr = self.resolve_field("bt_obex_header_id");
+        let att_active = att_handle.is_some();
+        let obex_active = obex_opcode.is_some();
+
+        let missing_att = || BtExtractOutcome::Missing("btatt.handle".to_string());
+        let missing_obex = || BtExtractOutcome::Missing("obex.opcode / btobex.opcode".to_string());
+        if !att_active && !obex_active {
+            let entry = BtExtractCacheEntry {
+                capture: capture.to_path_buf(),
+                limit,
+                att: missing_att(),
+                obex: missing_obex(),
+            };
+            let outcome = (entry.att.clone(), entry.obex.clone());
+            *self.bt_cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(entry);
+            return Ok(outcome);
+        }
+
+        let mut fields: Vec<&str> = vec!["frame.number"];
+        let mut att_idx = [None; 3];
+        for (slot, field) in [att_opcode, att_handle, att_value].into_iter().enumerate() {
+            if let Some(field) = field {
+                att_idx[slot] = Some(fields.len());
+                fields.push(field);
+            }
+        }
+        let mut obex_idx = [None; 4];
+        for (slot, field) in [obex_opcode, obex_name, obex_type, obex_hdr]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(field) = field {
+                obex_idx[slot] = Some(fields.len());
+                fields.push(field);
+            }
+        }
+
+        let mut filters = Vec::new();
+        if att_active {
+            filters.push("btatt".to_string());
+        }
+        if let Some(opcode_field) = obex_opcode {
+            let display_filter = if opcode_field.starts_with("btobex.") {
+                "btobex"
+            } else {
+                "obex"
+            };
+            filters.push(display_filter.to_string());
+        }
+        let union_filter = filters
+            .iter()
+            .map(|part| format!("({part})"))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let max_lines = if att_active && obex_active {
+            limit.saturating_mul(2)
+        } else {
+            limit
+        };
+        let args = build_field_args(&union_filter, &fields);
+        let timeout = self.effective_timeout(DEFAULT_FILTER_TIMEOUT);
+        let (att_outcome, obex_outcome) =
+            match self.run_on_capture_limited(capture, &args, Some(max_lines), timeout) {
+                Ok((stdout, truncated)) => {
+                    let total_cols = fields.len();
+                    let mut att_rows = Vec::new();
+                    let mut att_trunc = truncated && att_active;
+                    let mut obex_rows = Vec::new();
+                    let mut obex_trunc = truncated && obex_active;
+                    let has_name = obex_name.is_some();
+                    let has_type = obex_type.is_some();
+                    let has_hdr = obex_hdr.is_some();
+                    for line in stdout.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        if cols.len() != total_cols {
+                            continue;
+                        }
+                        let Ok(frame_number) = cols[0].trim().parse::<u32>() else {
+                            continue;
+                        };
+                        if att_active {
+                            let opcode = att_idx[0].map(|i| cols[i].trim()).unwrap_or("");
+                            let handle = att_idx[1].map(|i| cols[i].trim()).unwrap_or("");
+                            let value_hex = att_idx[2].map(|i| cols[i].trim()).unwrap_or("");
+                            if !opcode.is_empty() || !handle.is_empty() || !value_hex.is_empty() {
+                                if att_rows.len() >= limit {
+                                    att_trunc = true;
+                                } else if !handle.is_empty() || !value_hex.is_empty() {
+                                    att_rows.push(TsharkBtAttRow {
+                                        frame_number,
+                                        opcode: opcode.to_string(),
+                                        handle: handle.to_string(),
+                                        value_hex: value_hex.to_string(),
+                                    });
+                                }
+                            }
+                        }
+                        if obex_active {
+                            let opcode_col = obex_idx[0].map(|i| cols[i]).unwrap_or("");
+                            let name_col = obex_idx[1].map(|i| cols[i]).unwrap_or("");
+                            let type_col = obex_idx[2].map(|i| cols[i]).unwrap_or("");
+                            let hdr_col = obex_idx[3].map(|i| cols[i]).unwrap_or("");
+                            if !opcode_col.trim().is_empty()
+                                || !name_col.trim().is_empty()
+                                || !type_col.trim().is_empty()
+                                || !hdr_col.trim().is_empty()
+                            {
+                                if obex_rows.len() >= limit {
+                                    obex_trunc = true;
+                                } else {
+                                    let mut row_cols = Vec::with_capacity(
+                                        2 + usize::from(has_name)
+                                            + usize::from(has_type)
+                                            + usize::from(has_hdr),
+                                    );
+                                    row_cols.push(cols[0]);
+                                    row_cols.push(opcode_col);
+                                    if has_name {
+                                        row_cols.push(name_col);
+                                    }
+                                    if has_type {
+                                        row_cols.push(type_col);
+                                    }
+                                    if has_hdr {
+                                        row_cols.push(hdr_col);
+                                    }
+                                    if let Ok(Some(row)) =
+                                        parse_bt_obex_cols(&row_cols, has_name, has_type, has_hdr)
+                                    {
+                                        obex_rows.push(row);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (
+                        if att_active {
+                            BtExtractOutcome::Rows(att_rows, att_trunc)
+                        } else {
+                            missing_att()
+                        },
+                        if obex_active {
+                            BtExtractOutcome::Rows(obex_rows, obex_trunc)
+                        } else {
+                            missing_obex()
+                        },
+                    )
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    (
+                        if att_active {
+                            BtExtractOutcome::Failed(message.clone())
+                        } else {
+                            missing_att()
+                        },
+                        if obex_active {
+                            BtExtractOutcome::Failed(message)
+                        } else {
+                            missing_obex()
+                        },
+                    )
+                }
+            };
+
+        let entry = BtExtractCacheEntry {
+            capture: capture.to_path_buf(),
+            limit,
+            att: att_outcome.clone(),
+            obex: obex_outcome.clone(),
+        };
+        *self.bt_cache.lock().unwrap_or_else(|err| err.into_inner()) = Some(entry);
+        Ok((att_outcome, obex_outcome))
     }
 
     /// Extract Bluetooth OBEX rows via `tshark -T fields` using resolved `obex.*` / `btobex.*` fields.
@@ -2052,72 +2545,16 @@ impl TsharkBridge {
         capture: &Path,
         limit: usize,
     ) -> Result<(Vec<TsharkBtObexRow>, bool), TsharkError> {
-        let Some(opcode_field) = self.resolve_field("bt_obex_opcode") else {
-            return Err(TsharkError::FieldMissing(
-                "obex.opcode / btobex.opcode".to_string(),
-            ));
-        };
         if limit == 0 {
+            if self.resolve_field("bt_obex_opcode").is_none() {
+                return Err(TsharkError::FieldMissing(
+                    "obex.opcode / btobex.opcode".to_string(),
+                ));
+            }
             return Ok((Vec::new(), false));
         }
-        let display_filter = if opcode_field.starts_with("btobex.") {
-            "btobex"
-        } else {
-            "obex"
-        };
-        let mut args: Vec<&str> = vec![
-            "-Y",
-            display_filter,
-            "-T",
-            "fields",
-            "-E",
-            "separator=/t",
-            "-e",
-            "frame.number",
-            "-e",
-            opcode_field,
-        ];
-        let name_field = self.resolve_field("bt_obex_name");
-        let type_field = self.resolve_field("bt_obex_type");
-        let hdr_field = self.resolve_field("bt_obex_header_id");
-        if let Some(f) = name_field {
-            args.push("-e");
-            args.push(f);
-        }
-        if let Some(f) = type_field {
-            args.push("-e");
-            args.push(f);
-        }
-        if let Some(f) = hdr_field {
-            args.push("-e");
-            args.push(f);
-        }
-
-        let (stdout, line_truncated) = self.run_on_capture_limited(
-            capture,
-            &args,
-            Some(limit),
-            self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
-        )?;
-
-        let has_name = name_field.is_some();
-        let has_type = type_field.is_some();
-        let has_hdr = hdr_field.is_some();
-        let mut rows = Vec::new();
-        let mut hit_cap = line_truncated;
-        for line in stdout.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if rows.len() >= limit {
-                hit_cap = true;
-                break;
-            }
-            if let Ok(Some(row)) = parse_bt_obex_row(line, has_name, has_type, has_hdr) {
-                rows.push(row);
-            }
-        }
-        Ok((rows, hit_cap))
+        let (_, obex) = self.extract_bt_combined(capture, limit)?;
+        bt_outcome_to_result(obex)
     }
 
     fn tls_protocol_filter(&self) -> &'static str {
@@ -2248,238 +2685,270 @@ impl TsharkBridge {
         if limit > 0 {
             let tls_proto = self.tls_protocol_filter();
 
-            // 1) TLS Handshake metadata (version, SNI, ALPN)
-            let sni_field = self
-                .resolve_field("tls_sni")
-                .unwrap_or("tls.handshake.extensions_server_name");
-            let alpn_field = self
-                .resolve_field("tls_alpn")
-                .unwrap_or("tls.handshake.extensions_alpn_str");
-            let ver_field = self
-                .resolve_field("tls_record_version")
-                .unwrap_or("tls.record.version");
-            let hs_type_field = self
-                .resolve_field("tls_handshake_type")
-                .unwrap_or("tls.handshake.type");
-            let hs_filter = format!("{hs_type_field} == 1 || {hs_type_field} == 2");
-            let mut meta_args: Vec<&str> = Vec::new();
-            if let Some(ref opt) = keylog_opt {
-                meta_args.push("-o");
-                meta_args.push(opt.as_str());
-            }
-            meta_args.extend([
-                "-Y",
-                hs_filter.as_str(),
-                "-T",
-                "fields",
-                "-E",
-                "separator=/t",
-                "-E",
-                "occurrence=f",
-                "-e",
+            // Dynamically build the union query from fields that actually exist in
+            // this tshark build so one missing optional HTTP/2/1.x column cannot
+            // fail the whole metadata + HTTP extraction pass.
+            let mut fields: Vec<&str> = vec![
                 "frame.number",
-                "-e",
-                ver_field,
-                "-e",
-                sni_field,
-                "-e",
-                alpn_field,
-            ]);
-            match self.run_on_capture_limited(
-                capture,
-                &meta_args,
-                Some(limit),
-                self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
-            ) {
-                Ok((stdout, trunc)) => {
-                    report.metadata_truncated = trunc;
-                    let mut skipped_meta = 0usize;
-                    for line in stdout.lines() {
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        if report.tls_metadata.len() >= limit {
-                            report.metadata_truncated = true;
-                            break;
-                        }
-                        match parse_tls_metadata_row(line) {
-                            Ok(Some(row)) => report.tls_metadata.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped_meta += 1,
-                        }
-                    }
-                    if skipped_meta > 0 {
-                        report.warnings.push(format!(
-                            "TLS 元数据输出中有 {skipped_meta} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
-                        ));
-                    }
-                }
-                Err(err) => {
-                    report
-                        .warnings
-                        .push(format!("tshark 提取 TLS 元数据失败：{err}"));
-                }
-            }
-
-            // 2) Decrypted HTTP/1.x header frames only (scoped to TLS/SSL layer)
-            let http_filter = format!(
-                "{tls_proto} && (http.request.method || http.response.code || http.request.uri)"
-            );
-            let mut http_args: Vec<&str> = Vec::new();
-            if let Some(ref opt) = keylog_opt {
-                http_args.push("-o");
-                http_args.push(opt.as_str());
-            }
-            http_args.extend([
-                "-Y",
-                http_filter.as_str(),
-                "-T",
-                "fields",
-                "-E",
-                "separator=/t",
-                "-E",
-                "occurrence=f",
-                "-e",
-                "frame.number",
-                "-e",
                 "ip.src",
-                "-e",
                 "ipv6.src",
-                "-e",
                 "ip.dst",
-                "-e",
                 "ipv6.dst",
-                "-e",
                 "tcp.stream",
-                "-e",
-                "http.request.method",
-                "-e",
-                "http.host",
-                "-e",
-                "http.request.uri",
-                "-e",
-                "http.response.code",
-                "-e",
-                "http.content_type",
-            ]);
-            match self.run_on_capture_limited(
-                capture,
-                &http_args,
-                Some(limit),
-                self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
-            ) {
-                Ok((stdout, trunc)) => {
-                    report.http_truncated |= trunc;
-                    let mut skipped_malformed = 0usize;
-                    for line in stdout.lines() {
-                        if report.decrypted_http_rows.len() >= limit {
-                            report.http_truncated = true;
-                            break;
-                        }
-                        match parse_decrypted_http_row(line, "http") {
-                            Ok(Some(row)) => report.decrypted_http_rows.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped_malformed += 1,
-                        }
-                    }
-                    if skipped_malformed > 0 {
-                        report.warnings.push(format!(
-                            "HTTP/1.x 解密输出中有 {skipped_malformed} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
-                        ));
-                    }
-                }
-                Err(err) => {
-                    report
-                        .warnings
-                        .push(format!("tshark 提取解密 HTTP/1.x 失败：{err}"));
+            ];
+            let meta_fields: [Option<&str>; 4] = [
+                self.resolve_field("tls_handshake_type"),
+                self.resolve_field("tls_record_version"),
+                self.resolve_field("tls_sni"),
+                self.resolve_field("tls_alpn"),
+            ];
+            let mut meta_idx = [None; 4];
+            for (slot, field) in meta_fields.into_iter().enumerate() {
+                if let Some(field) = field {
+                    meta_idx[slot] = Some(fields.len());
+                    fields.push(field);
                 }
             }
+            let meta_active = meta_idx.iter().any(Option::is_some);
 
-            // 3) Decrypted HTTP/2 header frames only (only if supported by detected field map)
-            let remaining_http = limit.saturating_sub(report.decrypted_http_rows.len());
-            if remaining_http > 0
-                && let Some(h2_method) = self.resolve_field("http2_method")
-            {
-                let h2_authority = self
-                    .resolve_field("http2_authority")
-                    .unwrap_or("http2.headers.authority");
-                let h2_path = self
-                    .resolve_field("http2_path")
-                    .unwrap_or("http2.headers.path");
-                let h2_status = self
-                    .resolve_field("http2_status")
-                    .unwrap_or("http2.headers.status");
-                let h2_content_type = self
-                    .resolve_field("http2_content_type")
-                    .unwrap_or("http2.headers.content_type");
-                let h2_filter = format!("{tls_proto} && ({h2_method} || {h2_status} || {h2_path})");
-                let mut h2_args: Vec<&str> = Vec::new();
-                if let Some(ref opt) = keylog_opt {
-                    h2_args.push("-o");
-                    h2_args.push(opt.as_str());
+            let http1_defs: [&'static str; 5] = [
+                "http.request.method",
+                "http.host",
+                "http.request.uri",
+                "http.response.code",
+                "http.content_type",
+            ];
+            let mut http1_idx = [None; 5];
+            for (slot, name) in http1_defs.into_iter().enumerate() {
+                if self.has_field(name) {
+                    http1_idx[slot] = Some(fields.len());
+                    fields.push(name);
                 }
-                h2_args.extend([
-                    "-Y",
-                    h2_filter.as_str(),
-                    "-T",
-                    "fields",
-                    "-E",
-                    "separator=/t",
-                    "-E",
-                    "occurrence=f",
-                    "-e",
-                    "frame.number",
-                    "-e",
-                    "ip.src",
-                    "-e",
-                    "ipv6.src",
-                    "-e",
-                    "ip.dst",
-                    "-e",
-                    "ipv6.dst",
-                    "-e",
-                    "tcp.stream",
-                    "-e",
-                    h2_method,
-                    "-e",
-                    h2_authority,
-                    "-e",
-                    h2_path,
-                    "-e",
-                    h2_status,
-                    "-e",
-                    h2_content_type,
-                ]);
+            }
+            let http1_active = http1_idx.iter().any(Option::is_some);
+
+            let h2_defs: [Option<&str>; 5] = [
+                self.resolve_field("http2_method"),
+                self.resolve_field("http2_authority"),
+                self.resolve_field("http2_path"),
+                self.resolve_field("http2_status"),
+                self.resolve_field("http2_content_type"),
+            ];
+            let mut h2_idx = [None; 5];
+            for (slot, field) in h2_defs.into_iter().enumerate() {
+                if let Some(field) = field {
+                    h2_idx[slot] = Some(fields.len());
+                    fields.push(field);
+                }
+            }
+            let h2_active = h2_idx.iter().any(Option::is_some);
+
+            let mut filter_parts: Vec<String> = Vec::new();
+            if meta_active {
+                let mut sub = Vec::new();
+                if let Some(idx) = meta_idx[0] {
+                    let field = fields[idx];
+                    sub.push(format!("{field} == 1"));
+                    sub.push(format!("{field} == 2"));
+                } else {
+                    for idx in meta_idx[1..].iter().flatten() {
+                        sub.push(fields[*idx].to_string());
+                    }
+                }
+                filter_parts.push(format!("({})", sub.join(" || ")));
+            }
+            if http1_active {
+                let sub = http1_idx
+                    .iter()
+                    .flatten()
+                    .map(|idx| fields[*idx].to_string())
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                filter_parts.push(format!("({tls_proto} && ({sub}))"));
+            }
+            if h2_active {
+                let sub = h2_idx
+                    .iter()
+                    .flatten()
+                    .map(|idx| fields[*idx].to_string())
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                filter_parts.push(format!("({tls_proto} && ({sub}))"));
+            }
+            if filter_parts.is_empty() {
+                report.warnings.push(
+                    "当前 tshark 缺少 TLS 元数据与解密 HTTP 字段，已跳过 TLS 解密联合查询。"
+                        .to_string(),
+                );
+            } else {
+                let union_filter = filter_parts.join(" || ");
+                let mut args: Vec<&str> = Vec::new();
+                if let Some(ref opt) = keylog_opt {
+                    args.push("-o");
+                    args.push(opt.as_str());
+                }
+                args.extend(build_field_args(&union_filter, &fields));
+                let max_lines = Some(limit.saturating_mul(2));
                 match self.run_on_capture_limited(
                     capture,
-                    &h2_args,
-                    Some(remaining_http),
+                    &args,
+                    max_lines,
                     self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
                 ) {
                     Ok((stdout, trunc)) => {
-                        report.http_truncated |= trunc;
-                        let mut skipped_malformed = 0usize;
+                        if trunc {
+                            if meta_active {
+                                report.metadata_truncated = true;
+                            }
+                            if http1_active || h2_active {
+                                report.http_truncated = true;
+                            }
+                        }
+                        let total_cols = fields.len();
+                        let mut skipped_meta = 0usize;
+                        let mut skipped_http1 = 0usize;
+                        let mut skipped_h2 = 0usize;
+                        let mut http1_rows = Vec::new();
+                        let mut h2_rows = Vec::new();
                         for line in stdout.lines() {
+                            if line.trim().is_empty() {
+                                continue;
+                            }
+                            let cols: Vec<&str> = line.split('\t').collect();
+                            if cols.len() != total_cols {
+                                if meta_active {
+                                    skipped_meta += 1;
+                                }
+                                if http1_active {
+                                    skipped_http1 += 1;
+                                }
+                                if h2_active {
+                                    skipped_h2 += 1;
+                                }
+                                continue;
+                            }
+                            if meta_active {
+                                let row_present = if let Some(idx) = meta_idx[0] {
+                                    !cols[idx].trim().is_empty()
+                                } else {
+                                    meta_idx[1..]
+                                        .iter()
+                                        .flatten()
+                                        .any(|&idx| !cols[idx].trim().is_empty())
+                                };
+                                if row_present {
+                                    if report.tls_metadata.len() >= limit {
+                                        report.metadata_truncated = true;
+                                    } else {
+                                        let meta_cols = [
+                                            cols[0],
+                                            meta_idx[1].map(|i| cols[i]).unwrap_or(""),
+                                            meta_idx[2].map(|i| cols[i]).unwrap_or(""),
+                                            meta_idx[3].map(|i| cols[i]).unwrap_or(""),
+                                        ];
+                                        match parse_tls_metadata_cols(&meta_cols) {
+                                            Ok(Some(row)) => report.tls_metadata.push(row),
+                                            Ok(None) => {}
+                                            Err(_) => skipped_meta += 1,
+                                        }
+                                    }
+                                }
+                            }
+                            if http1_active {
+                                let seg_present = http1_idx
+                                    .iter()
+                                    .flatten()
+                                    .any(|&idx| !cols[idx].trim().is_empty());
+                                if seg_present {
+                                    if http1_rows.len() >= limit {
+                                        report.http_truncated = true;
+                                    } else {
+                                        let mut row_cols = [""; 11];
+                                        row_cols[..6].copy_from_slice(&cols[..6]);
+                                        for slot in 0..5 {
+                                            if let Some(idx) = http1_idx[slot] {
+                                                row_cols[6 + slot] = cols[idx];
+                                            }
+                                        }
+                                        match parse_decrypted_http_cols(&row_cols, "http") {
+                                            Ok(Some(row)) => http1_rows.push(row),
+                                            Ok(None) => {}
+                                            Err(_) => skipped_http1 += 1,
+                                        }
+                                    }
+                                }
+                            }
+                            if h2_active {
+                                let seg_present = h2_idx
+                                    .iter()
+                                    .flatten()
+                                    .any(|&idx| !cols[idx].trim().is_empty());
+                                if seg_present {
+                                    if h2_rows.len() >= limit {
+                                        report.http_truncated = true;
+                                    } else {
+                                        let mut row_cols = [""; 11];
+                                        row_cols[..6].copy_from_slice(&cols[..6]);
+                                        for slot in 0..5 {
+                                            if let Some(idx) = h2_idx[slot] {
+                                                row_cols[6 + slot] = cols[idx];
+                                            }
+                                        }
+                                        match parse_decrypted_http_cols(&row_cols, "http2") {
+                                            Ok(Some(row)) => h2_rows.push(row),
+                                            Ok(None) => {}
+                                            Err(_) => skipped_h2 += 1,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for row in http1_rows {
                             if report.decrypted_http_rows.len() >= limit {
                                 report.http_truncated = true;
                                 break;
                             }
-                            match parse_decrypted_http_row(line, "http2") {
-                                Ok(Some(row)) => report.decrypted_http_rows.push(row),
-                                Ok(None) => {}
-                                Err(_) => skipped_malformed += 1,
-                            }
+                            report.decrypted_http_rows.push(row);
                         }
-                        if skipped_malformed > 0 {
+                        for row in h2_rows {
+                            if report.decrypted_http_rows.len() >= limit {
+                                report.http_truncated = true;
+                                break;
+                            }
+                            report.decrypted_http_rows.push(row);
+                        }
+                        if skipped_meta > 0 {
                             report.warnings.push(format!(
-                                "HTTP/2 解密输出中有 {skipped_malformed} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                                "TLS 元数据输出中有 {skipped_meta} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                            ));
+                        }
+                        if skipped_http1 > 0 {
+                            report.warnings.push(format!(
+                                "HTTP/1.x 解密输出中有 {skipped_http1} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
+                            ));
+                        }
+                        if skipped_h2 > 0 {
+                            report.warnings.push(format!(
+                                "HTTP/2 解密输出中有 {skipped_h2} 行包含异常制表符或列数不匹配，已跳过以避免列错位。"
                             ));
                         }
                     }
                     Err(err) => {
-                        report
-                            .warnings
-                            .push(format!("tshark 提取解密 HTTP/2 失败：{err}"));
+                        if meta_active {
+                            report
+                                .warnings
+                                .push(format!("tshark 提取 TLS 元数据失败：{err}"));
+                        }
+                        if http1_active {
+                            report
+                                .warnings
+                                .push(format!("tshark 提取解密 HTTP/1.x 失败：{err}"));
+                        }
+                        if h2_active {
+                            report
+                                .warnings
+                                .push(format!("tshark 提取解密 HTTP/2 失败：{err}"));
+                        }
                     }
                 }
             }
@@ -2494,10 +2963,10 @@ impl TsharkBridge {
                 f_args.push(opt.as_str());
             }
             f_args.extend(["-q", "-z", follow_spec.as_str()]);
-            match self.run_on_capture_limited(
+            match self.run_on_capture_truncating_stdout(
                 capture,
                 &f_args,
-                None,
+                MAX_TLS_FOLLOW_BYTES,
                 self.effective_timeout(DEFAULT_FILTER_TIMEOUT),
             ) {
                 Ok((stdout, trunc)) => {
@@ -2565,50 +3034,55 @@ impl TsharkBridge {
             .map(|s| Duration::from_secs(s.min(600)))
             .or_else(|| self.effective_timeout(DEFAULT_FILTER_TIMEOUT));
 
+        const BASE_COLS: usize = 5;
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Ntlm,
+            Kerberos,
+            Smb2,
+            Http2,
+            Quic,
+        }
+        enum Spec {
+            Ntlm(NtlmColSpec),
+            Kerberos(KerberosColSpec),
+            Smb2(Smb2ColSpec),
+            Http2(Http2LateralColSpec),
+            Quic(QuicLateralColSpec),
+        }
+        struct Proto {
+            kind: Kind,
+            filter: String,
+            seg_start: usize,
+            seg_len: usize,
+            spec: Spec,
+        }
+
+        let mut protocols: Vec<Proto> = Vec::new();
+        let mut fields: Vec<&str> =
+            vec!["frame.number", "ip.src", "ipv6.src", "ip.dst", "ipv6.dst"];
+
         // 1) NTLM (NEVER request hashes / NTResponse!)
         if let Some(ntlm_user) = self.resolve_field("ntlm_username") {
-            let mut fields = vec![
-                "frame.number",
-                "ip.src",
-                "ipv6.src",
-                "ip.dst",
-                "ipv6.dst",
-                ntlm_user,
-            ];
-            let domain = push_optional_field(
-                &mut fields,
+            let mut seg = vec![ntlm_user];
+            let domain_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("ntlm_domain"),
                 "ntlmssp.auth.domain",
             );
-            let spec = NtlmColSpec {
-                expected: fields.len(),
-                domain,
-            };
-            let args = build_field_args(ntlm_user, &fields);
-            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
-                Ok((stdout, trunc)) => {
-                    report.truncated |= trunc;
-                    let mut skipped = 0usize;
-                    for line in stdout.lines() {
-                        if report.ntlm_rows.len() >= limit {
-                            report.truncated = true;
-                            break;
-                        }
-                        match parse_ntlm_row_with_spec(line, &spec) {
-                            Ok(Some(row)) => report.ntlm_rows.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped += 1,
-                        }
-                    }
-                    if skipped > 0 {
-                        report.warnings.push(format!(
-                            "NTLM 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
-                        ));
-                    }
-                }
-                Err(e) => report.warnings.push(format!("NTLM 元数据提取失败：{e}")),
-            }
+            let spec = Spec::Ntlm(NtlmColSpec {
+                expected: BASE_COLS + seg.len(),
+                domain: domain_local.map(|i| BASE_COLS + i),
+            });
+            protocols.push(Proto {
+                kind: Kind::Ntlm,
+                filter: ntlm_user.to_string(),
+                seg_start: fields.len(),
+                seg_len: seg.len(),
+                spec,
+            });
+            fields.extend(seg);
         } else {
             report
                 .warnings
@@ -2618,61 +3092,36 @@ impl TsharkBridge {
         // 2) Kerberos
         if let Some(krb_cname) = self.resolve_field("krb_cname") {
             let krb_err = self.resolve_field("krb_error_code");
-            let mut fields = vec![
-                "frame.number",
-                "ip.src",
-                "ipv6.src",
-                "ip.dst",
-                "ipv6.dst",
-                krb_cname,
-            ];
-            let realm = push_optional_field(
-                &mut fields,
+            let mut seg = vec![krb_cname];
+            let realm_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("krb_realm"),
                 "kerberos.realm",
             );
-            let error_code = push_optional_field(
-                &mut fields,
+            let error_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 krb_err,
                 "kerberos.error_code",
             );
-            let spec = KerberosColSpec {
-                expected: fields.len(),
-                realm,
-                error_code,
-            };
+            let spec = Spec::Kerberos(KerberosColSpec {
+                expected: BASE_COLS + seg.len(),
+                realm: realm_local.map(|i| BASE_COLS + i),
+                error_code: error_local.map(|i| BASE_COLS + i),
+            });
             let filter = match krb_err {
                 Some(err) => format!("{krb_cname} || {err}"),
                 None => krb_cname.to_string(),
             };
-            let args = build_field_args(filter.as_str(), &fields);
-            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
-                Ok((stdout, trunc)) => {
-                    report.truncated |= trunc;
-                    let mut skipped = 0usize;
-                    for line in stdout.lines() {
-                        if report.kerberos_rows.len() >= limit {
-                            report.truncated = true;
-                            break;
-                        }
-                        match parse_kerberos_row_with_spec(line, &spec) {
-                            Ok(Some(row)) => report.kerberos_rows.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped += 1,
-                        }
-                    }
-                    if skipped > 0 {
-                        report.warnings.push(format!(
-                            "Kerberos 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
-                        ));
-                    }
-                }
-                Err(e) => report
-                    .warnings
-                    .push(format!("Kerberos 元数据提取失败：{e}")),
-            }
+            protocols.push(Proto {
+                kind: Kind::Kerberos,
+                filter,
+                seg_start: fields.len(),
+                seg_len: seg.len(),
+                spec,
+            });
+            fields.extend(seg);
         } else {
             report.warnings.push(
                 "当前 tshark 缺少 kerberos.CNameString 字段，跳过 Kerberos 增强。".to_string(),
@@ -2681,62 +3130,39 @@ impl TsharkBridge {
 
         // 3) SMB2/3
         if let Some(smb2_cmd) = self.resolve_field("smb2_cmd") {
-            let mut fields = vec![
-                "frame.number",
-                "ip.src",
-                "ipv6.src",
-                "ip.dst",
-                "ipv6.dst",
-                smb2_cmd,
-            ];
-            let filename = push_optional_field(
-                &mut fields,
+            let mut seg = vec![smb2_cmd];
+            let filename_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("smb2_filename"),
                 "smb2.filename",
             );
-            let tree = push_optional_field(
-                &mut fields,
+            let tree_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("smb2_tree"),
                 "smb2.tree",
             );
-            let nt_status = push_optional_field(
-                &mut fields,
+            let nt_status_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("smb2_nt_status"),
                 "smb2.nt_status",
             );
-            let spec = Smb2ColSpec {
-                expected: fields.len(),
-                filename,
-                tree,
-                nt_status,
-            };
-            let args = build_field_args(smb2_cmd, &fields);
-            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
-                Ok((stdout, trunc)) => {
-                    report.truncated |= trunc;
-                    let mut skipped = 0usize;
-                    for line in stdout.lines() {
-                        if report.smb2_rows.len() >= limit {
-                            report.truncated = true;
-                            break;
-                        }
-                        match parse_smb2_row_with_spec(line, &spec) {
-                            Ok(Some(row)) => report.smb2_rows.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped += 1,
-                        }
-                    }
-                    if skipped > 0 {
-                        report.warnings.push(format!(
-                            "SMB2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
-                        ));
-                    }
-                }
-                Err(e) => report.warnings.push(format!("SMB2 元数据提取失败：{e}")),
-            }
+            let spec = Spec::Smb2(Smb2ColSpec {
+                expected: BASE_COLS + seg.len(),
+                filename: filename_local.map(|i| BASE_COLS + i),
+                tree: tree_local.map(|i| BASE_COLS + i),
+                nt_status: nt_status_local.map(|i| BASE_COLS + i),
+            });
+            protocols.push(Proto {
+                kind: Kind::Smb2,
+                filter: smb2_cmd.to_string(),
+                seg_start: fields.len(),
+                seg_len: seg.len(),
+                spec,
+            });
+            fields.extend(seg);
         } else {
             report
                 .warnings
@@ -2746,66 +3172,43 @@ impl TsharkBridge {
         // 4) HTTP/2
         if let Some(h2_method) = self.resolve_field("http2_method") {
             let h2_status = self.resolve_field("http2_status");
-            let mut fields = vec![
-                "frame.number",
-                "ip.src",
-                "ipv6.src",
-                "ip.dst",
-                "ipv6.dst",
-                h2_method,
-            ];
-            let authority = push_optional_field(
-                &mut fields,
+            let mut seg = vec![h2_method];
+            let authority_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("http2_authority"),
                 "http2.headers.authority",
             );
-            let path = push_optional_field(
-                &mut fields,
+            let path_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 self.resolve_field("http2_path"),
                 "http2.headers.path",
             );
-            let status = push_optional_field(
-                &mut fields,
+            let status_local = push_optional_field(
+                &mut seg,
                 &mut report.warnings,
                 h2_status,
                 "http2.headers.status",
             );
-            let spec = Http2LateralColSpec {
-                expected: fields.len(),
-                authority,
-                path,
-                status,
-            };
+            let spec = Spec::Http2(Http2LateralColSpec {
+                expected: BASE_COLS + seg.len(),
+                authority: authority_local.map(|i| BASE_COLS + i),
+                path: path_local.map(|i| BASE_COLS + i),
+                status: status_local.map(|i| BASE_COLS + i),
+            });
             let filter = match h2_status {
                 Some(st) => format!("{h2_method} || {st}"),
                 None => h2_method.to_string(),
             };
-            let args = build_field_args(filter.as_str(), &fields);
-            match self.run_on_capture_limited(capture, &args, Some(limit), timeout) {
-                Ok((stdout, trunc)) => {
-                    report.truncated |= trunc;
-                    let mut skipped = 0usize;
-                    for line in stdout.lines() {
-                        if report.http2_quic_rows.len() >= limit {
-                            report.truncated = true;
-                            break;
-                        }
-                        match parse_http2_lateral_row_with_spec(line, &spec) {
-                            Ok(Some(row)) => report.http2_quic_rows.push(row),
-                            Ok(None) => {}
-                            Err(_) => skipped += 1,
-                        }
-                    }
-                    if skipped > 0 {
-                        report.warnings.push(format!(
-                            "HTTP/2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
-                        ));
-                    }
-                }
-                Err(e) => report.warnings.push(format!("HTTP/2 元数据提取失败：{e}")),
-            }
+            protocols.push(Proto {
+                kind: Kind::Http2,
+                filter,
+                seg_start: fields.len(),
+                seg_len: seg.len(),
+                spec,
+            });
+            fields.extend(seg);
         } else {
             report
                 .warnings
@@ -2813,61 +3216,194 @@ impl TsharkBridge {
         }
 
         // 5) QUIC
-        let remaining = limit.saturating_sub(report.http2_quic_rows.len());
         if let Some(quic_ver) = self.resolve_field("quic_version") {
-            if remaining == 0 {
-                report.truncated = true;
-                report
-                    .warnings
-                    .push(format!("HTTP/2 记录已达上限（{limit}），跳过 QUIC 增强。"));
-            } else {
-                let mut fields = vec![
-                    "frame.number",
-                    "ip.src",
-                    "ipv6.src",
-                    "ip.dst",
-                    "ipv6.dst",
-                    quic_ver,
-                ];
-                let sni = push_optional_field(
-                    &mut fields,
-                    &mut report.warnings,
-                    self.resolve_field("quic_sni"),
-                    "tls.handshake.extensions_server_name",
-                );
-                let spec = QuicLateralColSpec {
-                    expected: fields.len(),
-                    sni,
-                };
-                let args = build_field_args(quic_ver, &fields);
-                match self.run_on_capture_limited(capture, &args, Some(remaining), timeout) {
-                    Ok((stdout, trunc)) => {
-                        report.truncated |= trunc;
-                        let mut skipped = 0usize;
-                        for line in stdout.lines() {
-                            if report.http2_quic_rows.len() >= limit {
-                                report.truncated = true;
-                                break;
-                            }
-                            match parse_quic_lateral_row_with_spec(line, &spec) {
-                                Ok(Some(row)) => report.http2_quic_rows.push(row),
-                                Ok(None) => {}
-                                Err(_) => skipped += 1,
-                            }
-                        }
-                        if skipped > 0 {
-                            report.warnings.push(format!(
-                                "QUIC 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
-                            ));
-                        }
-                    }
-                    Err(e) => report.warnings.push(format!("QUIC 元数据提取失败：{e}")),
-                }
-            }
+            let mut seg = vec![quic_ver];
+            let sni_local = push_optional_field(
+                &mut seg,
+                &mut report.warnings,
+                self.resolve_field("quic_sni"),
+                "tls.handshake.extensions_server_name",
+            );
+            let spec = Spec::Quic(QuicLateralColSpec {
+                expected: BASE_COLS + seg.len(),
+                sni: sni_local.map(|i| BASE_COLS + i),
+            });
+            protocols.push(Proto {
+                kind: Kind::Quic,
+                filter: quic_ver.to_string(),
+                seg_start: fields.len(),
+                seg_len: seg.len(),
+                spec,
+            });
+            fields.extend(seg);
         } else {
             report
                 .warnings
                 .push("当前 tshark 缺少 quic.version 字段，跳过 QUIC 增强。".to_string());
+        }
+
+        if protocols.is_empty() {
+            return Ok(report);
+        }
+
+        let union_filter = protocols
+            .iter()
+            .map(|p| format!("({})", p.filter))
+            .collect::<Vec<_>>()
+            .join(" || ");
+        let max_lines = limit.saturating_mul(protocols.len());
+        let args = build_field_args(&union_filter, &fields);
+        let total_cols = fields.len();
+        let http2_active = protocols.iter().any(|p| matches!(p.kind, Kind::Http2));
+        let quic_active = protocols.iter().any(|p| matches!(p.kind, Kind::Quic));
+
+        match self.run_on_capture_limited(capture, &args, Some(max_lines), timeout) {
+            Ok((stdout, trunc)) => {
+                report.truncated |= trunc;
+                let mut malformed = vec![0usize; protocols.len()];
+                let mut h2_rows_count = 0usize;
+                let mut quic_skipped_due_limit = false;
+                let mut quic_skip_warned = false;
+                for line in stdout.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let cols_all: Vec<&str> = line.split('\t').collect();
+                    if cols_all.len() != total_cols {
+                        for count in &mut malformed {
+                            *count += 1;
+                        }
+                        continue;
+                    }
+                    let base = &cols_all[..BASE_COLS];
+                    for (pi, proto) in protocols.iter().enumerate() {
+                        let seg = &cols_all[proto.seg_start..proto.seg_start + proto.seg_len];
+                        if seg.iter().all(|col| col.trim().is_empty()) {
+                            continue;
+                        }
+                        let mut cols: Vec<&str> = Vec::with_capacity(BASE_COLS + proto.seg_len);
+                        cols.extend_from_slice(base);
+                        cols.extend_from_slice(seg);
+                        match &proto.spec {
+                            Spec::Ntlm(spec) => {
+                                if report.ntlm_rows.len() >= limit {
+                                    report.truncated = true;
+                                } else {
+                                    match parse_ntlm_cols_with_spec(&cols, spec) {
+                                        Ok(Some(row)) => report.ntlm_rows.push(row),
+                                        Ok(None) => {}
+                                        Err(_) => malformed[pi] += 1,
+                                    }
+                                }
+                            }
+                            Spec::Kerberos(spec) => {
+                                if report.kerberos_rows.len() >= limit {
+                                    report.truncated = true;
+                                } else {
+                                    match parse_kerberos_cols_with_spec(&cols, spec) {
+                                        Ok(Some(row)) => report.kerberos_rows.push(row),
+                                        Ok(None) => {}
+                                        Err(_) => malformed[pi] += 1,
+                                    }
+                                }
+                            }
+                            Spec::Smb2(spec) => {
+                                if report.smb2_rows.len() >= limit {
+                                    report.truncated = true;
+                                } else {
+                                    match parse_smb2_cols_with_spec(&cols, spec) {
+                                        Ok(Some(row)) => report.smb2_rows.push(row),
+                                        Ok(None) => {}
+                                        Err(_) => malformed[pi] += 1,
+                                    }
+                                }
+                            }
+                            Spec::Http2(spec) => {
+                                if report.http2_quic_rows.len() >= limit {
+                                    report.truncated = true;
+                                } else {
+                                    match parse_http2_lateral_cols_with_spec(&cols, spec) {
+                                        Ok(Some(row)) => {
+                                            report.http2_quic_rows.push(row);
+                                            h2_rows_count += 1;
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => malformed[pi] += 1,
+                                    }
+                                }
+                            }
+                            Spec::Quic(spec) => {
+                                if report.http2_quic_rows.len() >= limit {
+                                    report.truncated = true;
+                                    quic_skipped_due_limit = true;
+                                } else {
+                                    match parse_quic_lateral_cols_with_spec(&cols, spec) {
+                                        Ok(Some(row)) => report.http2_quic_rows.push(row),
+                                        Ok(None) => {}
+                                        Err(_) => malformed[pi] += 1,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if quic_skipped_due_limit && !quic_skip_warned {
+                    report.truncated = true;
+                    let message = if http2_active {
+                        if h2_rows_count >= limit {
+                            format!("HTTP/2 记录已达上限（{limit}），跳过后续 QUIC 增强。")
+                        } else {
+                            format!("HTTP/2/QUIC 合并记录已达上限（{limit}），跳过后续 QUIC 增强。")
+                        }
+                    } else {
+                        format!("QUIC 记录已达上限（{limit}），后续 QUIC 记录已跳过。")
+                    };
+                    report.warnings.push(message);
+                    quic_skip_warned = true;
+                }
+                if http2_active && quic_active && h2_rows_count >= limit && !quic_skip_warned {
+                    report.truncated = true;
+                    report
+                        .warnings
+                        .push(format!("HTTP/2 记录已达上限（{limit}），跳过 QUIC 增强。"));
+                }
+                for (pi, proto) in protocols.iter().enumerate() {
+                    let skipped = malformed[pi];
+                    if skipped == 0 {
+                        continue;
+                    }
+                    let message = match proto.kind {
+                        Kind::Ntlm => {
+                            format!("NTLM 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。")
+                        }
+                        Kind::Kerberos => format!(
+                            "Kerberos 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ),
+                        Kind::Smb2 => {
+                            format!("SMB2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。")
+                        }
+                        Kind::Http2 => format!(
+                            "HTTP/2 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。"
+                        ),
+                        Kind::Quic => {
+                            format!("QUIC 输出中有 {skipped} 行列数异常（可能含制表符），已跳过。")
+                        }
+                    };
+                    report.warnings.push(message);
+                }
+            }
+            Err(e) => {
+                for proto in &protocols {
+                    let message = match proto.kind {
+                        Kind::Ntlm => format!("NTLM 元数据提取失败：{e}"),
+                        Kind::Kerberos => format!("Kerberos 元数据提取失败：{e}"),
+                        Kind::Smb2 => format!("SMB2 元数据提取失败：{e}"),
+                        Kind::Http2 => format!("HTTP/2 元数据提取失败：{e}"),
+                        Kind::Quic => format!("QUIC 元数据提取失败：{e}"),
+                    };
+                    report.warnings.push(message);
+                }
+            }
         }
 
         Ok(report)
@@ -2897,6 +3433,7 @@ mod tests {
             }),
             fields: FieldMap::default(),
             timeout_secs: None,
+            bt_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -3334,6 +3871,7 @@ mod tests {
             status: TsharkStatus::NotFound,
             fields: FieldMap::parse(fields_out),
             timeout_secs: None,
+            bt_cache: Arc::new(Mutex::new(None)),
         };
         let v34 = make_bridge(
             "F\tVersion\ttls.record.version\tFT_UINT16\ttls\nF\tVersion\tssl.record.version\tFT_UINT16\tssl\n",

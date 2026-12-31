@@ -164,6 +164,73 @@ fn channel_from_freq_mhz(freq: u16) -> Option<u8> {
     }
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Compact 6-byte MAC address used as an internal state-table key. String
+/// formatting is deferred until a new report row is actually created.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct MacAddr([u8; 6]);
+
+impl MacAddr {
+    fn from_slice(bytes: &[u8]) -> Option<Self> {
+        let b: [u8; 6] = bytes.get(..6)?.try_into().ok()?;
+        Some(Self(b))
+    }
+
+    fn is_zero(self) -> bool {
+        self.0 == [0u8; 6]
+    }
+
+    fn is_group(self) -> bool {
+        self.0[0] & 0x01 != 0
+    }
+
+    fn format(self) -> String {
+        let mut out = String::with_capacity(17);
+        for (i, b) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(':');
+            }
+            out.push(HEX_LOWER[(b >> 4) as usize] as char);
+            out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn hex_no_colon(self) -> String {
+        let mut out = String::with_capacity(12);
+        for b in self.0 {
+            out.push(HEX_LOWER[(b >> 4) as usize] as char);
+            out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+        }
+        out
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut addr = [0u8; 6];
+        let mut count = 0usize;
+        for part in text.split(':') {
+            if count >= 6 || part.len() != 2 {
+                return None;
+            }
+            let hi = hex_nibble(part.as_bytes()[0])?;
+            let lo = hex_nibble(part.as_bytes()[1])?;
+            addr[count] = (hi << 4) | lo;
+            count += 1;
+        }
+        (count == 6).then_some(Self(addr))
+    }
+}
+
+fn hex_nibble(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Parse an IEEE 802.11 Radiotap header prefix.
 pub fn parse_radiotap_meta(bytes: &[u8]) -> Option<RadiotapMeta> {
     if bytes.len() < 8 || bytes[0] != 0 {
@@ -174,19 +241,22 @@ pub fn parse_radiotap_meta(bytes: &[u8]) -> Option<RadiotapMeta> {
         return None;
     }
     let mut off = 4usize;
-    let mut words: Vec<u32> = Vec::new();
-    loop {
-        if words.len() >= 16 || off + 4 > it_len {
+    if off + 4 > it_len {
+        return None;
+    }
+    let present0 = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+    off += 4;
+    let mut words = 1usize;
+    let mut ext = present0 & 0x8000_0000 != 0;
+    while ext {
+        if words >= 16 || off + 4 > it_len {
             return None;
         }
         let w = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
-        words.push(w);
         off += 4;
-        if w & 0x8000_0000 == 0 {
-            break;
-        }
+        words += 1;
+        ext = w & 0x8000_0000 != 0;
     }
-    let present0 = words[0];
     let mut meta = RadiotapMeta {
         header_len: it_len,
         ..Default::default()
@@ -230,41 +300,6 @@ pub fn parse_radiotap_meta(bytes: &[u8]) -> Option<RadiotapMeta> {
     Some(meta)
 }
 
-fn mac_string(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
-fn mac_hex_no_colon(mac: &str) -> String {
-    mac.chars().filter(|c| *c != ':').collect::<String>()
-}
-
-fn mac_is_zero(mac: &str) -> bool {
-    mac.bytes().all(|b| b == b'0' || b == b':')
-}
-
-fn mac_is_group(mac: &str) -> bool {
-    let b = mac.as_bytes();
-    if b.len() < 2 {
-        return false;
-    }
-    let hex_digit = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    };
-    match (hex_digit(b[0]), hex_digit(b[1])) {
-        (Some(hi), Some(lo)) => (((hi << 4) | lo) & 1) != 0,
-        _ => false,
-    }
-}
-
 #[derive(Default)]
 struct ApState {
     has_beacon_ssid: bool,
@@ -274,8 +309,8 @@ struct ApState {
 }
 
 struct PendingPmkid {
-    bssid: String,
-    sta: String,
+    bssid: MacAddr,
+    sta: MacAddr,
     pmkid_hex: String,
     packet: u32,
 }
@@ -309,6 +344,27 @@ fn push_bounded_frame(queue: &mut VecDeque<HsFrame>, frame: HsFrame) -> usize {
     freed
 }
 
+fn handshake_state_est_bytes(state: &HandshakeState) -> usize {
+    state
+        .m1
+        .iter()
+        .chain(state.m2.iter())
+        .chain(state.m3.iter())
+        .map(|f| f.est_bytes)
+        .fold(0usize, |acc, b| acc.saturating_add(b))
+}
+
+fn handshake_state_last_packet(state: &HandshakeState) -> u32 {
+    state
+        .m1
+        .iter()
+        .chain(state.m2.iter())
+        .chain(state.m3.iter())
+        .map(|f| f.packet)
+        .max()
+        .unwrap_or(0)
+}
+
 #[derive(Default)]
 struct IeInfo {
     ssid: Option<String>,
@@ -317,6 +373,7 @@ struct IeInfo {
     ssid_hidden: bool,
     channel: Option<u8>,
     rsn: Option<RsnInfo>,
+    rsn_present: bool,
     wpa_vendor: bool,
 }
 
@@ -368,7 +425,7 @@ fn parse_rsn(value: &[u8]) -> Option<RsnInfo> {
         if suite[0..3] == [0x00, 0x0f, 0xac] {
             match suite[3] {
                 2 | 4 | 6 | 20 | 21 => has_psk = true,
-                8 | 9 | 18 | 24 | 25 => has_wpa3 = true,
+                5 | 8 | 9 | 12 | 18 | 24 | 25 => has_wpa3 = true,
                 _ => {}
             }
         }
@@ -450,6 +507,7 @@ fn parse_ies(bytes: &[u8]) -> IeInfo {
                 }
             }
             48 => {
+                info.rsn_present = true;
                 info.rsn = parse_rsn(value);
             }
             221 if value.len() >= 4
@@ -470,6 +528,10 @@ fn parse_ies(bytes: &[u8]) -> IeInfo {
 fn encryption_for(info: &IeInfo, privacy: bool) -> WifiEncryption {
     if let Some(rsn) = &info.rsn {
         rsn.encryption.clone()
+    } else if info.rsn_present {
+        // A present but malformed RSN IE must not silently downgrade the
+        // security classification to WEP/Open.
+        WifiEncryption::Unknown
     } else if info.wpa_vendor {
         WifiEncryption::Wpa
     } else if privacy {
@@ -522,16 +584,17 @@ fn eapol_zeroed_hex(raw: &[u8]) -> String {
 struct Analyzer<'a> {
     index: &'a CaptureIndex,
     report: WifiReport,
-    ap_index: HashMap<String, usize>,
-    ap_state: HashMap<String, ApState>,
-    client_index: HashMap<String, usize>,
-    deauth_index: HashMap<(String, String, String, bool, u16), usize>,
+    ap_index: HashMap<MacAddr, usize>,
+    ap_state: HashMap<MacAddr, ApState>,
+    client_index: HashMap<MacAddr, usize>,
+    client_associated_macs: HashMap<MacAddr, HashSet<MacAddr>>,
+    deauth_index: HashMap<(MacAddr, MacAddr, MacAddr, bool, u16), usize>,
     pending_pmkids: Vec<PendingPmkid>,
-    pmkid_seen: HashSet<(String, String, [u8; 16])>,
-    handshakes: HashMap<(String, String, u32), HandshakeState>,
-    handshake_epochs: HashMap<(String, String), u32>,
-    broadcast_epochs: HashMap<String, u32>,
-    active_handshake_pairs: HashMap<String, HashSet<String>>,
+    pmkid_seen: HashSet<(MacAddr, MacAddr, [u8; 16])>,
+    handshakes: HashMap<(MacAddr, MacAddr, u32), HandshakeState>,
+    handshake_epochs: HashMap<(MacAddr, MacAddr), u32>,
+    broadcast_epochs: HashMap<MacAddr, u32>,
+    active_handshake_pairs: HashMap<MacAddr, HashSet<MacAddr>>,
     handshake_bytes: usize,
     global_epoch_floor: u32,
     next_global_epoch: u32,
@@ -546,6 +609,7 @@ impl<'a> Analyzer<'a> {
             ap_index: HashMap::new(),
             ap_state: HashMap::new(),
             client_index: HashMap::new(),
+            client_associated_macs: HashMap::new(),
             deauth_index: HashMap::new(),
             pending_pmkids: Vec::new(),
             pmkid_seen: HashSet::new(),
@@ -564,11 +628,11 @@ impl<'a> Analyzer<'a> {
         self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
     }
 
-    fn ensure_ap(&mut self, bssid: &str, pkt: u32) -> Option<usize> {
-        if mac_is_zero(bssid) || mac_is_group(bssid) {
+    fn ensure_ap(&mut self, bssid: MacAddr, pkt: u32) -> Option<usize> {
+        if bssid.is_zero() || bssid.is_group() {
             return None;
         }
-        if let Some(&idx) = self.ap_index.get(bssid) {
+        if let Some(&idx) = self.ap_index.get(&bssid) {
             return Some(idx);
         }
         if self.report.aps.len() >= MAX_WIFI_APS {
@@ -577,7 +641,7 @@ impl<'a> Analyzer<'a> {
         }
         let idx = self.report.aps.len();
         self.report.aps.push(WifiAp {
-            bssid: bssid.to_string(),
+            bssid: bssid.format(),
             ssid: String::new(),
             hidden: false,
             hidden_resolved_from: None,
@@ -595,8 +659,8 @@ impl<'a> Analyzer<'a> {
             first_packet: pkt,
             last_packet: pkt,
         });
-        self.ap_index.insert(bssid.to_string(), idx);
-        self.ap_state.insert(bssid.to_string(), ApState::default());
+        self.ap_index.insert(bssid, idx);
+        self.ap_state.insert(bssid, ApState::default());
         Some(idx)
     }
 
@@ -621,11 +685,11 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn ensure_client(&mut self, mac: &str, pkt: u32) -> Option<usize> {
-        if mac_is_zero(mac) || mac_is_group(mac) {
+    fn ensure_client(&mut self, mac: MacAddr, pkt: u32) -> Option<usize> {
+        if mac.is_zero() || mac.is_group() {
             return None;
         }
-        if let Some(&idx) = self.client_index.get(mac) {
+        if let Some(&idx) = self.client_index.get(&mac) {
             return Some(idx);
         }
         if self.report.clients.len() >= MAX_WIFI_CLIENTS {
@@ -634,7 +698,7 @@ impl<'a> Analyzer<'a> {
         }
         let idx = self.report.clients.len();
         self.report.clients.push(WifiClient {
-            mac: mac.to_string(),
+            mac: mac.format(),
             associated_bssids: Vec::new(),
             probed_ssids: Vec::new(),
             packet_count: 0,
@@ -644,7 +708,7 @@ impl<'a> Analyzer<'a> {
             first_packet: pkt,
             last_packet: pkt,
         });
-        self.client_index.insert(mac.to_string(), idx);
+        self.client_index.insert(mac, idx);
         Some(idx)
     }
 
@@ -671,13 +735,37 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn record_pmkid(&mut self, bssid: &str, sta: &str, pmkid: [u8; 16], pkt: u32) {
-        if mac_is_zero(bssid) || mac_is_zero(sta) {
+    fn push_client_bssid(&mut self, client_idx: usize, client_mac: MacAddr, bssid: MacAddr) {
+        const MAX_ITEMS: usize = 64;
+        if client_mac.is_zero() || client_mac.is_group() || bssid.is_zero() || bssid.is_group() {
             return;
         }
-        let bssid_owned = bssid.to_string();
-        let sta_owned = sta.to_string();
-        let key = (bssid_owned.clone(), sta_owned.clone(), pmkid);
+        let Some(client) = self.report.clients.get(client_idx) else {
+            return;
+        };
+        if client.associated_bssids.len() >= MAX_ITEMS {
+            return;
+        }
+        if !self
+            .client_associated_macs
+            .entry(client_mac)
+            .or_default()
+            .insert(bssid)
+        {
+            return;
+        }
+        if let Some(client) = self.report.clients.get_mut(client_idx)
+            && client.associated_bssids.len() < MAX_ITEMS
+        {
+            client.associated_bssids.push(bssid.format());
+        }
+    }
+
+    fn record_pmkid_mac(&mut self, bssid: MacAddr, sta: MacAddr, pmkid: [u8; 16], pkt: u32) {
+        if bssid.is_zero() || sta.is_zero() || bssid.is_group() || sta.is_group() {
+            return;
+        }
+        let key = (bssid, sta, pmkid);
         if self.pmkid_seen.contains(&key) {
             return;
         }
@@ -687,62 +775,27 @@ impl<'a> Analyzer<'a> {
         }
         self.pmkid_seen.insert(key);
         self.pending_pmkids.push(PendingPmkid {
-            bssid: bssid_owned,
-            sta: sta_owned,
+            bssid,
+            sta,
             pmkid_hex: hex::encode(pmkid),
             packet: pkt,
         });
     }
 
-    fn handle_beacon(&mut self, pkt: u32, bssid: &str, body: &[u8], meta: Option<&RadiotapMeta>) {
-        if body.len() < 12 {
-            return;
-        }
-        let info = parse_ies(&body[12..]);
-        let privacy = u16::from_le_bytes([body[10], body[11]]) & 0x0010 != 0;
-        let Some(idx) = self.ensure_ap(bssid, pkt) else {
-            return;
-        };
-        self.touch_ap(idx, pkt, meta);
-        let Some(ap) = self.report.aps.get_mut(idx) else {
-            return;
-        };
-        ap.beacon_count = ap.beacon_count.saturating_add(1);
-        ap.encryption = encryption_for(&info, privacy);
-        if let Some(ch) = info.channel {
-            ap.channel = Some(ch);
-        }
-        if let Some(freq) = meta.and_then(|m| m.freq_mhz)
-            && ap.freq_mhz.is_none()
-        {
-            ap.freq_mhz = Some(freq);
-        }
-        let state = self.ap_state.entry(bssid.to_string()).or_default();
-        if let Some(ssid) = &info.ssid {
-            ap.ssid = ssid.clone();
-            ap.hidden = false;
-            ap.hidden_resolved_from = None;
-            state.has_beacon_ssid = true;
-            state.hidden = false;
-            state.resolved_from = None;
-            state.ssid_bytes = info.ssid_bytes.clone();
-        } else if (info.ssid_hidden || !info.ssid_present) && !state.has_beacon_ssid {
-            state.hidden = true;
-            ap.hidden = true;
-            if ap.ssid.is_empty() {
-                ap.hidden_resolved_from = None;
-            } else {
-                ap.hidden_resolved_from = state.resolved_from.clone();
-            }
+    #[cfg(test)]
+    fn record_pmkid(&mut self, bssid: &str, sta: &str, pmkid: [u8; 16], pkt: u32) {
+        if let (Some(bssid), Some(sta)) = (MacAddr::parse(bssid), MacAddr::parse(sta)) {
+            self.record_pmkid_mac(bssid, sta, pmkid, pkt);
         }
     }
 
-    fn handle_probe_resp(
+    fn handle_ap_frame(
         &mut self,
         pkt: u32,
-        bssid: &str,
+        bssid: MacAddr,
         body: &[u8],
         meta: Option<&RadiotapMeta>,
+        is_beacon: bool,
     ) {
         if body.len() < 12 {
             return;
@@ -756,9 +809,20 @@ impl<'a> Analyzer<'a> {
         let Some(ap) = self.report.aps.get_mut(idx) else {
             return;
         };
-        ap.probe_resp_count = ap.probe_resp_count.saturating_add(1);
-        if ap.encryption == WifiEncryption::Unknown {
-            ap.encryption = encryption_for(&info, privacy);
+        if is_beacon {
+            ap.beacon_count = ap.beacon_count.saturating_add(1);
+            let enc = encryption_for(&info, privacy);
+            if enc != WifiEncryption::Unknown {
+                ap.encryption = enc;
+            }
+        } else {
+            ap.probe_resp_count = ap.probe_resp_count.saturating_add(1);
+            if ap.encryption == WifiEncryption::Unknown {
+                let enc = encryption_for(&info, privacy);
+                if enc != WifiEncryption::Unknown {
+                    ap.encryption = enc;
+                }
+            }
         }
         if let Some(ch) = info.channel {
             ap.channel = Some(ch);
@@ -768,8 +832,26 @@ impl<'a> Analyzer<'a> {
         {
             ap.freq_mhz = Some(freq);
         }
-        let state = self.ap_state.entry(bssid.to_string()).or_default();
-        if let Some(ssid) = &info.ssid
+        let state = self.ap_state.entry(bssid).or_default();
+        if is_beacon {
+            if let Some(ssid) = &info.ssid {
+                ap.ssid = ssid.clone();
+                ap.hidden = false;
+                ap.hidden_resolved_from = None;
+                state.has_beacon_ssid = true;
+                state.hidden = false;
+                state.resolved_from = None;
+                state.ssid_bytes = info.ssid_bytes.clone();
+            } else if (info.ssid_hidden || !info.ssid_present) && !state.has_beacon_ssid {
+                state.hidden = true;
+                ap.hidden = true;
+                if ap.ssid.is_empty() {
+                    ap.hidden_resolved_from = None;
+                } else {
+                    ap.hidden_resolved_from = state.resolved_from.clone();
+                }
+            }
+        } else if let Some(ssid) = &info.ssid
             && !state.has_beacon_ssid
         {
             if state.hidden {
@@ -790,8 +872,8 @@ impl<'a> Analyzer<'a> {
     fn handle_assoc_req(
         &mut self,
         pkt: u32,
-        sta: &str,
-        bssid: &str,
+        sta: MacAddr,
+        bssid: MacAddr,
         ie_body: &[u8],
         meta: Option<&RadiotapMeta>,
         _is_reassoc: bool,
@@ -802,13 +884,13 @@ impl<'a> Analyzer<'a> {
             self.touch_client(cidx, pkt, meta);
             if let Some(c) = self.report.clients.get_mut(cidx) {
                 c.packet_count = c.packet_count.saturating_add(1);
-                Self::push_unique(&mut c.associated_bssids, bssid);
             }
+            self.push_client_bssid(cidx, sta, bssid);
         }
         let idx = self.ensure_ap(bssid, pkt);
         if let Some(idx) = idx {
             self.touch_ap(idx, pkt, meta);
-            let state = self.ap_state.entry(bssid.to_string()).or_default();
+            let state = self.ap_state.entry(bssid).or_default();
             if let Some(ap) = self.report.aps.get_mut(idx) {
                 if let Some(rsn) = &info.rsn
                     && ap.encryption == WifiEncryption::Unknown
@@ -839,9 +921,15 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn handle_probe_req(&mut self, pkt: u32, sta: &str, body: &[u8], meta: Option<&RadiotapMeta>) {
+    fn handle_probe_req(
+        &mut self,
+        pkt: u32,
+        sta: MacAddr,
+        body: &[u8],
+        meta: Option<&RadiotapMeta>,
+    ) {
         let info = parse_ies(body);
-        if mac_is_zero(sta) || mac_is_group(sta) {
+        if sta.is_zero() || sta.is_group() {
             return;
         }
         if let Some(cidx) = self.ensure_client(sta, pkt) {
@@ -860,14 +948,14 @@ impl<'a> Analyzer<'a> {
         &mut self,
         pkt: u32,
         subtype: u8,
-        bssid: &str,
-        src: &str,
-        dst: &str,
+        bssid: MacAddr,
+        src: MacAddr,
+        dst: MacAddr,
         is_broadcast: bool,
         body: &[u8],
         meta: Option<&RadiotapMeta>,
     ) {
-        if mac_is_zero(bssid) || mac_is_group(bssid) {
+        if bssid.is_zero() || bssid.is_group() {
             return;
         }
         let reason_code = if body.len() >= 2 {
@@ -877,13 +965,7 @@ impl<'a> Analyzer<'a> {
         };
         let is_disassoc = subtype == 10;
         self.report.total_deauth_frames = self.report.total_deauth_frames.saturating_add(1);
-        let key = (
-            bssid.to_string(),
-            src.to_string(),
-            dst.to_string(),
-            is_disassoc,
-            reason_code,
-        );
+        let key = (bssid, src, dst, is_disassoc, reason_code);
         if let Some(&idx) = self.deauth_index.get(&key) {
             if let Some(ev) = self.report.deauth_events.get_mut(idx) {
                 ev.count = ev.count.saturating_add(1);
@@ -892,9 +974,9 @@ impl<'a> Analyzer<'a> {
         } else if self.report.deauth_events.len() < MAX_WIFI_DEAUTH_ENTRIES {
             let idx = self.report.deauth_events.len();
             self.report.deauth_events.push(DeauthEvent {
-                bssid: bssid.to_string(),
-                src_mac: src.to_string(),
-                dst_mac: dst.to_string(),
+                bssid: bssid.format(),
+                src_mac: src.format(),
+                dst_mac: dst.format(),
                 is_broadcast,
                 is_disassoc,
                 reason_code,
@@ -919,10 +1001,10 @@ impl<'a> Analyzer<'a> {
             }
         }
         for mac in [src, dst] {
-            if mac == bssid || mac_is_zero(mac) || (is_broadcast && mac == dst) {
+            if mac == bssid || mac.is_zero() || (is_broadcast && mac == dst) {
                 continue;
             }
-            if mac_is_group(mac) {
+            if mac.is_group() {
                 continue;
             }
             if let Some(cidx) = self.ensure_client(mac, pkt) {
@@ -932,6 +1014,95 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+    }
+
+    fn bump_broadcast_epoch(&mut self, bssid: MacAddr) {
+        const MAX_HANDSHAKE_EPOCHS: usize = 4096;
+        if let Some(e) = self.broadcast_epochs.get_mut(&bssid) {
+            *e = e.saturating_add(1);
+            return;
+        }
+        if self.broadcast_epochs.len() >= MAX_HANDSHAKE_EPOCHS {
+            let victim = self
+                .broadcast_epochs
+                .iter()
+                .map(|(k, v)| {
+                    let active = self.active_handshake_pairs.contains_key(k);
+                    (if active { 1u8 } else { 0u8 }, *v, *k)
+                })
+                .min()
+                .map(|(_, _, k)| k);
+            if let Some(victim) = victim {
+                self.broadcast_epochs.remove(&victim);
+                self.report.hc22000_truncated = true;
+            } else {
+                self.global_epoch_floor = self.next_global_epoch;
+                self.next_global_epoch = self.next_global_epoch.saturating_add(1);
+                self.report.hc22000_truncated = true;
+                return;
+            }
+        }
+        self.broadcast_epochs.insert(bssid, 1);
+    }
+
+    fn bump_handshake_epoch(&mut self, bssid: MacAddr, sta: MacAddr) {
+        const MAX_HANDSHAKE_EPOCHS: usize = 4096;
+        let pair = (bssid, sta);
+        if let Some(e) = self.handshake_epochs.get_mut(&pair) {
+            *e = e.saturating_add(1);
+            return;
+        }
+        if self.handshake_epochs.len() >= MAX_HANDSHAKE_EPOCHS {
+            let victim = self
+                .handshake_epochs
+                .iter()
+                .map(|(k, v)| {
+                    let active = self
+                        .active_handshake_pairs
+                        .get(&k.0)
+                        .is_some_and(|stas| stas.contains(&k.1));
+                    (if active { 1u8 } else { 0u8 }, *v, *k)
+                })
+                .min()
+                .map(|(_, _, k)| k);
+            if let Some(victim) = victim {
+                self.handshake_epochs.remove(&victim);
+                self.report.hc22000_truncated = true;
+            } else {
+                self.global_epoch_floor = self.next_global_epoch;
+                self.next_global_epoch = self.next_global_epoch.saturating_add(1);
+                self.report.hc22000_truncated = true;
+                return;
+            }
+        }
+        self.handshake_epochs.insert(pair, 1);
+    }
+
+    fn pick_handshake_victim(&self) -> Option<(MacAddr, MacAddr, u32)> {
+        self.handshakes
+            .iter()
+            .map(|(key, state)| {
+                let (bssid, sta, epoch) = *key;
+                let current_epoch = self
+                    .handshake_epochs
+                    .get(&(bssid, sta))
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_add(self.broadcast_epochs.get(&bssid).copied().unwrap_or(0))
+                    .saturating_add(self.global_epoch_floor);
+                let stale = current_epoch != epoch;
+                let has_valid_m2 = state.m2.iter().any(|m| m.mic_nonzero);
+                let rank = if stale {
+                    0u8
+                } else if !has_valid_m2 {
+                    1u8
+                } else {
+                    2u8
+                };
+                (rank, handshake_state_last_packet(state), *key)
+            })
+            .min()
+            .map(|(_, _, key)| key)
     }
 
     fn handle_data(
@@ -958,25 +1129,31 @@ impl<'a> Analyzer<'a> {
         if frame.len() < 24 {
             return false;
         }
-        let addr1 = mac_string(&frame[4..10]);
-        let addr2 = mac_string(&frame[10..16]);
-        let addr3 = mac_string(&frame[16..22]);
-        let (bssid, sta) = match (to_ds, from_ds) {
-            (false, false) => (addr3.clone(), addr2.clone()),
-            (true, false) => (addr1.clone(), addr2.clone()),
-            (false, true) => (addr2.clone(), addr1.clone()),
-            (true, true) => (addr1.clone(), addr2.clone()),
+        let Some(addr1) = MacAddr::from_slice(&frame[4..10]) else {
+            return false;
         };
-        if !mac_is_zero(&sta)
-            && !mac_is_group(&sta)
-            && let Some(cidx) = self.ensure_client(&sta, pkt)
+        let Some(addr2) = MacAddr::from_slice(&frame[10..16]) else {
+            return false;
+        };
+        let Some(addr3) = MacAddr::from_slice(&frame[16..22]) else {
+            return false;
+        };
+        let (bssid, sta) = match (to_ds, from_ds) {
+            (false, false) => (addr3, addr2),
+            (true, false) => (addr1, addr2),
+            (false, true) => (addr2, addr1),
+            (true, true) => (addr1, addr2),
+        };
+        if !sta.is_zero()
+            && !sta.is_group()
+            && let Some(cidx) = self.ensure_client(sta, pkt)
         {
             self.touch_client(cidx, pkt, meta);
             if let Some(c) = self.report.clients.get_mut(cidx) {
                 c.packet_count = c.packet_count.saturating_add(1);
                 c.data_packets = c.data_packets.saturating_add(1);
-                Self::push_unique(&mut c.associated_bssids, &bssid);
             }
+            self.push_client_bssid(cidx, sta, bssid);
         }
         if protected {
             self.report.protected_data_packets =
@@ -1054,13 +1231,13 @@ impl<'a> Analyzer<'a> {
         let Some(msg_num) = msg_num else {
             return true;
         };
-        if mac_is_zero(&bssid) || mac_is_group(&bssid) || mac_is_zero(&sta) || mac_is_group(&sta) {
+        if bssid.is_zero() || bssid.is_group() || sta.is_zero() || sta.is_group() {
             return true;
         }
         self.report.eapol_packets = self.report.eapol_packets.saturating_add(1);
         if msg_num == 1 {
             for pm in extract_kde_pmkids(key_data) {
-                self.record_pmkid(&bssid, &sta, pm, pkt);
+                self.record_pmkid_mac(bssid, sta, pm, pkt);
             }
         }
         if msg_num == 4 {
@@ -1075,19 +1252,37 @@ impl<'a> Analyzer<'a> {
         let est_bytes = raw.len().saturating_mul(2).saturating_add(96);
         let uni_epoch = self
             .handshake_epochs
-            .get(&(bssid.clone(), sta.clone()))
+            .get(&(bssid, sta))
             .copied()
             .unwrap_or(0);
         let bcast_epoch = self.broadcast_epochs.get(&bssid).copied().unwrap_or(0);
         let epoch = uni_epoch
             .saturating_add(bcast_epoch)
             .saturating_add(self.global_epoch_floor);
-        let key_pair = (bssid.clone(), sta.clone(), epoch);
+        let key_pair = (bssid, sta, epoch);
         if !self.handshakes.contains_key(&key_pair)
             && self.handshakes.len() >= MAX_WIFI_HANDSHAKES * 8
         {
-            self.report.hc22000_truncated = true;
-            return true;
+            if let Some(victim) = self.pick_handshake_victim() {
+                if let Some(state) = self.handshakes.remove(&victim) {
+                    let freed = handshake_state_est_bytes(&state);
+                    self.handshake_bytes = self.handshake_bytes.saturating_sub(freed);
+                }
+                let still_active = self
+                    .handshakes
+                    .keys()
+                    .any(|&(b, s, _)| b == victim.0 && s == victim.1);
+                if !still_active && let Some(set) = self.active_handshake_pairs.get_mut(&victim.0) {
+                    set.remove(&victim.1);
+                    if set.is_empty() {
+                        self.active_handshake_pairs.remove(&victim.0);
+                    }
+                }
+                self.report.hc22000_truncated = true;
+            } else {
+                self.report.hc22000_truncated = true;
+                return true;
+            }
         }
         // Account for bytes that will be evicted when this pair/message queue is already full,
         // so hitting the global byte budget does not permanently drop newer real handshakes.
@@ -1154,7 +1349,7 @@ impl<'a> Analyzer<'a> {
         true
     }
 
-    fn process_packet(&mut self, file: &mut Option<std::fs::File>, idx: usize) {
+    fn process_packet(&mut self, file: &mut std::fs::File, scratch: &mut Vec<u8>, idx: usize) {
         let Some(rec) = self.index.packets.get(idx) else {
             return;
         };
@@ -1162,25 +1357,16 @@ impl<'a> Analyzer<'a> {
             return;
         }
         let link_type = rec.link_type;
-        let bytes = if let Some(f) = file.as_mut() {
-            match self.index.read_packet_bytes_from(f, idx) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.report.read_errors = self.report.read_errors.saturating_add(1);
-                    return;
-                }
+        if let Err(err) = self.index.read_packet_bytes_into(file, idx, scratch) {
+            self.report.read_errors = self.report.read_errors.saturating_add(1);
+            if self.report.io_error.is_none() {
+                self.report.io_error = Some(err.to_string());
             }
-        } else {
-            match self.index.read_packet_bytes(idx) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.report.read_errors = self.report.read_errors.saturating_add(1);
-                    return;
-                }
-            }
-        };
+            return;
+        }
+        let bytes: &[u8] = scratch.as_slice();
         let meta = if link_type == 127 {
-            let Some(m) = parse_radiotap_meta(&bytes) else {
+            let Some(m) = parse_radiotap_meta(bytes) else {
                 return;
             };
             Some(m)
@@ -1214,36 +1400,43 @@ impl<'a> Analyzer<'a> {
                 if frame.len() < 24 {
                     return;
                 }
-                let addr1 = mac_string(&frame[4..10]);
-                let addr2 = mac_string(&frame[10..16]);
-                let addr3 = mac_string(&frame[16..22]);
+                let Some(addr1) = MacAddr::from_slice(&frame[4..10]) else {
+                    return;
+                };
+                let Some(addr2) = MacAddr::from_slice(&frame[10..16]) else {
+                    return;
+                };
+                let Some(addr3) = MacAddr::from_slice(&frame[16..22]) else {
+                    return;
+                };
                 let body = &frame[24..];
                 match subtype {
-                    8 => self.handle_beacon(pkt, &addr3, body, meta.as_ref()),
-                    5 => self.handle_probe_resp(pkt, &addr3, body, meta.as_ref()),
-                    4 => self.handle_probe_req(pkt, &addr2, body, meta.as_ref()),
+                    8 | 5 => {
+                        self.handle_ap_frame(pkt, addr3, body, meta.as_ref(), subtype == 8);
+                    }
+                    4 => self.handle_probe_req(pkt, addr2, body, meta.as_ref()),
                     0 | 2 => {
                         let fixed = if subtype == 0 { 4usize } else { 10usize };
                         if body.len() < fixed {
                             return;
                         }
                         let mut pmkids = Vec::new();
-                        let bssid = if mac_is_zero(&addr1) || mac_is_group(&addr1) {
-                            addr3.clone()
+                        let bssid = if addr1.is_zero() || addr1.is_group() {
+                            addr3
                         } else {
-                            addr1.clone()
+                            addr1
                         };
                         self.handle_assoc_req(
                             pkt,
-                            &addr2,
-                            &bssid,
+                            addr2,
+                            bssid,
                             &body[fixed..],
                             meta.as_ref(),
                             subtype == 2,
                             &mut pmkids,
                         );
                         for pm in pmkids {
-                            self.record_pmkid(&bssid, &addr2, pm, pkt);
+                            self.record_pmkid_mac(bssid, addr2, pm, pkt);
                         }
                     }
                     10 | 12 => {
@@ -1251,48 +1444,29 @@ impl<'a> Analyzer<'a> {
                         self.handle_deauth(
                             pkt,
                             subtype,
-                            &addr3,
-                            &addr2,
-                            &addr1,
+                            addr3,
+                            addr2,
+                            addr1,
                             is_broadcast,
                             body,
                             meta.as_ref(),
                         );
                         // Advance handshake epoch in O(1)/O(active_stas_for_bssid) using reverse index;
-                        // when either epoch map saturates, advance a monotonic global epoch floor
-                        // so post-deauth handshakes never pair with stale sessions.
-                        const MAX_HANDSHAKE_EPOCHS: usize = 4096;
+                        // when either epoch map saturates, evict the oldest/inactive entry so
+                        // post-deauth handshakes never pair with stale sessions and new pairs
+                        // are still accepted.
                         if is_broadcast {
                             if self.active_handshake_pairs.contains_key(&addr3) {
-                                if let Some(e) = self.broadcast_epochs.get_mut(&addr3) {
-                                    *e = e.saturating_add(1);
-                                } else if self.broadcast_epochs.len() < MAX_HANDSHAKE_EPOCHS {
-                                    self.broadcast_epochs.insert(addr3.clone(), 1);
-                                } else {
-                                    self.global_epoch_floor = self.next_global_epoch;
-                                    self.next_global_epoch =
-                                        self.next_global_epoch.saturating_add(1);
-                                    self.report.hc22000_truncated = true;
-                                }
+                                self.bump_broadcast_epoch(addr3);
                             }
                         } else {
-                            let sta = if addr1 == addr3 { &addr2 } else { &addr1 };
+                            let sta = if addr1 == addr3 { addr2 } else { addr1 };
                             let is_active = self
                                 .active_handshake_pairs
                                 .get(&addr3)
-                                .is_some_and(|stas| stas.contains(sta));
+                                .is_some_and(|stas| stas.contains(&sta));
                             if is_active {
-                                let pair = (addr3.clone(), sta.clone());
-                                if let Some(e) = self.handshake_epochs.get_mut(&pair) {
-                                    *e = e.saturating_add(1);
-                                } else if self.handshake_epochs.len() < MAX_HANDSHAKE_EPOCHS {
-                                    self.handshake_epochs.insert(pair, 1);
-                                } else {
-                                    self.global_epoch_floor = self.next_global_epoch;
-                                    self.next_global_epoch =
-                                        self.next_global_epoch.saturating_add(1);
-                                    self.report.hc22000_truncated = true;
-                                }
+                                self.bump_handshake_epoch(addr3, sta);
                             }
                         }
                     }
@@ -1334,9 +1508,8 @@ impl<'a> Analyzer<'a> {
             if ap.ssid.is_empty() {
                 continue;
             }
-            let raw_key = self
-                .ap_state
-                .get(&ap.bssid)
+            let raw_key = MacAddr::parse(&ap.bssid)
+                .and_then(|mac| self.ap_state.get(&mac))
                 .and_then(|s| s.ssid_bytes.clone())
                 .unwrap_or_else(|| ap.ssid.as_bytes().to_vec());
             if !groups.contains_key(&raw_key) {
@@ -1385,16 +1558,19 @@ impl<'a> Analyzer<'a> {
         self.report.rogue_aps = alerts;
 
         // Finalize .hc22000 after all SSIDs (including hidden resolution) are known.
-        let mut ssid_by_bssid: HashMap<String, (String, Vec<u8>)> = HashMap::new();
+        let mut ssid_by_bssid: HashMap<MacAddr, (String, Vec<u8>)> = HashMap::new();
         for ap in &self.report.aps {
             if !ap.ssid.is_empty() {
+                let Some(mac) = MacAddr::parse(&ap.bssid) else {
+                    continue;
+                };
                 let raw_bytes = self
                     .ap_state
-                    .get(&ap.bssid)
+                    .get(&mac)
                     .and_then(|s| s.ssid_bytes.clone())
                     .unwrap_or_else(|| ap.ssid.as_bytes().to_vec());
                 if !raw_bytes.is_empty() {
-                    ssid_by_bssid.insert(ap.bssid.clone(), (ap.ssid.clone(), raw_bytes));
+                    ssid_by_bssid.insert(mac, (ap.ssid.clone(), raw_bytes));
                 }
             }
         }
@@ -1408,8 +1584,8 @@ impl<'a> Analyzer<'a> {
             if raw_ssid.is_empty() {
                 continue;
             }
-            let bssid_hex = mac_hex_no_colon(&pm.bssid);
-            let sta_hex = mac_hex_no_colon(&pm.sta);
+            let bssid_hex = pm.bssid.hex_no_colon();
+            let sta_hex = pm.sta.hex_no_colon();
             let essid_hex = hex::encode(raw_ssid);
             let line = format!(
                 "WPA*01*{}*{}*{}*{}***",
@@ -1424,8 +1600,8 @@ impl<'a> Analyzer<'a> {
             }
             entries.push(Hc22000Entry {
                 kind: Hc22000Kind::Pmkid,
-                bssid: pm.bssid.clone(),
-                sta_mac: pm.sta.clone(),
+                bssid: pm.bssid.format(),
+                sta_mac: pm.sta.format(),
                 ssid: ssid.clone(),
                 line,
                 message_pair: None,
@@ -1433,11 +1609,11 @@ impl<'a> Analyzer<'a> {
             });
         }
 
-        let mut hs_keys: Vec<(String, String, u32)> = self.handshakes.keys().cloned().collect();
+        let mut hs_keys: Vec<(MacAddr, MacAddr, u32)> = self.handshakes.keys().copied().collect();
         hs_keys.sort();
         let mut hc_truncated = self.report.hc22000_truncated;
         'outer: for (bssid, sta, epoch) in hs_keys {
-            let Some(state) = self.handshakes.get(&(bssid.clone(), sta.clone(), epoch)) else {
+            let Some(state) = self.handshakes.get(&(bssid, sta, epoch)) else {
                 continue;
             };
             let Some((ssid, raw_ssid)) = ssid_by_bssid.get(&bssid) else {
@@ -1446,8 +1622,8 @@ impl<'a> Analyzer<'a> {
             if raw_ssid.is_empty() {
                 continue;
             }
-            let bssid_hex = mac_hex_no_colon(&bssid);
-            let sta_hex = mac_hex_no_colon(&sta);
+            let bssid_hex = bssid.hex_no_colon();
+            let sta_hex = sta.hex_no_colon();
             let essid_hex = hex::encode(raw_ssid);
             for m2 in &state.m2 {
                 if !m2.mic_nonzero {
@@ -1493,8 +1669,8 @@ impl<'a> Analyzer<'a> {
                 pnums.dedup();
                 entries.push(Hc22000Entry {
                     kind: Hc22000Kind::EapolHandshake,
-                    bssid: bssid.clone(),
-                    sta_mac: sta.clone(),
+                    bssid: bssid.format(),
+                    sta_mac: sta.format(),
                     ssid: ssid.clone(),
                     line,
                     message_pair: Some(msg_pair),
@@ -1525,20 +1701,19 @@ pub fn analyze_wifi_cancellable(
         });
     }
     let mut analyzer = Analyzer::new(index, cancel);
-    let has_wifi = index
-        .packets
-        .iter()
-        .any(|p| matches!(p.link_type, 105 | 127));
-    let mut cap_file = if has_wifi {
-        Some(std::fs::File::open(&index.path)?)
-    } else {
-        std::fs::File::open(&index.path).ok()
+    let mut cap_file = match index.open_verified_capture_file() {
+        Ok(file) => file,
+        Err(err) => {
+            analyzer.report.io_error = Some(err.to_string());
+            return Err(CoreError::Io(err));
+        }
     };
+    let mut scratch: Vec<u8> = Vec::new();
     for idx in 0..index.packets.len() {
         if idx & 63 == 0 && analyzer.cancelled() {
             break;
         }
-        analyzer.process_packet(&mut cap_file, idx);
+        analyzer.process_packet(&mut cap_file, &mut scratch, idx);
     }
     Ok(analyzer.finalize())
 }
@@ -1610,6 +1785,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+            capture_identity: None,
         }
     }
 
@@ -2355,14 +2531,16 @@ mod tests {
     fn global_epoch_floor_advances_past_existing_per_pair_epochs() {
         let index = build_wifi_index(Vec::new());
         let mut a = Analyzer::new(&index, None);
-        let pair = (AP.to_string(), STA.to_string());
-        a.handshake_epochs.insert(pair.clone(), 3);
+        let ap = MacAddr::parse(AP).expect("ap mac");
+        let sta = MacAddr::parse(STA).expect("sta mac");
+        let pair = (ap, sta);
+        a.handshake_epochs.insert(pair, 3);
         let before = a
             .handshake_epochs
             .get(&pair)
             .copied()
             .unwrap_or(0)
-            .saturating_add(a.broadcast_epochs.get(AP).copied().unwrap_or(0))
+            .saturating_add(a.broadcast_epochs.get(&ap).copied().unwrap_or(0))
             .saturating_add(a.global_epoch_floor);
         // Simulate epoch table saturation on deauth:
         a.global_epoch_floor = a.global_epoch_floor.saturating_add(1);
@@ -2371,7 +2549,7 @@ mod tests {
             .get(&pair)
             .copied()
             .unwrap_or(0)
-            .saturating_add(a.broadcast_epochs.get(AP).copied().unwrap_or(0))
+            .saturating_add(a.broadcast_epochs.get(&ap).copied().unwrap_or(0))
             .saturating_add(a.global_epoch_floor);
         assert!(after > before, "before={before} after={after}");
     }

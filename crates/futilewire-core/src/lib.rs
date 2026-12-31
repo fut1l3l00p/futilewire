@@ -11,6 +11,7 @@ pub mod error;
 pub mod evidence;
 pub mod extract;
 pub mod filter;
+pub mod fs_safe;
 pub mod graph;
 pub mod handoff;
 pub mod http;

@@ -2,8 +2,9 @@
 //!
 //! Safety & memory guarantees:
 //! - Never follows symlinks or Windows reparse points on directories or files.
-//!   Note (residual Unix race window): without `libc`/`O_NOFOLLOW`, opens enforce
-//!   `symlink_metadata` pre-check plus post-open `(dev, ino)` identity verification.
+//! - Opens candidate captures through `fs_safe` single-handle identity checks and
+//!   verifies canonical paths stay inside the canonical scan root before and
+//!   after indexing, rejecting replacement races that escape the root.
 //! - Hard bounds on file count (`1..=1024`), traversal depth (`16`), and per-file
 //!   wall-clock timeout (enforced via cooperative `AtomicBool` cancel flag).
 //! - Deterministic risk scoring (`0..=100`) and descending sort by
@@ -14,9 +15,9 @@
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -172,34 +173,23 @@ fn is_btsnoop_magic(path: &Path, link_meta: &std::fs::Metadata) -> bool {
     if link_meta.len() < 8 {
         return false;
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        opts.custom_flags(0x0020_0000);
-    }
-    let Ok(file) = opts.open(path) else {
+    // Lightweight magic sniff: a single read-only open plus an 8-byte header
+    // read. Full `fs_safe` canonical/identity verification happens only for
+    // actual capture candidates before analysis.
+    let Ok(mut file) = OpenOptions::new().read(true).open(path) else {
         return false;
     };
-    let Ok(file_meta) = file.metadata() else {
+    let Ok(opened_meta) = file.metadata() else {
         return false;
     };
-    if is_symlink_or_reparse(&file_meta) || !file_meta.file_type().is_file() {
+    if !opened_meta.is_file() || opened_meta.len() < 8 {
         return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-            return false;
-        }
     }
     let mut magic = [0u8; 8];
-    file.take(8).read_exact(&mut magic).is_ok() && &magic == b"btsnoop\0"
+    file.read_exact(&mut magic).is_ok() && &magic == b"btsnoop\0"
 }
 
-fn is_capture_candidate(path: &Path, link_meta: &std::fs::Metadata) -> bool {
+fn is_capture_candidate(path: &Path, link_meta: &std::fs::Metadata, allow_magic: bool) -> bool {
     let name_low = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -211,7 +201,7 @@ fn is_capture_candidate(path: &Path, link_meta: &std::fs::Metadata) -> bool {
     if name_low.starts_with("btsnoop") && name_low.ends_with(".log") {
         return true;
     }
-    is_btsnoop_magic(path, link_meta)
+    allow_magic && is_btsnoop_magic(path, link_meta)
 }
 
 struct CandidateCollection {
@@ -252,7 +242,10 @@ fn collect_candidates_with_limits(
     let mut skipped_symlinks = 0usize;
     let mut skipped_errors = Vec::new();
     let mut truncated = false;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let root_canon = std::fs::canonicalize(root).map_err(|err| {
+        CoreError::Malformed(format!("无法规范化待分诊目录 {}：{err}", root.display()))
+    })?;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root_canon.clone(), 0)];
     let mut visited_entries = 0usize;
     let mut visited_dirs = 0usize;
     let mut limit_warning: Option<(String, PathBuf)> = None;
@@ -266,11 +259,49 @@ fn collect_candidates_with_limits(
             break;
         }
         visited_dirs = visited_dirs.saturating_add(1);
+        let dir_meta = match std::fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) => {
+                skipped_errors.push(TriageDirError {
+                    relative_path: sanitize_relative_path(&root_canon, &dir),
+                    reason: sanitize_terminal_inline(&format!("无法读取目录元数据：{err}")),
+                });
+                continue;
+            }
+        };
+        if is_symlink_or_reparse(&dir_meta) {
+            skipped_symlinks += 1;
+            continue;
+        }
+        if !dir_meta.file_type().is_dir() {
+            skipped_errors.push(TriageDirError {
+                relative_path: sanitize_relative_path(&root_canon, &dir),
+                reason: "安全拒绝：遍历目标不是普通目录".to_string(),
+            });
+            continue;
+        }
+        match std::fs::canonicalize(&dir) {
+            Ok(canon) if canon.starts_with(&root_canon) => {}
+            Ok(_) => {
+                skipped_errors.push(TriageDirError {
+                    relative_path: sanitize_relative_path(&root_canon, &dir),
+                    reason: "安全拒绝：目录规范路径越出扫描根目录".to_string(),
+                });
+                continue;
+            }
+            Err(err) => {
+                skipped_errors.push(TriageDirError {
+                    relative_path: sanitize_relative_path(&root_canon, &dir),
+                    reason: sanitize_terminal_inline(&format!("无法规范化目录路径：{err}")),
+                });
+                continue;
+            }
+        }
         let read_dir = match std::fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(err) => {
                 skipped_errors.push(TriageDirError {
-                    relative_path: sanitize_relative_path(root, &dir),
+                    relative_path: sanitize_relative_path(&root_canon, &dir),
                     reason: sanitize_terminal_inline(&format!("无法读取目录：{err}")),
                 });
                 continue;
@@ -286,12 +317,26 @@ fn collect_candidates_with_limits(
                 break 'traverse;
             }
             visited_entries = visited_entries.saturating_add(1);
-            let Ok(entry) = entry_res else {
-                continue;
+            let entry = match entry_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    skipped_errors.push(TriageDirError {
+                        relative_path: sanitize_relative_path(&root_canon, &dir),
+                        reason: sanitize_terminal_inline(&format!("读取目录项失败：{err}")),
+                    });
+                    continue;
+                }
             };
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    skipped_errors.push(TriageDirError {
+                        relative_path: sanitize_relative_path(&root_canon, &path),
+                        reason: sanitize_terminal_inline(&format!("读取元数据失败：{err}")),
+                    });
+                    continue;
+                }
             };
             if is_symlink_or_reparse(&meta) {
                 skipped_symlinks += 1;
@@ -317,7 +362,25 @@ fn collect_candidates_with_limits(
             if !meta.file_type().is_file() {
                 continue;
             }
-            if !is_capture_candidate(&path, &meta) {
+            let allow_magic = candidates.len() < max_files;
+            if !is_capture_candidate(&path, &meta, allow_magic) {
+                continue;
+            }
+            let canonical_path = match std::fs::canonicalize(&path) {
+                Ok(canon) => canon,
+                Err(err) => {
+                    skipped_errors.push(TriageDirError {
+                        relative_path: sanitize_relative_path(&root_canon, &path),
+                        reason: sanitize_terminal_inline(&format!("无法规范化抓包路径：{err}")),
+                    });
+                    continue;
+                }
+            };
+            if !canonical_path.starts_with(&root_canon) {
+                skipped_errors.push(TriageDirError {
+                    relative_path: sanitize_relative_path(&root_canon, &path),
+                    reason: "安全拒绝：抓包文件规范路径越出扫描根目录".to_string(),
+                });
                 continue;
             }
             if candidates.len() >= max_files {
@@ -329,14 +392,14 @@ fn collect_candidates_with_limits(
                     truncated,
                 });
             }
-            let rel = sanitize_relative_path(root, &path);
-            candidates.push((path, rel, meta.len()));
+            let rel = sanitize_relative_path(&root_canon, &canonical_path);
+            candidates.push((canonical_path, rel, meta.len()));
         }
     }
     if let Some((reason, dir)) = limit_warning {
         truncated = true;
         skipped_errors.push(TriageDirError {
-            relative_path: sanitize_relative_path(root, &dir),
+            relative_path: sanitize_relative_path(&root_canon, &dir),
             reason: sanitize_terminal_inline(&reason),
         });
     }
@@ -352,13 +415,39 @@ fn triage_single_file(
     path: &Path,
     rel_path: &str,
     file_size: u64,
+    root_canon: &Path,
     ioc_rules: Option<&IocRuleSet>,
     cancel: &AtomicBool,
 ) -> Result<TriageDirEntry, String> {
-    let index = index_capture_cancellable(path, &ReassemblyConfig::default(), Some(cancel), |_| {})
-        .map_err(|e| e.to_string())?;
+    // Preflight through fs_safe before indexing so a symlink/reparse swap after
+    // directory collection cannot make index_capture read outside the root.
+    let preflight = crate::fs_safe::open_readonly_regular_no_follow(path, None, "抓包文件")
+        .map_err(|e| format!("无法安全打开抓包文件：{e}"))?;
+    let canonical_path =
+        std::fs::canonicalize(path).map_err(|e| format!("无法规范化抓包文件路径：{e}"))?;
+    if !canonical_path.starts_with(root_canon) {
+        return Err("安全拒绝：抓包文件规范路径越出扫描根目录".to_string());
+    }
+    drop(preflight);
+
+    let index = index_capture_cancellable(
+        &canonical_path,
+        &ReassemblyConfig::default(),
+        Some(cancel),
+        |_| {},
+    )
+    .map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("已超时或被取消".to_string());
+    }
+    let identity_record = index
+        .capture_identity
+        .as_ref()
+        .ok_or_else(|| "抓包索引缺少文件身份记录".to_string())?;
+    if identity_record.canonical != canonical_path
+        || !identity_record.canonical.starts_with(root_canon)
+    {
+        return Err("安全拒绝：抓包文件在索引期间被替换或越出扫描根目录".to_string());
     }
 
     let txns = extract_http_transactions_budgeted_cancellable(
@@ -439,7 +528,15 @@ fn triage_single_file(
     let arp_cnt = lan_rep.arp_anomalies.len();
     let rogue_dhcp = usize::from(lan_rep.rogue_dhcp_suspected);
     let redir_cnt = lan_rep.icmp_redirects.len();
-    let lan_alerts = arp_cnt.saturating_add(rogue_dhcp).saturating_add(redir_cnt);
+    let dhcpv6_cnt = lan_rep.dhcpv6_servers.len();
+    let rogue_dhcpv6 = usize::from(lan_rep.rogue_dhcpv6_suspected);
+    let redir6_cnt = lan_rep.icmpv6_redirects.len();
+    let lan_alerts = arp_cnt
+        .saturating_add(rogue_dhcp)
+        .saturating_add(redir_cnt)
+        .saturating_add(dhcpv6_cnt)
+        .saturating_add(rogue_dhcpv6)
+        .saturating_add(redir6_cnt);
 
     let nx_cnt = dns_rep.nxdomain_bursts.len();
     let dga_cnt = dns_rep.dga_candidates.len();
@@ -479,7 +576,10 @@ fn triage_single_file(
     let lan_s = (rogue_dhcp as u32)
         .saturating_mul(15)
         .saturating_add((arp_cnt as u32).saturating_mul(10))
-        .saturating_add((redir_cnt as u32).saturating_mul(6));
+        .saturating_add((redir_cnt as u32).saturating_mul(6))
+        .saturating_add((rogue_dhcpv6 as u32).saturating_mul(15))
+        .saturating_add((dhcpv6_cnt as u32).saturating_mul(10))
+        .saturating_add((redir6_cnt as u32).saturating_mul(6));
     score = score.saturating_add(lan_s.min(25));
     let dns_s = dns_risk_component(nx_cnt, flux_cnt, dga_cnt, doh_cnt);
     score = score.saturating_add(dns_s.min(20));
@@ -540,6 +640,72 @@ fn triage_single_file(
     })
 }
 
+enum TriageFileOutcome {
+    Entry(TriageDirEntry),
+    Skipped(TriageDirError),
+    Cancelled,
+}
+
+fn triage_file_with_timeout(
+    path: &Path,
+    rel: &str,
+    size: u64,
+    root_canon: &Path,
+    ioc_rules: Option<&IocRuleSet>,
+    timeout_secs: u64,
+    global_cancel: Option<&AtomicBool>,
+) -> TriageFileOutcome {
+    let file_cancel = Arc::new(AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let cancel_clone = file_cancel.clone();
+    let timeout_clone = timed_out.clone();
+    let res = std::thread::scope(|scope| {
+        let watch_handle = scope.spawn(move || {
+            let start = std::time::Instant::now();
+            let timeout = Duration::from_secs(timeout_secs);
+            loop {
+                match done_rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            cancel_clone.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        if start.elapsed() >= timeout {
+                            timeout_clone.store(true, Ordering::Relaxed);
+                            cancel_clone.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let r = triage_single_file(path, rel, size, root_canon, ioc_rules, &file_cancel);
+        let _ = done_tx.send(());
+        let _ = watch_handle.join();
+        r
+    });
+
+    if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return TriageFileOutcome::Cancelled;
+    }
+    if timed_out.load(Ordering::Relaxed) {
+        return TriageFileOutcome::Skipped(TriageDirError {
+            relative_path: rel.to_string(),
+            reason: format!("单文件分析超时（>{timeout_secs}s）"),
+        });
+    }
+    match res {
+        Ok(entry) => TriageFileOutcome::Entry(entry),
+        Err(reason) => TriageFileOutcome::Skipped(TriageDirError {
+            relative_path: rel.to_string(),
+            reason: sanitize_terminal_inline(&reason),
+        }),
+    }
+}
+
 /// Run a strictly read-only, bounded batch triage across captures inside `dir`.
 pub fn triage_directory_cancellable(
     dir: &Path,
@@ -547,6 +713,7 @@ pub fn triage_directory_cancellable(
     ioc_rules: Option<&IocRuleSet>,
     global_cancel: Option<&AtomicBool>,
 ) -> Result<TriageDirReport, CoreError> {
+    crate::fs_safe::validate_ancestors_real_dirs(dir, "待分诊目录")?;
     let meta = std::fs::symlink_metadata(dir).map_err(|_| {
         CoreError::InvalidArgument(format!("无法访问待分诊目录：{}", dir.display()))
     })?;
@@ -557,14 +724,18 @@ pub fn triage_directory_cancellable(
         )));
     }
 
+    let root_canon = std::fs::canonicalize(dir).map_err(|err| {
+        CoreError::Malformed(format!("无法规范化待分诊目录 {}：{err}", dir.display()))
+    })?;
     let max_files = opts.max_files.clamp(1, MAX_TRIAGE_MAX_FILES);
     let timeout_secs = opts.timeout_per_file_secs.clamp(1, MAX_TRIAGE_TIMEOUT_SECS);
     let CandidateCollection {
-        candidates,
+        mut candidates,
         skipped_symlinks,
         skipped_errors,
         truncated,
     } = collect_candidates(dir, opts, max_files)?;
+    candidates.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut report = TriageDirReport {
         scanned_dir_name: dir
@@ -582,65 +753,64 @@ pub fn triage_directory_cancellable(
         ..Default::default()
     };
 
-    for (path, rel, size) in candidates {
-        if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            report.truncated = true;
-            break;
-        }
-        let file_cancel = Arc::new(AtomicBool::new(false));
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
-        let cancel_clone = file_cancel.clone();
-        let timeout_clone = timed_out.clone();
-        let res = std::thread::scope(|scope| {
-            let watch_handle = scope.spawn(move || {
-                let start = std::time::Instant::now();
-                let timeout = Duration::from_secs(timeout_secs);
-                loop {
-                    match done_rx.recv_timeout(Duration::from_millis(200)) {
-                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                cancel_clone.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                            if start.elapsed() >= timeout {
-                                timeout_clone.store(true, Ordering::Relaxed);
-                                cancel_clone.store(true, Ordering::Relaxed);
-                                break;
-                            }
+    if !candidates.is_empty() {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(4)
+            .min(candidates.len())
+            .max(1);
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let results: Mutex<Vec<(usize, TriageFileOutcome)>> =
+            Mutex::new(Vec::with_capacity(candidates.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    loop {
+                        if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            cancelled.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some((path, rel, size)) = candidates.get(idx) else {
+                            break;
+                        };
+                        let outcome = triage_file_with_timeout(
+                            path,
+                            rel,
+                            *size,
+                            &root_canon,
+                            ioc_rules,
+                            timeout_secs,
+                            global_cancel,
+                        );
+                        let is_cancel = matches!(outcome, TriageFileOutcome::Cancelled);
+                        results
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push((idx, outcome));
+                        if is_cancel {
+                            cancelled.store(true, Ordering::Relaxed);
+                            break;
                         }
                     }
-                }
-            });
-
-            let r = triage_single_file(&path, &rel, size, ioc_rules, &file_cancel);
-            let _ = done_tx.send(());
-            let _ = watch_handle.join();
-            r
-        });
-
-        if global_cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            report.truncated = true;
-            break;
-        }
-        if timed_out.load(Ordering::Relaxed) {
-            report.skipped_errors.push(TriageDirError {
-                relative_path: rel,
-                reason: format!("单文件分析超时（>{timeout_secs}s）"),
-            });
-            continue;
-        }
-        match res {
-            Ok(entry) => {
-                report.entries.push(entry);
-            }
-            Err(reason) => {
-                report.skipped_errors.push(TriageDirError {
-                    relative_path: rel,
-                    reason: sanitize_terminal_inline(&reason),
                 });
             }
+        });
+        let mut ordered = results
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ordered.sort_by_key(|(idx, _)| *idx);
+        for (_, outcome) in ordered {
+            match outcome {
+                TriageFileOutcome::Entry(entry) => report.entries.push(entry),
+                TriageFileOutcome::Skipped(err) => report.skipped_errors.push(err),
+                TriageFileOutcome::Cancelled => report.truncated = true,
+            }
+        }
+        if cancelled.load(Ordering::Relaxed) {
+            report.truncated = true;
         }
     }
 
@@ -650,6 +820,11 @@ pub fn triage_directory_cancellable(
             .cmp(&a.risk_score)
             .then_with(|| b.total_alerts.cmp(&a.total_alerts))
             .then_with(|| a.relative_path.cmp(&b.relative_path))
+    });
+    report.skipped_errors.sort_by(|a, b| {
+        a.relative_path
+            .cmp(&b.relative_path)
+            .then_with(|| a.reason.cmp(&b.reason))
     });
     Ok(report)
 }
@@ -781,29 +956,6 @@ pub fn render_triage_dir_markdown(report: &TriageDirReport) -> String {
     out
 }
 
-fn validate_existing_ancestors_are_real_dirs(dir: &Path) -> Result<(), CoreError> {
-    for ancestor in dir.ancestors() {
-        let norm = if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        };
-        match std::fs::symlink_metadata(norm) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(CoreError::Malformed(format!(
-                        "安全拒绝：输出祖先路径是符号链接、重解析点或非目录：{}",
-                        norm.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
-}
-
 /// Pre-validate that `out_path` is outside `scan_dir`, has non-symlink/reparse
 /// ancestors, and does not already exist. Does not create any files or directories.
 pub fn validate_triage_dir_output_path(scan_dir: &Path, out_path: &Path) -> Result<(), CoreError> {
@@ -814,7 +966,7 @@ pub fn validate_triage_dir_output_path(scan_dir: &Path, out_path: &Path) -> Resu
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    validate_existing_ancestors_are_real_dirs(out_parent)?;
+    crate::fs_safe::validate_ancestors_real_dirs(out_path, "triage-dir 输出")?;
     if try_is_same_or_inside_dir(scan_dir, out_parent)? {
         return Err(CoreError::Malformed(
             "安全拒绝：triage-dir 输出文件不能位于被扫描目录及其子目录内".to_string(),
@@ -841,6 +993,19 @@ pub fn validate_triage_dir_output_path(scan_dir: &Path, out_path: &Path) -> Resu
 
 /// Atomically write `triage-dir` report output outside `scan_dir`, rejecting
 /// symlinks/reparse points and refusing to overwrite existing files.
+struct TempOutputGuard {
+    tmp_path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
 pub fn write_triage_dir_output(
     scan_dir: &Path,
     out_path: &Path,
@@ -853,7 +1018,7 @@ pub fn write_triage_dir_output(
         .unwrap_or_else(|| Path::new("."));
     if !out_parent.exists() {
         std::fs::create_dir_all(out_parent)?;
-        validate_existing_ancestors_are_real_dirs(out_parent)?;
+        crate::fs_safe::validate_ancestors_real_dirs(out_path, "triage-dir 输出")?;
     }
     if try_is_same_or_inside_dir(scan_dir, out_parent)? {
         return Err(CoreError::Malformed(
@@ -875,37 +1040,29 @@ pub fn write_triage_dir_output(
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp)?;
-    if let Err(err) = file.write_all(bytes).and_then(|_| file.flush()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err.into());
-    }
+    let mut guard = TempOutputGuard {
+        tmp_path: tmp.clone(),
+        committed: false,
+    };
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all());
     drop(file);
+    write_res?;
 
-    match std::fs::hard_link(&tmp, out_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&tmp);
-            Ok(())
+    crate::fs_safe::commit_temp_file_no_overwrite(&tmp, out_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Malformed(format!(
+                "安全拒绝：输出文件已存在（禁止覆盖）：{}",
+                out_path.display()
+            ))
+        } else {
+            err.into()
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if std::fs::symlink_metadata(out_path).is_ok() {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(CoreError::Malformed(format!(
-                    "安全拒绝：输出文件已存在（禁止覆盖）：{}",
-                    out_path.display()
-                )));
-            }
-            if let Err(rerr) = std::fs::rename(&tmp, out_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(rerr.into());
-            }
-            Ok(())
-        }
-        Err(err) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(err.into())
-        }
-    }
+    })?;
+    guard.committed = true;
+    Ok(())
 }
 
 #[cfg(test)]

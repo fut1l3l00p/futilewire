@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
 use futilewire_core::{
@@ -7,7 +9,14 @@ use futilewire_core::{
 use crate::hex::show_hex_view;
 use crate::theme::ThemeTokens;
 
+fn cached_decode_presets() -> &'static [(&'static str, Vec<DecodeOp>)] {
+    static PRESETS: OnceLock<Vec<(&'static str, Vec<DecodeOp>)>> = OnceLock::new();
+    PRESETS.get_or_init(builtin_decode_presets)
+}
+
 pub const MAX_DECODE_PREVIEW_BYTES: usize = 64 * 1024;
+/// Absolute upper bound on chained decode steps (matches the core max_depth cap).
+pub const MAX_DECODE_CHAIN_STEPS: usize = 32;
 
 pub enum DecodeAction {
     RunSingle {
@@ -84,7 +93,7 @@ impl DecodeUiState {
     pub fn set_single_result(&mut self, mut res: DecodeResult, label: &str) {
         self.running = false;
         self.stream_previews.clear();
-        self.last_output_preview = capped_preview(&res.final_text, MAX_DECODE_PREVIEW_BYTES);
+        self.last_output_preview = capped_preview(&res.final_text, MAX_DECODE_PREVIEW_BYTES, true);
         // Drop duplicate UTF-8 buffer to avoid retaining 2x output bytes in GUI memory.
         res.final_text.clear();
         res.final_text.shrink_to_fit();
@@ -94,13 +103,15 @@ impl DecodeUiState {
 
     pub fn set_stream_results(&mut self, stream_id: u32, results: Vec<(bool, DecodeResult)>) {
         self.running = false;
+        self.last_result = None;
+        self.last_output_preview.clear();
         self.stream_previews = results
             .into_iter()
             .map(|(is_b2a, res)| StreamDecodePreview {
                 is_b2a,
                 steps: res.steps.len(),
                 byte_len: res.final_bytes.len(),
-                preview: capped_preview(&res.final_text, 2048),
+                preview: capped_preview(&res.final_text, 2048, false),
                 stopped_reason: res.stopped_reason,
             })
             .collect();
@@ -114,7 +125,7 @@ impl DecodeUiState {
     }
 }
 
-fn capped_preview(s: &str, max_bytes: usize) -> String {
+fn capped_preview(s: &str, max_bytes: usize, copy_full_available: bool) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -122,12 +133,20 @@ fn capped_preview(s: &str, max_bytes: usize) -> String {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!(
-        "{}\n\n...（预览已截断至 {} KB，点击「复制」可获取完整 {} 字节）",
-        &s[..end],
-        max_bytes / 1024,
-        s.len()
-    )
+    let suffix = if copy_full_available {
+        format!(
+            "预览已截断至 {} KB，点击「复制」可获取完整 {} 字节",
+            max_bytes / 1024,
+            s.len()
+        )
+    } else {
+        format!(
+            "预览已截断至 {} KB，完整 {} 字节未保留（仅展示预览）",
+            max_bytes / 1024,
+            s.len()
+        )
+    };
+    format!("{}\n\n...（{suffix}）", &s[..end])
 }
 
 fn card_frame(t: &ThemeTokens) -> Frame {
@@ -140,12 +159,37 @@ fn card_frame(t: &ThemeTokens) -> Frame {
 }
 
 fn trigger_run(state: &DecodeUiState) -> DecodeAction {
+    let limits = state.current_limits();
+    let raw = state.input_text.as_bytes();
+    let capped_len = raw.len().min(limits.max_step_bytes);
+    let input = raw[..capped_len].to_vec();
+    let ops: Vec<DecodeOp> = state
+        .chain
+        .iter()
+        .take(MAX_DECODE_CHAIN_STEPS)
+        .cloned()
+        .collect();
+    let auto = state.auto_mode || ops.is_empty();
     DecodeAction::RunSingle {
-        input: state.input_text.as_bytes().to_vec(),
-        ops: state.chain.clone(),
-        auto: state.auto_mode || state.chain.is_empty(),
-        limits: state.current_limits(),
+        input,
+        ops,
+        auto,
+        limits,
     }
+}
+
+fn push_chain_step(state: &mut DecodeUiState, op: DecodeOp) {
+    if state.chain.len() >= MAX_DECODE_CHAIN_STEPS {
+        state.status_msg = Some((
+            format!(
+                "解码步骤链已达上限 {MAX_DECODE_CHAIN_STEPS} 步（核心 max_depth 上限），无法继续添加"
+            ),
+            true,
+        ));
+        return;
+    }
+    state.chain.push(op);
+    state.auto_mode = false;
 }
 
 pub fn show_decode_view(
@@ -186,17 +230,23 @@ pub fn show_decode_view(
                     egui::Button::new(RichText::new("批量套用当前流").size(12.0)),
                 )
                 .on_hover_text(
-                    "在后台将当前解码链（或自动递归）套用到「流追踪」会话（上限 64 段 / 8 MB）",
+                    "在后台将当前解码链（或自动递归）套用到「流追踪」会话（最多 64 段，总输出预算 8 MB；每段预览仅展示前 2 KB）",
                 )
                 .clicked()
             {
+                let effective_auto = state.auto_mode || state.chain.is_empty();
                 action = Some(DecodeAction::RunStream {
-                    ops: if state.auto_mode {
+                    ops: if effective_auto {
                         Vec::new()
                     } else {
-                        state.chain.clone()
+                        state
+                            .chain
+                            .iter()
+                            .take(MAX_DECODE_CHAIN_STEPS)
+                            .cloned()
+                            .collect()
                     },
-                    auto: state.auto_mode,
+                    auto: effective_auto,
                     limits: state.current_limits(),
                 });
             }
@@ -256,9 +306,9 @@ pub fn show_decode_view(
                     .color(t.text_primary),
             );
             ui.horizontal_wrapped(|ui| {
-                for (name, ops) in builtin_decode_presets() {
-                    if ui.small_button(name).clicked() {
-                        state.chain = ops;
+                for (name, ops) in cached_decode_presets() {
+                    if ui.small_button(*name).clicked() {
+                        state.chain = ops.iter().take(MAX_DECODE_CHAIN_STEPS).cloned().collect();
                         state.auto_mode = false;
                         if !state.input_text.is_empty() && !state.running {
                             action = Some(trigger_run(state));
@@ -295,8 +345,7 @@ pub fn show_decode_view(
                     DecodeOp::NormalizeWhitespace,
                 ] {
                     if ui.small_button(op.label()).clicked() {
-                        state.chain.push(op);
-                        state.auto_mode = false;
+                        push_chain_step(state, op);
                     }
                 }
             });
@@ -319,8 +368,7 @@ pub fn show_decode_view(
                     };
                     match parsed {
                         Ok(key) => {
-                            state.chain.push(DecodeOp::XorByte { key });
-                            state.auto_mode = false;
+                            push_chain_step(state, DecodeOp::XorByte { key });
                         }
                         Err(_) => {
                             state.status_msg = Some(("XOR 字节格式无效（例：0x42）".to_string(), true));
@@ -337,10 +385,8 @@ pub fn show_decode_view(
                 );
                 if ui.small_button("+ 重复密钥 XOR").clicked() && !state.xor_key_text.is_empty()
                 {
-                    state.chain.push(DecodeOp::XorRepeating {
-                        key: state.xor_key_text.as_bytes().to_vec(),
-                    });
-                    state.auto_mode = false;
+                    let key = state.xor_key_text.as_bytes().to_vec();
+                    push_chain_step(state, DecodeOp::XorRepeating { key });
                 }
             });
 
@@ -349,10 +395,14 @@ pub fn show_decode_view(
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(format!("当前步骤链 ({})", state.chain.len()))
-                        .strong()
-                        .size(12.5)
-                        .color(t.text_primary),
+                    RichText::new(format!(
+                        "当前步骤链 ({}/{})",
+                        state.chain.len(),
+                        MAX_DECODE_CHAIN_STEPS
+                    ))
+                    .strong()
+                    .size(12.5)
+                    .color(t.text_primary),
                 );
                 if !state.chain.is_empty() && ui.small_button("清空链").clicked() {
                     state.chain.clear();
@@ -417,6 +467,30 @@ pub fn show_decode_view(
                             .hint_text("粘贴 URL/Base64/Hex/HTML 实体/Unicode/SQL 混淆载荷，或从「流追踪」一键送入..."),
                     );
                 });
+            let input_len = state.input_text.len();
+            let step_cap = state.current_limits().max_step_bytes;
+            if input_len > step_cap {
+                ui.label(
+                    RichText::new(format!(
+                        "输入 {} 字节超过单步上限 {} MB，执行时将仅截取前 {} MB",
+                        input_len,
+                        state.max_step_mb.clamp(1, 64),
+                        state.max_step_mb.clamp(1, 64)
+                    ))
+                    .size(11.0)
+                    .color(t.warn),
+                );
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "输入 {} 字节 · 单步上限 {} MB",
+                        input_len,
+                        state.max_step_mb.clamp(1, 64)
+                    ))
+                    .size(10.8)
+                    .color(t.text_muted),
+                );
+            }
 
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -441,22 +515,16 @@ pub fn show_decode_view(
                     ui.label(RichText::new(format!("提示：{reason}")).size(11.0).color(t.warn));
                 }
                 if state.show_hex_output {
-                    ScrollArea::vertical()
-                        .id_salt("decode_hex_scroll")
-                        .max_height(180.0)
-                        .show(ui, |ui| {
-                            show_hex_view(ui, &res.final_bytes, 64 * 1024, t, "decode_out_hex");
-                        });
+                    show_hex_view(ui, &res.final_bytes, 64 * 1024, t, "decode_out_hex");
                 } else {
                     ScrollArea::vertical()
                         .id_salt("decode_out_scroll")
                         .max_height(180.0)
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut state.last_output_preview)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(7)
-                                    .font(egui::TextStyle::Monospace),
+                            ui.label(
+                                RichText::new(&state.last_output_preview)
+                                    .monospace()
+                                    .size(11.0),
                             );
                         });
                 }

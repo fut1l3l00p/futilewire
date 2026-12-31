@@ -222,9 +222,10 @@ fn iec104_iframe_cot(type_id: u8, ca: u16, ioa: u32, cot: u8) -> Vec<u8> {
 }
 
 fn iec104_mei_frame(cot: u8, ca: u16, coi: u8) -> Vec<u8> {
+    // IEC 60870-5-104 M_EI_NA_1 (type 70): 6-byte ASDU header + 3-byte IOA (0) + 1-byte COI.
     let mut asdu = vec![70u8, 0x01, cot, 0x00];
     asdu.extend_from_slice(&ca.to_le_bytes());
-    asdu.push(coi);
+    asdu.extend_from_slice(&[0x00, 0x00, 0x00, coi]);
     let apdu_len = 4 + asdu.len();
     let mut f = vec![0x68, apdu_len as u8, 0x02, 0x00, 0x02, 0x00];
     f.extend_from_slice(&asdu);
@@ -1810,7 +1811,7 @@ fn iec104_cot_confirmation_and_strict_frames() {
 fn iec104_asdu_length_depends_on_type_and_vsq() {
     use super::parsers::*;
 
-    // M_EI_NA_1 (type 70) has no 3-byte IOA; 7-byte ASDU is valid.
+    // M_EI_NA_1 (type 70) carries a 3-byte IOA + 1-byte COI (10-byte ASDU).
     let mei = iec104_mei_frame(6, 0x1234, 0);
     let parsed = parse_iec104_stream(&mei);
     assert_eq!(parsed.len(), 1);

@@ -1,18 +1,76 @@
 //! Default clue discovery (flags, credentials, uploads) and custom regex search.
 
 use std::collections::HashSet;
+use std::fs::File;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use base64::Engine as _;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::http::HttpTransaction;
 use crate::model::{CaptureIndex, NO_STREAM, TransportProto, proto};
 
+const MAX_SEARCH_REGEX_SIZE: usize = 2 * 1024 * 1024;
+const MAX_SEARCH_REGEX_PATTERN_BYTES: usize = 4096;
+
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn compile_regex(pattern: &str) -> Result<Regex, CoreError> {
+    if pattern.len() > MAX_SEARCH_REGEX_PATTERN_BYTES {
+        return Err(CoreError::Malformed(format!(
+            "无效正则表达式：模式长度 {} 字节超过上限 {MAX_SEARCH_REGEX_PATTERN_BYTES} 字节",
+            pattern.len()
+        )));
+    }
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_SEARCH_REGEX_SIZE)
+        .dfa_size_limit(MAX_SEARCH_REGEX_SIZE)
+        .build()
+        .map_err(|e| {
+            CoreError::Malformed(format!(
+                "无效正则表达式：{e}（编译体积上限 {MAX_SEARCH_REGEX_SIZE} 字节）"
+            ))
+        })
+}
+
+fn default_flag_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(?:flag|ctf)\{[^}\r\n]{1,256}\}").ok())
+        .as_ref()
+}
+
+fn default_pass_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)(?:^|[?&;\s])(pass|password|pwd)=([^&\s;"']*)"#).ok())
+        .as_ref()
+}
+
+fn default_ftp_regex() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?im)^\s*(USER|PASS)\s+(\S+)").ok())
+        .as_ref()
+}
+
+fn open_cached_capture_file<'a>(
+    index: &CaptureIndex,
+    slot: &'a mut Option<File>,
+) -> Result<&'a mut File, CoreError> {
+    if slot.is_none() {
+        let file = index.open_verified_capture_file().map_err(|err| {
+            CoreError::Io(std::io::Error::new(
+                err.kind(),
+                format!("无法打开抓包文件 {}：{err}", index.path.display()),
+            ))
+        })?;
+        *slot = Some(file);
+    }
+    slot.as_mut()
+        .ok_or_else(|| CoreError::Io(std::io::Error::other("抓包文件句柄不可用")))
 }
 
 fn to_frame_number(pkt_idx: Option<u32>) -> Option<u32> {
@@ -159,31 +217,61 @@ fn push_flag_matches(
     }
 }
 
+#[derive(Default)]
 struct OffsetDirStream {
     bytes: Vec<u8>,
-    /// Sorted `(byte_offset_start, pkt_idx)` markers for newly appended payload slices.
-    offsets: Vec<(usize, u32)>,
+    /// Sorted compact intervals `(byte_end_exclusive, 1-based frame_num)`.
+    spans: Vec<(usize, u32)>,
 }
 
 impl OffsetDirStream {
-    fn pkt_for_offset(&self, byte_pos: usize, fallback_pkt: u32) -> u32 {
-        match self
-            .offsets
-            .binary_search_by_key(&byte_pos, |(off, _)| *off)
-        {
-            Ok(i) => self.offsets[i].1,
-            Err(0) => self
-                .offsets
-                .first()
-                .map(|(_, p)| *p)
-                .unwrap_or(fallback_pkt),
-            Err(i) => self.offsets[i - 1].1,
+    fn from_chunks(chunks: Vec<crate::reassembly::TcpReassembledChunk>) -> Self {
+        let mut bytes = Vec::new();
+        let mut spans = Vec::new();
+        for chunk in chunks {
+            if chunk.data.is_empty() {
+                continue;
+            }
+            let base = bytes.len();
+            let chunk_len = chunk.data.len();
+            for (i, (start, pkt_idx)) in chunk.offsets.iter().enumerate() {
+                let start = *start;
+                if start >= chunk_len {
+                    continue;
+                }
+                let next = chunk
+                    .offsets
+                    .get(i + 1)
+                    .map(|(next_start, _)| *next_start)
+                    .unwrap_or(chunk_len)
+                    .min(chunk_len);
+                if next <= start {
+                    continue;
+                }
+                spans.push((base.saturating_add(next), pkt_idx.saturating_add(1)));
+            }
+            bytes.extend_from_slice(&chunk.data);
+        }
+        Self { bytes, spans }
+    }
+
+    fn frame_for_offset(&self, byte_pos: usize, fallback_frame: u32) -> u32 {
+        let idx = self
+            .spans
+            .partition_point(|(byte_end, _)| *byte_end <= byte_pos);
+        match self.spans.get(idx) {
+            Some((_, frame)) => *frame,
+            None => self
+                .spans
+                .last()
+                .map(|(_, frame)| *frame)
+                .unwrap_or(fallback_frame),
         }
     }
 
-    fn pkt_for_needle(&self, needle: &[u8], search_from: &mut usize, fallback_pkt: u32) -> u32 {
+    fn frame_for_needle(&self, needle: &[u8], search_from: &mut usize, fallback_frame: u32) -> u32 {
         if needle.is_empty() || needle.len() > self.bytes.len() {
-            return fallback_pkt;
+            return fallback_frame;
         }
         let start = (*search_from).min(self.bytes.len());
         let found = self.bytes[start..]
@@ -193,151 +281,110 @@ impl OffsetDirStream {
             .or_else(|| self.bytes.windows(needle.len()).position(|w| w == needle));
         if let Some(off) = found {
             *search_from = off.saturating_add(needle.len());
-            self.pkt_for_offset(off, fallback_pkt)
+            self.frame_for_offset(off, fallback_frame)
         } else {
-            fallback_pkt
+            fallback_frame
         }
     }
 }
 
-struct StreamSegRaw {
+struct OwnedSegment {
     seq: Option<u32>,
     pkt_idx: u32,
     data: Vec<u8>,
 }
 
-fn build_offset_dir_stream(segments: &[StreamSegRaw], max_bytes: usize) -> OffsetDirStream {
+fn build_offset_dir_stream(segments: &[OwnedSegment], max_bytes: usize) -> OffsetDirStream {
     if segments.is_empty() || max_bytes == 0 {
         return OffsetDirStream {
             bytes: Vec::new(),
-            offsets: Vec::new(),
+            spans: Vec::new(),
         };
     }
-    let has_seq = segments.iter().all(|s| s.seq.is_some());
-    let mut bytes = Vec::new();
-    let mut offsets = Vec::new();
-
-    if has_seq {
-        let base = segments[0].seq.expect("checked all some");
-        let mut refs: Vec<&StreamSegRaw> = segments.iter().collect();
-        refs.sort_by_key(|seg| {
-            (
-                seg.seq.expect("checked all some").wrapping_sub(base) as i32,
-                seg.pkt_idx,
-            )
-        });
-        let mut started = false;
-        let mut next_seq = 0u32;
-        for seg in refs {
-            if bytes.len() >= max_bytes {
-                break;
-            }
-            if seg.data.is_empty() {
-                continue;
-            }
-            let seq = seg.seq.expect("checked all some");
-            let slice = if !started {
-                started = true;
-                next_seq = seq.wrapping_add(seg.data.len() as u32);
-                seg.data.as_slice()
-            } else {
-                let diff = seq.wrapping_sub(next_seq) as i32;
-                if diff < 0 {
-                    let skip = next_seq.wrapping_sub(seq) as usize;
-                    if skip >= seg.data.len() {
-                        continue;
-                    }
-                    let tail = &seg.data[skip..];
-                    next_seq = next_seq.wrapping_add(tail.len() as u32);
-                    tail
-                } else {
-                    next_seq = seq.wrapping_add(seg.data.len() as u32);
-                    seg.data.as_slice()
-                }
-            };
-            let take = slice.len().min(max_bytes - bytes.len());
-            if take > 0 {
-                offsets.push((bytes.len(), seg.pkt_idx));
-                bytes.extend_from_slice(&slice[..take]);
-            }
-        }
-    } else {
-        for seg in segments {
-            if bytes.len() >= max_bytes {
-                break;
-            }
-            let take = seg.data.len().min(max_bytes - bytes.len());
-            if take > 0 {
-                offsets.push((bytes.len(), seg.pkt_idx));
-                bytes.extend_from_slice(&seg.data[..take]);
-            }
-        }
-    }
-    OffsetDirStream { bytes, offsets }
+    let refs: Vec<crate::reassembly::TcpSeqSegment<'_>> = segments
+        .iter()
+        .map(|segment| crate::reassembly::TcpSeqSegment {
+            seq: segment.seq,
+            pkt_idx: segment.pkt_idx,
+            data: segment.data.as_slice(),
+        })
+        .collect();
+    let chunks = crate::reassembly::reassemble_tcp_seq_ordered(&refs, max_bytes);
+    OffsetDirStream::from_chunks(chunks)
 }
 
 /// Assemble both directions of a stream in a single file open / single scan,
-/// incorporating IPv4 reassembled fragments and recording byte-offset to packet mappings (R-04).
+/// incorporating IPv4 reassembled fragments and recording compact byte-range to
+/// frame mappings (R-04, FW-30/FW-36/FW-39).
 fn assemble_stream_with_offsets(
     index: &CaptureIndex,
+    file: &mut File,
     stream_id: u32,
     max_bytes: usize,
-) -> (OffsetDirStream, OffsetDirStream) {
+    cancel: Option<&AtomicBool>,
+) -> Result<(OffsetDirStream, OffsetDirStream), CoreError> {
+    if max_bytes == 0 || is_cancelled(cancel) {
+        return Ok((OffsetDirStream::default(), OffsetDirStream::default()));
+    }
     let pkts = index.packets_for_stream(stream_id);
-    let Ok(mut file) = std::fs::File::open(&index.path) else {
-        return (
-            OffsetDirStream {
-                bytes: Vec::new(),
-                offsets: Vec::new(),
-            },
-            OffsetDirStream {
-                bytes: Vec::new(),
-                offsets: Vec::new(),
-            },
-        );
-    };
-    let mut a2b_segs = Vec::new();
-    let mut b2a_segs = Vec::new();
-    let mut total_read = 0usize;
-    // Allow modest slack above max_bytes so retransmissions don't starve real bytes prematurely.
-    let read_cap = max_bytes.saturating_mul(2).max(max_bytes);
+    let mut a2b_segs: Vec<OwnedSegment> = Vec::new();
+    let mut b2a_segs: Vec<OwnedSegment> = Vec::new();
+    let mut a2b_read = 0usize;
+    let mut b2a_read = 0usize;
+    // Track per-direction caps so one large direction cannot starve the reverse direction.
+    let dir_read_cap = max_bytes.saturating_mul(2).max(max_bytes);
+    let mut raw_scratch: Vec<u8> = Vec::new();
     for &pkt_idx in pkts {
-        if total_read >= read_cap {
+        if is_cancelled(cancel) {
+            return Ok((OffsetDirStream::default(), OffsetDirStream::default()));
+        }
+        if a2b_read >= dir_read_cap && b2a_read >= dir_read_cap {
             break;
+        }
+        let is_b2a = index.packet_is_b2a_fast(pkt_idx as usize);
+        if (is_b2a && b2a_read >= dir_read_cap) || (!is_b2a && a2b_read >= dir_read_cap) {
+            continue;
         }
         let Some(rec) = index.packets.get(pkt_idx as usize) else {
             continue;
         };
-        let Ok(bytes) = index.read_packet_bytes_from(&mut file, pkt_idx as usize) else {
-            continue;
-        };
-        let mut parsed = crate::protocols::parse_packet(&bytes, rec.link_type);
+        if let Err(err) = index.read_packet_bytes_into(file, pkt_idx as usize, &mut raw_scratch) {
+            return Err(CoreError::Io(std::io::Error::other(format!(
+                "读取流 {stream_id} 的包 {pkt_idx} 数据失败：{err}"
+            ))));
+        }
+        let normalized = index.normalize_btsnoop_bytes(pkt_idx as usize, rec, &raw_scratch);
+        let mut parsed = crate::protocols::parse_packet(normalized.as_ref(), rec.link_type);
         let payload: &[u8] = if let Some((proto_num, full)) = index.reassembled_frags.get(&pkt_idx)
         {
             crate::protocols::reparse_reassembled(&mut parsed, *proto_num, full);
             full.get(parsed.l4_payload_offset..).unwrap_or(&[])
         } else {
-            parsed.l4_payload(&bytes)
+            parsed.l4_payload(normalized.as_ref())
         };
         if payload.is_empty() {
             continue;
         }
-        total_read = total_read.saturating_add(payload.len());
-        let seg = StreamSegRaw {
+        let seg = OwnedSegment {
             seq: parsed.tcp_seq,
             pkt_idx,
             data: payload.to_vec(),
         };
-        if index.packet_is_b2a_fast(pkt_idx as usize) {
+        if is_b2a {
+            b2a_read = b2a_read.saturating_add(payload.len());
             b2a_segs.push(seg);
         } else {
+            a2b_read = a2b_read.saturating_add(payload.len());
             a2b_segs.push(seg);
         }
     }
-    (
+    if is_cancelled(cancel) {
+        return Ok((OffsetDirStream::default(), OffsetDirStream::default()));
+    }
+    Ok((
         build_offset_dir_stream(&a2b_segs, max_bytes),
         build_offset_dir_stream(&b2a_segs, max_bytes),
-    )
+    ))
 }
 
 /// Discover default clues: flags, HTTP Basic auth, FTP credentials, common
@@ -361,10 +408,15 @@ pub fn find_default_clues_cancellable(
         return Vec::new();
     }
     let mut out = Vec::new();
-    let flag_re = Regex::new(r"(?i)(?:flag|ctf)\{[^}\r\n]{1,256}\}").expect("flag regex");
-    let pass_re =
-        Regex::new(r#"(?i)(?:^|[?&;\s])(pass|password|pwd)=([^&\s;"']*)"#).expect("password regex");
-    let ftp_re = Regex::new(r"(?im)^\s*(USER|PASS)\s+(\S+)").expect("ftp regex");
+    let Some(flag_re) = default_flag_regex() else {
+        return out;
+    };
+    let Some(pass_re) = default_pass_regex() else {
+        return out;
+    };
+    let Some(ftp_re) = default_ftp_regex() else {
+        return out;
+    };
 
     for txn in txns {
         if is_cancelled(cancel) {
@@ -372,8 +424,8 @@ pub fn find_default_clues_cancellable(
         }
         let req_frame = to_frame_number(txn.request_frame);
         let resp_frame = to_frame_number(txn.response_frame);
-        let req_text = String::from_utf8_lossy(&txn.req_body).into_owned();
-        let resp_text = String::from_utf8_lossy(&txn.resp_body).into_owned();
+        let req_text = String::from_utf8_lossy(&txn.req_body);
+        let resp_text = String::from_utf8_lossy(&txn.resp_body);
         let url_text = if txn.query.is_empty() {
             txn.path.clone()
         } else {
@@ -383,8 +435,8 @@ pub fn find_default_clues_cancellable(
         // Flags in request/response bodies and URL.
         if !req_text.is_empty() {
             push_flag_matches(
-                &flag_re,
-                &req_text,
+                flag_re,
+                req_text.as_ref(),
                 "HTTP 请求",
                 Some(txn.stream_id),
                 req_frame,
@@ -397,8 +449,8 @@ pub fn find_default_clues_cancellable(
         }
         if !resp_text.is_empty() {
             push_flag_matches(
-                &flag_re,
-                &resp_text,
+                flag_re,
+                resp_text.as_ref(),
                 "HTTP 响应",
                 Some(txn.stream_id),
                 resp_frame,
@@ -411,7 +463,7 @@ pub fn find_default_clues_cancellable(
         }
         if !url_text.is_empty() {
             push_flag_matches(
-                &flag_re,
+                flag_re,
                 &url_text,
                 "HTTP URL",
                 Some(txn.stream_id),
@@ -467,7 +519,7 @@ pub fn find_default_clues_cancellable(
         // Common password fields in URL query and POST form bodies.
         for (label, text) in [
             ("HTTP URL 参数", url_text.as_str()),
-            ("HTTP POST 表单", req_text.as_str()),
+            ("HTTP POST 表单", req_text.as_ref()),
         ] {
             if out.len() >= max_hits {
                 return out;
@@ -530,6 +582,8 @@ pub fn find_default_clues_cancellable(
         return out;
     }
 
+    let mut capture_file: Option<File> = None;
+
     // FTP USER / PASS commands from control streams.
     for stream in &index.streams {
         if out.len() >= max_hits || is_cancelled(cancel) {
@@ -538,7 +592,20 @@ pub fn find_default_clues_cancellable(
         if !stream_might_be_ftp(index, stream) {
             continue;
         }
-        let (a2b, b2a) = assemble_stream_with_offsets(index, stream.id, DEFAULT_STREAM_SCAN_BYTES);
+        let file = match open_cached_capture_file(index, &mut capture_file) {
+            Ok(file) => file,
+            Err(_) => break,
+        };
+        let (a2b, b2a) = match assemble_stream_with_offsets(
+            index,
+            file,
+            stream.id,
+            DEFAULT_STREAM_SCAN_BYTES,
+            cancel,
+        ) {
+            Ok(dirs) => dirs,
+            Err(_) => break,
+        };
         for dir in [&a2b, &b2a] {
             if out.len() >= max_hits || is_cancelled(cancel) {
                 return out;
@@ -546,9 +613,9 @@ pub fn find_default_clues_cancellable(
             if dir.bytes.is_empty() {
                 continue;
             }
-            let text = String::from_utf8_lossy(&dir.bytes).into_owned();
+            let text = String::from_utf8_lossy(&dir.bytes);
             let mut cursor = 0usize;
-            for cap in ftp_re.captures_iter(&text) {
+            for cap in ftp_re.captures_iter(text.as_ref()) {
                 if out.len() >= max_hits {
                     return out;
                 }
@@ -560,15 +627,18 @@ pub fn find_default_clues_cancellable(
                 let whole = cap.get(0).map(|m| m.as_str()).unwrap_or("");
                 let start = cap.get(0).map(|m| m.start()).unwrap_or(0);
                 let end = cap.get(0).map(|m| m.end()).unwrap_or(start);
-                let pkt =
-                    dir.pkt_for_needle(whole.trim().as_bytes(), &mut cursor, stream.first_pkt);
+                let frame = dir.frame_for_needle(
+                    whole.trim().as_bytes(),
+                    &mut cursor,
+                    stream.first_pkt.saturating_add(1),
+                );
                 out.push(ClueHit {
                     kind: ClueKind::Credential,
                     stream_id: Some(stream.id),
-                    frame_number: Some(pkt.saturating_add(1)),
+                    frame_number: Some(frame),
                     source: "FTP".to_string(),
                     matched: format!("{} {}", cmd.to_ascii_uppercase(), arg),
-                    snippet: snippet_around(&text, start, end).trim().to_string(),
+                    snippet: snippet_around(text.as_ref(), start, end).trim().to_string(),
                 });
             }
         }
@@ -587,7 +657,20 @@ pub fn find_default_clues_cancellable(
         if http_stream_ids.contains(&stream.id) || stream_might_be_http(index, stream) {
             continue;
         }
-        let (a2b, b2a) = assemble_stream_with_offsets(index, stream.id, DEFAULT_STREAM_SCAN_BYTES);
+        let file = match open_cached_capture_file(index, &mut capture_file) {
+            Ok(file) => file,
+            Err(_) => break,
+        };
+        let (a2b, b2a) = match assemble_stream_with_offsets(
+            index,
+            file,
+            stream.id,
+            DEFAULT_STREAM_SCAN_BYTES,
+            cancel,
+        ) {
+            Ok(dirs) => dirs,
+            Err(_) => break,
+        };
         for (label, dir) in [("原始流 A→B", &a2b), ("原始流 B→A", &b2a)] {
             if dir.bytes.is_empty() {
                 continue;
@@ -595,22 +678,23 @@ pub fn find_default_clues_cancellable(
             if is_cancelled(cancel) {
                 return out;
             }
-            let text = String::from_utf8_lossy(&dir.bytes).into_owned();
+            let text = String::from_utf8_lossy(&dir.bytes);
             let before = out.len();
+            let fallback_frame = stream.first_pkt.saturating_add(1);
             push_flag_matches(
-                &flag_re,
-                &text,
+                flag_re,
+                text.as_ref(),
                 label,
                 Some(stream.id),
-                Some(stream.first_pkt.saturating_add(1)),
+                Some(fallback_frame),
                 &mut out,
                 max_hits,
             );
             let mut cursor = 0usize;
             for hit in &mut out[before..] {
-                let actual_pkt =
-                    dir.pkt_for_needle(hit.matched.as_bytes(), &mut cursor, stream.first_pkt);
-                hit.frame_number = Some(actual_pkt.saturating_add(1));
+                let actual_frame =
+                    dir.frame_for_needle(hit.matched.as_bytes(), &mut cursor, fallback_frame);
+                hit.frame_number = Some(actual_frame);
             }
             if out.len() >= max_hits {
                 return out;
@@ -644,6 +728,57 @@ fn push_regex_hits(
         });
     }
     false
+}
+
+fn lossy_utf8_with_raw_map(raw: &[u8]) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(raw.len());
+    let mut map = Vec::with_capacity(raw.len());
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        match std::str::from_utf8(&raw[pos..]) {
+            Ok(valid) => {
+                for i in 0..valid.len() {
+                    map.push(pos + i);
+                }
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = &raw[pos..pos + valid_len];
+                    if let Ok(s) = std::str::from_utf8(valid) {
+                        for i in 0..valid_len {
+                            map.push(pos + i);
+                        }
+                        out.push_str(s);
+                    }
+                    pos += valid_len;
+                }
+                let bad_len = err.error_len().unwrap_or(raw.len() - pos).max(1);
+                out.push('\u{FFFD}');
+                for _ in 0..'\u{FFFD}'.len_utf8() {
+                    map.push(pos);
+                }
+                pos += bad_len;
+            }
+        }
+    }
+    (out, map)
+}
+
+fn is_readable_decoded_utf8(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let s = std::str::from_utf8(bytes).ok()?;
+    if s.chars()
+        .all(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
+    {
+        Some(s.to_string())
+    } else {
+        None
+    }
 }
 
 struct DecodedCandidate {
@@ -683,55 +818,60 @@ fn push_decoded_candidates(text: &str) -> Vec<DecodedCandidate> {
             i += 1;
         }
         if changed {
+            let (dec_str, dec_to_raw_idx) = lossy_utf8_with_raw_map(&decoded);
+            let mapped_offsets: Vec<usize> = dec_to_raw_idx
+                .into_iter()
+                .map(|di| raw_offsets.get(di).copied().unwrap_or(0))
+                .collect();
             out.push(DecodedCandidate {
                 label: "URL解码",
-                decoded: String::from_utf8_lossy(&decoded).into_owned(),
+                decoded: dec_str,
                 token_start_offset: None,
-                url_raw_offsets: Some(raw_offsets),
+                url_raw_offsets: Some(mapped_offsets),
             });
         }
     }
     // 2. Embedded Base64 tokens (>= 16 chars, bounded to first 64 tokens).
-    static B64_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let b64_re =
-        B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").expect("valid b64 regex"));
+    static B64_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
     let engine = base64::engine::general_purpose::STANDARD;
-    for m in b64_re.find_iter(text).take(64) {
-        let tok = m.as_str();
-        if tok.len() % 4 == 0
-            && let Ok(bytes) = engine.decode(tok.as_bytes())
-            && !bytes.is_empty()
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-        {
-            out.push(DecodedCandidate {
-                label: "Base64解码",
-                decoded: String::from_utf8_lossy(&bytes).into_owned(),
-                token_start_offset: Some(m.start()),
-                url_raw_offsets: None,
-            });
+    if let Some(b64_re) = B64_RE
+        .get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").ok())
+        .as_ref()
+    {
+        for m in b64_re.find_iter(text).take(64) {
+            let tok = m.as_str();
+            if tok.len() % 4 == 0
+                && let Ok(bytes) = engine.decode(tok.as_bytes())
+                && let Some(decoded_text) = is_readable_decoded_utf8(&bytes)
+            {
+                out.push(DecodedCandidate {
+                    label: "Base64解码",
+                    decoded: decoded_text,
+                    token_start_offset: Some(m.start()),
+                    url_raw_offsets: None,
+                });
+            }
         }
     }
     // 3. Embedded Hex tokens (>= 16 even hex chars, bounded to first 64 tokens).
-    static HEX_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
-    let hex_re =
-        HEX_RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{16,}\b").expect("valid hex regex"));
-    for m in hex_re.find_iter(text).take(64) {
-        let tok = m.as_str();
-        if tok.len().is_multiple_of(2)
-            && let Ok(bytes) = hex::decode(tok)
-            && !bytes.is_empty()
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-        {
-            out.push(DecodedCandidate {
-                label: "Hex解码",
-                decoded: String::from_utf8_lossy(&bytes).into_owned(),
-                token_start_offset: Some(m.start()),
-                url_raw_offsets: None,
-            });
+    static HEX_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
+    if let Some(hex_re) = HEX_RE
+        .get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{16,}\b").ok())
+        .as_ref()
+    {
+        for m in hex_re.find_iter(text).take(64) {
+            let tok = m.as_str();
+            if tok.len().is_multiple_of(2)
+                && let Ok(bytes) = hex::decode(tok)
+                && let Some(decoded_text) = is_readable_decoded_utf8(&bytes)
+            {
+                out.push(DecodedCandidate {
+                    label: "Hex解码",
+                    decoded: decoded_text,
+                    token_start_offset: Some(m.start()),
+                    url_raw_offsets: None,
+                });
+            }
         }
     }
     out
@@ -756,12 +896,14 @@ pub fn search_clues_decoded_cancellable(
     max_hits: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ClueHit>, CoreError> {
-    let mut hits = search_clues_cancellable(index, txns, pattern, max_hits, cancel)?;
+    if max_hits == 0 || is_cancelled(cancel) {
+        return Ok(Vec::new());
+    }
+    let regex = compile_regex(pattern)?;
+    let mut hits = search_clues_compiled(index, txns, &regex, max_hits, cancel);
     if hits.len() >= max_hits || is_cancelled(cancel) {
         return Ok(hits);
     }
-    let regex =
-        Regex::new(pattern).map_err(|e| CoreError::Malformed(format!("无效正则表达式：{e}")))?;
     let mut seen: HashSet<(Option<u32>, String)> = hits
         .iter()
         .map(|h| (h.stream_id, h.matched.clone()))
@@ -782,24 +924,21 @@ pub fn search_clues_decoded_cancellable(
             .iter()
             .map(|(k, v)| format!("{k}: {v}\n"))
             .collect();
-        let sources = [
-            (req_frame, format!("{} {}", txn.path, txn.query)),
-            (req_frame, req_hdrs),
-            (
-                req_frame,
-                String::from_utf8_lossy(&txn.req_body).into_owned(),
-            ),
-            (resp_frame, resp_hdrs),
-            (
-                resp_frame,
-                String::from_utf8_lossy(&txn.resp_body).into_owned(),
-            ),
+        let url = format!("{} {}", txn.path, txn.query);
+        let req_body = String::from_utf8_lossy(&txn.req_body);
+        let resp_body = String::from_utf8_lossy(&txn.resp_body);
+        let sources: [(Option<u32>, &str); 5] = [
+            (req_frame, url.as_str()),
+            (req_frame, req_hdrs.as_str()),
+            (req_frame, req_body.as_ref()),
+            (resp_frame, resp_hdrs.as_str()),
+            (resp_frame, resp_body.as_ref()),
         ];
         for (frame, text) in sources {
             if text.is_empty() {
                 continue;
             }
-            for cand in push_decoded_candidates(&text) {
+            for cand in push_decoded_candidates(text) {
                 for m in regex.find_iter(&cand.decoded) {
                     if hits.len() >= max_hits {
                         return Ok(hits);
@@ -820,6 +959,7 @@ pub fn search_clues_decoded_cancellable(
         }
     }
     let http_stream_ids: HashSet<u32> = txns.iter().map(|t| t.stream_id).collect();
+    let mut capture_file: Option<File> = None;
     for stream in &index.streams {
         if hits.len() >= max_hits || is_cancelled(cancel) {
             break;
@@ -827,12 +967,19 @@ pub fn search_clues_decoded_cancellable(
         if http_stream_ids.contains(&stream.id) || stream_might_be_http(index, stream) {
             continue;
         }
-        let (a2b, b2a) = assemble_stream_with_offsets(index, stream.id, DEFAULT_STREAM_SCAN_BYTES);
+        let file = open_cached_capture_file(index, &mut capture_file)?;
+        let (a2b, b2a) = assemble_stream_with_offsets(
+            index,
+            file,
+            stream.id,
+            DEFAULT_STREAM_SCAN_BYTES,
+            cancel,
+        )?;
         for (dir_label, dir) in [("原始流 A→B", &a2b), ("原始流 B→A", &b2a)] {
             if dir.bytes.is_empty() || is_cancelled(cancel) {
                 continue;
             }
-            let text = String::from_utf8_lossy(&dir.bytes);
+            let (text, text_to_raw) = lossy_utf8_with_raw_map(&dir.bytes);
             for cand in push_decoded_candidates(&text) {
                 for m in regex.find_iter(&cand.decoded) {
                     if hits.len() >= max_hits {
@@ -840,18 +987,22 @@ pub fn search_clues_decoded_cancellable(
                     }
                     let val = m.as_str().to_string();
                     if seen.insert((Some(stream.id), val.clone())) {
-                        let raw_off = cand.token_start_offset.or_else(|| {
+                        let text_off = cand.token_start_offset.or_else(|| {
                             cand.url_raw_offsets
                                 .as_ref()
                                 .and_then(|map| map.get(m.start()).copied())
                         });
-                        let pkt = raw_off
-                            .map(|off| dir.pkt_for_offset(off, stream.first_pkt))
-                            .unwrap_or(stream.first_pkt);
+                        let raw_off =
+                            text_off.and_then(|off| text_to_raw.get(off).copied().or(Some(off)));
+                        let frame_num = raw_off
+                            .map(|off| {
+                                dir.frame_for_offset(off, stream.first_pkt.saturating_add(1))
+                            })
+                            .unwrap_or_else(|| stream.first_pkt.saturating_add(1));
                         hits.push(ClueHit {
                             kind: ClueKind::RegexHit,
                             stream_id: Some(stream.id),
-                            frame_number: Some(pkt.saturating_add(1)),
+                            frame_number: Some(frame_num),
                             source: format!("{dir_label} {}", cand.label),
                             matched: val,
                             snippet: snippet_around(&cand.decoded, m.start(), m.end()),
@@ -883,17 +1034,29 @@ pub fn search_clues_cancellable(
     max_hits: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<ClueHit>, CoreError> {
-    let regex = Regex::new(regex_pattern)
-        .map_err(|e| CoreError::Malformed(format!("无效正则表达式：{e}")))?;
     if max_hits == 0 || is_cancelled(cancel) {
         return Ok(Vec::new());
+    }
+    let regex = compile_regex(regex_pattern)?;
+    Ok(search_clues_compiled(index, txns, &regex, max_hits, cancel))
+}
+
+fn search_clues_compiled(
+    index: &CaptureIndex,
+    txns: &[HttpTransaction],
+    regex: &Regex,
+    max_hits: usize,
+    cancel: Option<&AtomicBool>,
+) -> Vec<ClueHit> {
+    if max_hits == 0 || is_cancelled(cancel) {
+        return Vec::new();
     }
     let mut out = Vec::new();
 
     // HTTP transactions: URL, headers, request/response bodies.
     for txn in txns {
         if is_cancelled(cancel) {
-            return Ok(out);
+            return out;
         }
         let sid = Some(txn.stream_id);
         let req_frame = to_frame_number(txn.request_frame);
@@ -903,8 +1066,8 @@ pub fn search_clues_cancellable(
         } else {
             format!("{}?{}", txn.path, txn.query)
         };
-        if push_regex_hits(&regex, &url, "HTTP URL", sid, req_frame, &mut out, max_hits) {
-            return Ok(out);
+        if push_regex_hits(regex, &url, "HTTP URL", sid, req_frame, &mut out, max_hits) {
+            return out;
         }
         let req_headers_text: String = txn
             .req_headers
@@ -913,7 +1076,7 @@ pub fn search_clues_cancellable(
             .collect();
         if !req_headers_text.is_empty()
             && push_regex_hits(
-                &regex,
+                regex,
                 &req_headers_text,
                 "HTTP 请求头",
                 sid,
@@ -922,20 +1085,20 @@ pub fn search_clues_cancellable(
                 max_hits,
             )
         {
-            return Ok(out);
+            return out;
         }
         if !txn.req_body.is_empty() {
             let text = String::from_utf8_lossy(&txn.req_body);
             if push_regex_hits(
-                &regex,
-                &text,
+                regex,
+                text.as_ref(),
                 "HTTP 请求正文",
                 sid,
                 req_frame,
                 &mut out,
                 max_hits,
             ) {
-                return Ok(out);
+                return out;
             }
         }
         let resp_headers_text: String = txn
@@ -945,7 +1108,7 @@ pub fn search_clues_cancellable(
             .collect();
         if !resp_headers_text.is_empty()
             && push_regex_hits(
-                &regex,
+                regex,
                 &resp_headers_text,
                 "HTTP 响应头",
                 sid,
@@ -954,20 +1117,20 @@ pub fn search_clues_cancellable(
                 max_hits,
             )
         {
-            return Ok(out);
+            return out;
         }
         if !txn.resp_body.is_empty() {
             let text = String::from_utf8_lossy(&txn.resp_body);
             if push_regex_hits(
-                &regex,
-                &text,
+                regex,
+                text.as_ref(),
                 "HTTP 响应正文",
                 sid,
                 resp_frame,
                 &mut out,
                 max_hits,
             ) {
-                return Ok(out);
+                return out;
             }
         }
     }
@@ -977,7 +1140,7 @@ pub fn search_clues_cancellable(
     meta_items.sort_by_key(|(k, _)| **k);
     for (pkt_idx, meta) in meta_items {
         if is_cancelled(cancel) {
-            return Ok(out);
+            return out;
         }
         if meta.summary.is_empty() {
             continue;
@@ -988,7 +1151,7 @@ pub fn search_clues_cancellable(
             .map(|rec| rec.stream_id)
             .filter(|id| *id != NO_STREAM);
         if push_regex_hits(
-            &regex,
+            regex,
             &meta.summary,
             "PacketMeta",
             sid,
@@ -996,16 +1159,28 @@ pub fn search_clues_cancellable(
             &mut out,
             max_hits,
         ) {
-            return Ok(out);
+            return out;
         }
     }
 
     // Reassembled stream payloads with a per-stream byte cap and packet mapping (R-03, R-04).
+    let http_stream_ids: HashSet<u32> = txns.iter().map(|t| t.stream_id).collect();
+    let mut capture_file: Option<File> = None;
     for stream in &index.streams {
         if is_cancelled(cancel) {
-            return Ok(out);
+            return out;
         }
-        let (a2b, b2a) = assemble_stream_with_offsets(index, stream.id, DEFAULT_STREAM_SCAN_BYTES);
+        if http_stream_ids.contains(&stream.id) {
+            continue;
+        }
+        let Ok(file) = open_cached_capture_file(index, &mut capture_file) else {
+            break;
+        };
+        let Ok((a2b, b2a)) =
+            assemble_stream_with_offsets(index, file, stream.id, DEFAULT_STREAM_SCAN_BYTES, cancel)
+        else {
+            continue;
+        };
         for (label, dir) in [("流重组 A→B", &a2b), ("流重组 B→A", &b2a)] {
             if dir.bytes.is_empty() {
                 continue;
@@ -1013,8 +1188,8 @@ pub fn search_clues_cancellable(
             let text = String::from_utf8_lossy(&dir.bytes);
             let before = out.len();
             let full = push_regex_hits(
-                &regex,
-                &text,
+                regex,
+                text.as_ref(),
                 label,
                 Some(stream.id),
                 Some(stream.first_pkt.saturating_add(1)),
@@ -1023,14 +1198,17 @@ pub fn search_clues_cancellable(
             );
             let mut cursor = 0usize;
             for hit in &mut out[before..] {
-                let actual_pkt =
-                    dir.pkt_for_needle(hit.matched.as_bytes(), &mut cursor, stream.first_pkt);
-                hit.frame_number = Some(actual_pkt.saturating_add(1));
+                let actual_frame = dir.frame_for_needle(
+                    hit.matched.as_bytes(),
+                    &mut cursor,
+                    stream.first_pkt.saturating_add(1),
+                );
+                hit.frame_number = Some(actual_frame);
             }
             if full {
-                return Ok(out);
+                return out;
             }
         }
     }
-    Ok(out)
+    out
 }

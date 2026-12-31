@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::error::CoreError;
 use crate::http::HttpTransaction;
 use crate::model::{CaptureIndex, StreamSummary, TransportProto, proto};
+use crate::reassembly::{TcpSeqSegment, reassemble_tcp_seq_ordered};
 
 /// Where an extracted artifact originated from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,11 +103,17 @@ const EMBED_MAGIC_PATTERNS: &[&[u8]] = &[
     b"<?php",
 ];
 
+// Compile-time constant pattern literals; invalid patterns are impossible.
+// 静态 OnceLock 仅使用编译期常量模式初始化，无需动态错误处理。
+#[allow(clippy::expect_used)]
 fn image_end_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| AhoCorasick::new(IMAGE_END_PATTERNS).expect("valid image end patterns"))
 }
 
+// Compile-time constant pattern literals; invalid patterns are impossible.
+// 静态 OnceLock 仅使用编译期常量模式初始化，无需动态错误处理。
+#[allow(clippy::expect_used)]
 fn embed_magic_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| {
@@ -131,9 +138,36 @@ fn hex_sha256(data: &[u8]) -> String {
     hex::encode(digest)
 }
 
-fn hex_md5(data: &[u8]) -> String {
-    let digest = md5::Md5::digest(data);
-    hex::encode(digest)
+fn compute_hashes_and_entropy(data: &[u8]) -> (String, String, f32) {
+    use md5::Md5;
+    let mut sha = Sha256::new();
+    let mut md5 = Md5::new();
+    let mut counts = [0u64; 256];
+    for chunk in data.chunks(8192) {
+        sha.update(chunk);
+        md5.update(chunk);
+        for &b in chunk {
+            counts[b as usize] += 1;
+        }
+    }
+    let entropy = if data.is_empty() {
+        0.0f32
+    } else {
+        let len = data.len() as f64;
+        let mut entropy = 0.0f64;
+        for &c in &counts {
+            if c > 0 {
+                let p = c as f64 / len;
+                entropy -= p * p.log2();
+            }
+        }
+        entropy as f32
+    };
+    (
+        hex::encode(sha.finalize()),
+        hex::encode(md5.finalize()),
+        entropy,
+    )
 }
 
 fn declared_extension(filename: &str) -> Option<String> {
@@ -431,14 +465,15 @@ fn image_tail_offset(data: &[u8], detected_ext: &str) -> Option<usize> {
         detected_ext == "gif" || (gif_hint && !matches!(detected_ext, "jpg" | "jpeg" | "png"));
     let end = if is_gif {
         crate::http::find_gif_trailer_end(data)?
+    } else if matches!(detected_ext, "jpg" | "jpeg")
+        || (detected_ext != "png" && data.starts_with(&[0xFF, 0xD8]))
+    {
+        crate::http::find_jpeg_eoi_end(data)?
     } else {
         let kind = match detected_ext {
-            "jpg" | "jpeg" => 0usize,
             "png" => 1usize,
             _ => {
-                if data.starts_with(&[0xFF, 0xD8]) {
-                    0
-                } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+                if data.starts_with(b"\x89PNG\r\n\x1a\n") {
                     1
                 } else {
                     return None;
@@ -548,7 +583,7 @@ fn analyze_file(filename: &str, declared_mime: &str, data: &[u8]) -> Analysis {
         notes.push("判定为可执行格式".to_string());
     }
 
-    let entropy = shannon_entropy(data);
+    let (sha256, md5, entropy) = compute_hashes_and_entropy(data);
     if entropy > 7.4 && data.len() >= 256 {
         risks.push(ArtifactRisk::HighEntropy);
         notes.push(format!("高熵内容：{entropy:.3} bits/byte"));
@@ -558,11 +593,21 @@ fn analyze_file(filename: &str, declared_mime: &str, data: &[u8]) -> Analysis {
         detected_mime,
         detected_ext,
         entropy,
-        sha256: hex_sha256(data),
-        md5: hex_md5(data),
+        sha256,
+        md5,
         risks,
         notes,
         tail_offset,
+    }
+}
+
+const MAX_ARTIFACT_FILENAME_CHARS: usize = 255;
+
+fn limit_artifact_filename(name: String) -> String {
+    if name.chars().count() <= MAX_ARTIFACT_FILENAME_CHARS {
+        name
+    } else {
+        truncate_filename(&name, MAX_ARTIFACT_FILENAME_CHARS)
     }
 }
 
@@ -577,6 +622,7 @@ fn build_artifact(
     data: &[u8],
     max_file_bytes: usize,
 ) -> ExtractedArtifact {
+    let filename = limit_artifact_filename(filename);
     let truncated = data.len() > max_file_bytes;
     let take = data.len().min(max_file_bytes);
     let bytes = data[..take].to_vec();
@@ -610,6 +656,7 @@ struct ArtifactBudget {
     built: usize,
     max_artifacts: usize,
     dropped_placeholders: usize,
+    temp_reserved: usize,
 }
 
 impl ArtifactBudget {
@@ -619,6 +666,7 @@ impl ArtifactBudget {
             built: 0,
             max_artifacts: MAX_EXTRACTED_ARTIFACTS,
             dropped_placeholders: 0,
+            temp_reserved: 0,
         }
     }
 
@@ -628,6 +676,58 @@ impl ArtifactBudget {
 
     fn can_record_dropped(&self) -> bool {
         self.can_push() && self.dropped_placeholders < MAX_DROPPED_PLACEHOLDERS
+    }
+
+    /// Reserve `bytes` of temporary extraction buffer against the global budget.
+    /// Returns the reserved amount to pass back to [`Self::release_temp`].
+    fn reserve_temp(&mut self, bytes: usize) -> usize {
+        self.temp_reserved = self.temp_reserved.saturating_add(bytes);
+        bytes
+    }
+
+    fn release_temp(&mut self, reserved: usize) {
+        self.temp_reserved = self.temp_reserved.saturating_sub(reserved);
+    }
+
+    fn available_retained(&self) -> usize {
+        self.remaining.saturating_sub(self.temp_reserved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn placeholder(
+        &mut self,
+        id: usize,
+        parent_id: Option<usize>,
+        stream_id: u32,
+        source: ArtifactSource,
+        filename: String,
+        declared_mime: String,
+        take: usize,
+    ) -> Option<ExtractedArtifact> {
+        if self.dropped_placeholders >= MAX_DROPPED_PLACEHOLDERS {
+            return None;
+        }
+        self.dropped_placeholders += 1;
+        Some(ExtractedArtifact {
+            id,
+            parent_id,
+            stream_id,
+            source,
+            filename,
+            declared_mime,
+            detected_mime: "application/octet-stream".to_string(),
+            detected_ext: "bin".to_string(),
+            size: take,
+            sha256: String::new(),
+            md5: String::new(),
+            entropy: 0.0,
+            risks: Vec::new(),
+            notes: vec!["全局内存预算不足，已跳过正文保留与深度内容分析".to_string()],
+            tail_offset: None,
+            truncated: true,
+            content_retained: false,
+            data: Vec::new(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -645,35 +745,21 @@ impl ArtifactBudget {
         if !self.can_push() {
             return None;
         }
+        let filename = limit_artifact_filename(filename);
         self.built += 1;
         let truncated_by_cap = data.len() > max_file_bytes;
         let take = data.len().min(max_file_bytes);
-        let content_retained = take <= self.remaining;
+        let content_retained = take <= self.available_retained();
         if !content_retained {
-            if self.dropped_placeholders >= MAX_DROPPED_PLACEHOLDERS {
-                return None;
-            }
-            self.dropped_placeholders += 1;
-            return Some(ExtractedArtifact {
+            return self.placeholder(
                 id,
                 parent_id,
                 stream_id,
                 source,
                 filename,
                 declared_mime,
-                detected_mime: "application/octet-stream".to_string(),
-                detected_ext: "bin".to_string(),
-                size: take,
-                sha256: String::new(),
-                md5: String::new(),
-                entropy: 0.0,
-                risks: Vec::new(),
-                notes: vec!["全局内存预算不足，已跳过正文保留与深度内容分析".to_string()],
-                tail_offset: None,
-                truncated: true,
-                content_retained: false,
-                data: Vec::new(),
-            });
+                take,
+            );
         }
         let slice = &data[..take];
         let analysis = analyze_file(&filename, &declared_mime, slice);
@@ -699,6 +785,64 @@ impl ArtifactBudget {
             data: slice.to_vec(),
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_owned(
+        &mut self,
+        id: usize,
+        parent_id: Option<usize>,
+        stream_id: u32,
+        source: ArtifactSource,
+        filename: String,
+        declared_mime: String,
+        mut data: Vec<u8>,
+        max_file_bytes: usize,
+    ) -> Option<ExtractedArtifact> {
+        if !self.can_push() {
+            return None;
+        }
+        let filename = limit_artifact_filename(filename);
+        self.built += 1;
+        let truncated_by_cap = data.len() > max_file_bytes;
+        if truncated_by_cap {
+            data.truncate(max_file_bytes);
+        }
+        let take = data.len();
+        let content_retained = take <= self.available_retained();
+        if !content_retained {
+            return self.placeholder(
+                id,
+                parent_id,
+                stream_id,
+                source,
+                filename,
+                declared_mime,
+                take,
+            );
+        }
+        let analysis = analyze_file(&filename, &declared_mime, &data);
+        self.remaining -= take;
+        Some(ExtractedArtifact {
+            id,
+            parent_id,
+            stream_id,
+            source,
+            filename,
+            declared_mime,
+            detected_mime: analysis.detected_mime,
+            detected_ext: analysis.detected_ext,
+            size: take,
+            sha256: analysis.sha256,
+            md5: analysis.md5,
+            entropy: analysis.entropy,
+            risks: analysis.risks,
+            notes: analysis.notes,
+            tail_offset: analysis.tail_offset,
+            truncated: truncated_by_cap,
+            content_retained: true,
+            data,
+        })
+    }
 }
 
 /// Hard cap enforced directly by [`build_obex_artifact`] so direct callers cannot allocate unbounded artifact bodies.
@@ -719,6 +863,7 @@ pub fn build_obex_artifact(
         data.truncate(MAX_OBEX_ARTIFACT_BYTES);
         truncated = true;
     }
+    let filename = limit_artifact_filename(filename);
     let analysis = analyze_file(&filename, &declared_mime, &data);
     let size = data.len();
     ExtractedArtifact {
@@ -852,7 +997,7 @@ fn extract_http(
         if should_keep_http_response(txn) {
             let id = out.len();
             let filename = guess_response_filename(txn, id);
-            let Some(artifact) = budget.build(
+            let Some(mut artifact) = budget.build(
                 id,
                 None,
                 txn.stream_id,
@@ -864,6 +1009,9 @@ fn extract_http(
             ) else {
                 break;
             };
+            if txn.resp_body_truncated {
+                artifact.truncated = true;
+            }
             out.push(artifact);
         }
         for upload in &txn.uploads {
@@ -876,7 +1024,7 @@ fn extract_http(
             } else {
                 upload.filename.clone()
             };
-            let Some(artifact) = budget.build(
+            let Some(mut artifact) = budget.build(
                 id,
                 None,
                 txn.stream_id,
@@ -888,6 +1036,9 @@ fn extract_http(
             ) else {
                 break;
             };
+            if txn.req_body_truncated {
+                artifact.truncated = true;
+            }
             out.push(artifact);
         }
     }
@@ -1091,95 +1242,30 @@ fn decode_quoted_printable(raw: &[u8]) -> Vec<u8> {
     out
 }
 
+const MAX_FTP_CTRL_BYTES: usize = 2 * 1024 * 1024;
+
 struct FtpCtrlSeg {
     seq: Option<u32>,
     pkt_idx: u32,
     data: Vec<u8>,
 }
 
-/// Reassemble one direction of an FTP control stream by wrapping TCP sequence
-/// number, trimming retransmitted/overlapping bytes (including merged/resegmented
-/// retransmits), and returning `(line_start_pkt_idx, line)` pairs in strict sequence order.
+/// Reassemble one direction of an FTP control stream via the shared TCP
+/// sequence-ordered reassembler and return `(line_start_pkt_idx, line)` pairs
+/// in strict sequence order.
 fn assemble_ftp_control_lines(segments: &[FtpCtrlSeg]) -> Vec<(u32, String)> {
     if segments.is_empty() {
         return Vec::new();
     }
-    let has_seq = segments.iter().all(|s| s.seq.is_some());
-    type FtpChunk = (Vec<u8>, Vec<(usize, u32)>);
-    let mut chunks: Vec<FtpChunk> = Vec::new();
-
-    if has_seq {
-        let base = segments[0].seq.expect("checked all some");
-        let mut refs: Vec<&FtpCtrlSeg> = segments.iter().collect();
-        refs.sort_by_key(|seg| {
-            (
-                seg.seq.expect("checked all some").wrapping_sub(base) as i32,
-                seg.pkt_idx,
-            )
-        });
-
-        let mut cur_bytes: Vec<u8> = Vec::new();
-        let mut cur_offsets: Vec<(usize, u32)> = Vec::new();
-        let mut started = false;
-        let mut next_seq = 0u32;
-
-        for seg in refs {
-            if seg.data.is_empty() {
-                continue;
-            }
-            let seq = seg.seq.expect("checked all some");
-            if !started {
-                cur_offsets.push((0, seg.pkt_idx));
-                cur_bytes.extend_from_slice(&seg.data);
-                next_seq = seq.wrapping_add(seg.data.len() as u32);
-                started = true;
-                continue;
-            }
-            let diff = seq.wrapping_sub(next_seq) as i32;
-            if diff < 0 {
-                // Retransmission or overlap (including resegmented / merged segments):
-                // skip already-covered prefix.
-                let skip = next_seq.wrapping_sub(seq) as usize;
-                if skip < seg.data.len() {
-                    let tail = &seg.data[skip..];
-                    cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
-                    cur_bytes.extend_from_slice(tail);
-                    next_seq = next_seq.wrapping_add(tail.len() as u32);
-                }
-            } else if diff == 0 {
-                cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
-                cur_bytes.extend_from_slice(&seg.data);
-                next_seq = next_seq.wrapping_add(seg.data.len() as u32);
-            } else {
-                // Sequence gap: flush previous contiguous chunk so partial lines do not fuse.
-                if !cur_bytes.is_empty() {
-                    chunks.push((
-                        std::mem::take(&mut cur_bytes),
-                        std::mem::take(&mut cur_offsets),
-                    ));
-                }
-                cur_offsets.push((0, seg.pkt_idx));
-                cur_bytes.extend_from_slice(&seg.data);
-                next_seq = seq.wrapping_add(seg.data.len() as u32);
-            }
-        }
-        if !cur_bytes.is_empty() {
-            chunks.push((cur_bytes, cur_offsets));
-        }
-    } else {
-        let mut cur_bytes = Vec::new();
-        let mut cur_offsets = Vec::new();
-        for seg in segments {
-            if !seg.data.is_empty() {
-                cur_offsets.push((cur_bytes.len(), seg.pkt_idx));
-                cur_bytes.extend_from_slice(&seg.data);
-            }
-        }
-        if !cur_bytes.is_empty() {
-            chunks.push((cur_bytes, cur_offsets));
-        }
-    }
-
+    let refs: Vec<TcpSeqSegment<'_>> = segments
+        .iter()
+        .map(|seg| TcpSeqSegment {
+            seq: seg.seq,
+            pkt_idx: seg.pkt_idx,
+            data: &seg.data,
+        })
+        .collect();
+    let chunks = reassemble_tcp_seq_ordered(&refs, MAX_FTP_CTRL_BYTES);
     let lookup_pkt = |offsets: &[(usize, u32)], byte_pos: usize| -> u32 {
         match offsets.binary_search_by_key(&byte_pos, |(off, _)| *off) {
             Ok(i) => offsets[i].1,
@@ -1190,7 +1276,9 @@ fn assemble_ftp_control_lines(segments: &[FtpCtrlSeg]) -> Vec<(u32, String)> {
 
     let mut lines = Vec::new();
     let chunk_count = chunks.len();
-    for (chunk_idx, (bytes, offsets)) in chunks.into_iter().enumerate() {
+    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+        let bytes = chunk.data;
+        let offsets = chunk.offsets;
         let is_last_chunk = chunk_idx + 1 == chunk_count;
         let mut start = 0usize;
         for (i, &b) in bytes.iter().enumerate() {
@@ -1297,6 +1385,8 @@ fn find_closest_ftp_stream<'a>(
 
 fn extract_ftp(
     index: &CaptureIndex,
+    file: &mut std::fs::File,
+    scratch: &mut Vec<u8>,
     max_file_bytes: usize,
     budget: &mut ArtifactBudget,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1310,14 +1400,6 @@ fn extract_ftp(
     if !has_ftp_stream {
         return out;
     }
-    let mut file = match std::fs::File::open(&index.path) {
-        Ok(f) => f,
-        Err(err) => {
-            diag.open_error = Some(err.to_string());
-            diag.read_errors = diag.read_errors.saturating_add(1);
-            return out;
-        }
-    };
     let port_index = build_ftp_stream_port_index(index);
     let mut consumed_streams: BTreeSet<u32> = BTreeSet::new();
 
@@ -1347,7 +1429,6 @@ fn extract_ftp(
         } else {
             None
         };
-        const MAX_FTP_CTRL_BYTES: usize = 2 * 1024 * 1024;
         const MAX_FTP_CTRL_SEGS: usize = 8192;
         let mut a2b_segs: Vec<FtpCtrlSeg> = Vec::new();
         let mut b2a_segs: Vec<FtpCtrlSeg> = Vec::new();
@@ -1375,7 +1456,7 @@ fn extract_ftp(
             if rec.caplen == 0 {
                 continue;
             }
-            let bytes = match index.read_packet_bytes_from(&mut file, pkt_idx as usize) {
+            let bytes = match index.read_packet_bytes_from(file, pkt_idx as usize) {
                 Ok(b) => b,
                 Err(_) => {
                     diag.read_errors = diag.read_errors.saturating_add(1);
@@ -1592,14 +1673,17 @@ fn extract_ftp(
             };
             consumed_streams.insert(data_stream.id);
             let ftp_limit = max_file_bytes.min(budget.remaining);
-            let data_payload = match index.follow_stream(data_stream.id, ftp_limit) {
-                Ok(p) => p,
-                Err(_) => {
-                    diag.read_errors = diag.read_errors.saturating_add(1);
-                    diag.truncated = true;
-                    continue;
-                }
-            };
+            let data_payload =
+                match index.follow_stream_from(file, scratch, data_stream.id, ftp_limit) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        diag.read_errors = diag.read_errors.saturating_add(1);
+                        diag.truncated = true;
+                        continue;
+                    }
+                };
+            let payload_bytes: usize = data_payload.segments.iter().map(|seg| seg.data.len()).sum();
+            let payload_reserved = budget.reserve_temp(payload_bytes);
             let server_is_data_src = match server_ip {
                 Some(ip) => data_stream.src_ip == ip,
                 None => data_stream.src_port == port,
@@ -1610,37 +1694,72 @@ fn extract_ftp(
                 server_is_data_src
             };
             let mut bytes = Vec::new();
+            let mut bytes_reserved = 0usize;
+            let mut ftp_truncated = data_payload.truncated;
             for seg in &data_payload.segments {
-                if seg.is_b2a == want_b2a && bytes.len() < max_file_bytes {
-                    let take = seg.data.len().min(max_file_bytes - bytes.len());
-                    bytes.extend_from_slice(&seg.data[..take]);
+                if seg.is_b2a == want_b2a {
+                    if bytes.len() < max_file_bytes {
+                        let room = max_file_bytes - bytes.len();
+                        let take = seg.data.len().min(room).min(budget.available_retained());
+                        if take > 0 {
+                            bytes_reserved =
+                                bytes_reserved.saturating_add(budget.reserve_temp(take));
+                            bytes.extend_from_slice(&seg.data[..take]);
+                        }
+                        if take < seg.data.len() {
+                            ftp_truncated = true;
+                        }
+                    } else if !seg.data.is_empty() {
+                        ftp_truncated = true;
+                    }
                 }
             }
             if bytes.is_empty() {
                 for seg in &data_payload.segments {
                     if bytes.len() >= max_file_bytes {
+                        if !seg.data.is_empty() {
+                            ftp_truncated = true;
+                        }
                         break;
                     }
-                    let take = seg.data.len().min(max_file_bytes - bytes.len());
+                    let room = max_file_bytes - bytes.len();
+                    let take = seg.data.len().min(room).min(budget.available_retained());
+                    if take == 0 {
+                        if !seg.data.is_empty() {
+                            ftp_truncated = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    bytes_reserved = bytes_reserved.saturating_add(budget.reserve_temp(take));
                     bytes.extend_from_slice(&seg.data[..take]);
+                    if take < seg.data.len() {
+                        ftp_truncated = true;
+                    }
                 }
             }
+            drop(data_payload);
+            budget.release_temp(bytes_reserved);
+            budget.release_temp(payload_reserved);
             if bytes.is_empty() {
                 continue;
             }
             let id = out.len();
-            let Some(artifact) = budget.build(
+            let Some(mut artifact) = budget.build_owned(
                 id,
                 None,
                 data_stream.id,
                 ArtifactSource::FtpData,
                 filename,
                 String::new(),
-                &bytes,
+                bytes,
                 max_file_bytes,
             ) else {
                 break;
             };
+            if ftp_truncated {
+                artifact.truncated = true;
+            }
             out.push(artifact);
         }
     }
@@ -1766,25 +1885,92 @@ fn extract_header_param(value: &str, key: &str) -> Option<String> {
 }
 
 fn decode_base64_text(raw: &[u8]) -> Option<Vec<u8>> {
-    let cleaned: String = raw
+    let mut cleaned: Vec<u8> = raw
         .iter()
+        .copied()
         .filter(|b| !b.is_ascii_whitespace())
-        .map(|b| *b as char)
         .collect();
     if cleaned.is_empty() {
         return Some(Vec::new());
     }
-    let engine = base64::engine::general_purpose::STANDARD;
-    if let Ok(v) = engine.decode(cleaned.as_bytes()) {
-        return Some(v);
-    }
-    let mut padded = cleaned;
-    while !padded.len().is_multiple_of(4) {
-        padded.push('=');
+    let rem = cleaned.len() % 4;
+    if rem != 0 {
+        let padded_len = cleaned.len() + (4 - rem);
+        cleaned.resize(padded_len, b'=');
     }
     base64::engine::general_purpose::STANDARD
-        .decode(padded.as_bytes())
+        .decode(&cleaned)
         .ok()
+}
+
+fn unfold_mime_headers(text: &str) -> Vec<String> {
+    let mut unfolded: Vec<String> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if (line.starts_with(' ') || line.starts_with('\t'))
+            && let Some(prev) = unfolded.last_mut()
+        {
+            prev.push(' ');
+            prev.push_str(line.trim_start());
+        } else {
+            unfolded.push(line.to_string());
+        }
+    }
+    unfolded
+}
+
+fn find_anchored_boundary(
+    raw: &[u8],
+    delim: &[u8],
+    mut search_from: usize,
+) -> Option<(usize, bool, usize)> {
+    while let Some(rel) = find_subslice_from(raw, delim, search_from) {
+        let anchored_start = rel == 0 || raw[rel - 1] == b'\n';
+        let after = rel + delim.len();
+        if anchored_start {
+            if raw.get(after..after + 2) == Some(b"--") {
+                let tail = after + 2;
+                let valid_end = tail == raw.len()
+                    || raw.get(tail..tail + 2) == Some(b"\r\n")
+                    || raw.get(tail) == Some(&b'\n')
+                    || raw.get(tail).is_some_and(|b| *b == b' ' || *b == b'\t');
+                if valid_end {
+                    return Some((rel, true, tail));
+                }
+            } else {
+                let mut t = after;
+                while t < raw.len() && matches!(raw[t], b' ' | b'\t') {
+                    t += 1;
+                }
+                if t == raw.len() {
+                    return Some((rel, false, t));
+                } else if raw.get(t..t + 2) == Some(b"\r\n") {
+                    return Some((rel, false, t + 2));
+                } else if raw.get(t) == Some(&b'\n') {
+                    return Some((rel, false, t + 1));
+                }
+            }
+        }
+        search_from = rel + 1;
+    }
+    None
+}
+
+fn find_header_body_separator(raw: &[u8]) -> Option<(usize, usize)> {
+    let crlf = find_subslice(raw, b"\r\n\r\n").map(|p| (p, 4usize));
+    let lf = find_subslice(raw, b"\n\n").map(|p| (p, 2usize));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn parse_mime_part(
@@ -1792,18 +1978,15 @@ fn parse_mime_part(
     fallback_index: usize,
     strip_terminal_dot: bool,
     max_part_bytes: usize,
-) -> Option<(String, String, Vec<u8>)> {
-    let sep = find_subslice(part, b"\r\n\r\n")
-        .map(|p| (p, 4))
-        .or_else(|| find_subslice(part, b"\n\n").map(|p| (p, 2)))?;
+) -> Option<(String, String, Vec<u8>, bool)> {
+    let sep = find_header_body_separator(part)?;
     let headers_raw = &part[..sep.0];
     let body_raw = &part[sep.0 + sep.1..];
     let headers_text = String::from_utf8_lossy(headers_raw);
     let mut disposition = String::new();
     let mut content_type = String::new();
     let mut transfer_encoding = String::new();
-    for line in headers_text.lines() {
-        let line = line.trim_end_matches('\r');
+    for line in unfold_mime_headers(&headers_text) {
         if let Some((name, value)) = line.split_once(':') {
             let n = name.trim();
             if n.eq_ignore_ascii_case("content-disposition") {
@@ -1823,41 +2006,57 @@ fn parse_mime_part(
     if !is_attachment && filename.is_none() && !disp_lower.contains("filename=") {
         return None;
     }
-    // Trim the CRLF that precedes the next MIME boundary or the SMTP end-of-data dot.
+    // Preserve legitimate trailing newlines in attachments. For single-part SMTP DATA,
+    // strip only the exact SMTP end-of-data terminator (`\r\n.\r\n` or `\n.\n`).
     let mut body_end = body_raw.len();
-    while body_end > 0 && matches!(body_raw[body_end - 1], b'\r' | b'\n') {
-        body_end -= 1;
-    }
-    if strip_terminal_dot
-        && body_end > 0
-        && body_raw[body_end - 1] == b'.'
-        && body_end >= 2
-        && body_raw[body_end - 2] == b'\n'
-    {
-        body_end -= 1;
-        while body_end > 0 && matches!(body_raw[body_end - 1], b'\r' | b'\n') {
-            body_end -= 1;
+    if strip_terminal_dot {
+        if body_raw[..body_end].ends_with(b"\r\n.\r\n") {
+            body_end -= 5;
+        } else if body_raw[..body_end].ends_with(b"\n.\n")
+            || body_raw[..body_end].ends_with(b"\r\n.")
+        {
+            body_end -= 3;
+        } else if body_raw[..body_end].ends_with(b"\n.") {
+            body_end -= 2;
         }
     }
     let body = &body_raw[..body_end];
+    let mut part_truncated = false;
     let data = if transfer_encoding.contains("base64") {
         let max_encoded = max_part_bytes
             .div_ceil(3)
             .saturating_mul(4)
             .saturating_add(64);
-        let raw = &body[..body.len().min(max_encoded)];
+        let raw = if body.len() > max_encoded {
+            part_truncated = true;
+            let mut take = max_encoded;
+            while take > 0 && !take.is_multiple_of(4) {
+                take -= 1;
+            }
+            &body[..take]
+        } else {
+            body
+        };
         let mut decoded = decode_base64_text(raw).unwrap_or_else(|| raw.to_vec());
         if decoded.len() > max_part_bytes {
             decoded.truncate(max_part_bytes);
+            part_truncated = true;
         }
         decoded
     } else if transfer_encoding.contains("quoted-printable") {
+        if body.len() > max_part_bytes {
+            part_truncated = true;
+        }
         let mut decoded = decode_quoted_printable(&body[..body.len().min(max_part_bytes)]);
         if decoded.len() > max_part_bytes {
             decoded.truncate(max_part_bytes);
+            part_truncated = true;
         }
         decoded
     } else {
+        if body.len() > max_part_bytes {
+            part_truncated = true;
+        }
         body[..body.len().min(max_part_bytes)].to_vec()
     };
     let name = filename.unwrap_or_else(|| format!("smtp_attachment_{fallback_index}.bin"));
@@ -1867,7 +2066,22 @@ fn parse_mime_part(
         .unwrap_or("")
         .trim()
         .to_string();
-    Some((name, mime, data))
+    Some((name, mime, data, part_truncated))
+}
+
+fn parse_mime_part_capped(
+    part: &[u8],
+    fallback_index: usize,
+    strip_terminal_dot: bool,
+    max_part_bytes: usize,
+) -> Option<(String, String, Vec<u8>, bool)> {
+    let (name, mime, mut data, mut part_trunc) =
+        parse_mime_part(part, fallback_index, strip_terminal_dot, max_part_bytes)?;
+    if data.len() > max_part_bytes {
+        data.truncate(max_part_bytes);
+        part_trunc = true;
+    }
+    Some((name, mime, data, part_trunc))
 }
 
 fn for_each_smtp_attachment<F>(
@@ -1877,13 +2091,12 @@ fn for_each_smtp_attachment<F>(
     budget: &mut ArtifactBudget,
     mut on_part: F,
 ) where
-    F: FnMut(String, String, Vec<u8>, &mut ArtifactBudget) -> bool,
+    F: FnMut(String, String, Vec<u8>, bool, &mut ArtifactBudget) -> bool,
 {
     let mut boundary: Option<String> = None;
-    if let Some(header_end) = find_subslice(raw, b"\r\n\r\n") {
+    if let Some((header_end, _)) = find_header_body_separator(raw) {
         let top = String::from_utf8_lossy(&raw[..header_end]);
-        for line in top.lines() {
-            let line = line.trim_end_matches('\r');
+        for line in unfold_mime_headers(&top) {
             if let Some((name, value)) = line.split_once(':')
                 && name.trim().eq_ignore_ascii_case("content-type")
                 && value.to_ascii_lowercase().contains("multipart")
@@ -1901,13 +2114,14 @@ fn for_each_smtp_attachment<F>(
         let mut search_from = 0usize;
         let mut current_start: Option<usize> = None;
         let mut idx = 0usize;
-        while idx < max_attachments
-            && budget.can_push()
-            && budget.remaining > 0
-            && let Some(rel) = find_subslice_from(raw, delim, search_from)
-        {
-            let after = rel + delim.len();
-            let is_closing = raw.get(after..after + 2) == Some(b"--");
+        let mut closed = false;
+        let mut stop = false;
+        while idx < max_attachments && budget.can_push() && budget.remaining > 0 {
+            let Some((rel, is_closing, part_start)) =
+                find_anchored_boundary(raw, delim, search_from)
+            else {
+                break;
+            };
             if let Some(start) = current_start {
                 let mut end = rel;
                 if end >= 2 && &raw[end - 2..end] == b"\r\n" {
@@ -1915,40 +2129,46 @@ fn for_each_smtp_attachment<F>(
                 } else if end >= 1 && raw[end - 1] == b'\n' {
                     end -= 1;
                 }
-                let eff_cap = max_part_bytes;
                 if end > start
-                    && eff_cap > 0
-                    && let Some((name, mime, mut data)) =
-                        parse_mime_part(&raw[start..end], idx, false, eff_cap)
+                    && max_part_bytes > 0
+                    && let Some((name, mime, data, part_trunc)) =
+                        parse_mime_part_capped(&raw[start..end], idx, false, max_part_bytes)
                 {
-                    if data.len() > eff_cap {
-                        data.truncate(eff_cap);
-                    }
                     idx += 1;
-                    if !on_part(name, mime, data, budget) {
+                    if !on_part(name, mime, data, part_trunc, budget) {
+                        stop = true;
                         break;
                     }
                 }
             }
             if is_closing {
+                closed = true;
+                current_start = None;
                 break;
-            }
-            let mut part_start = after;
-            if raw.get(part_start..part_start + 2) == Some(b"\r\n") {
-                part_start += 2;
-            } else if raw.get(part_start) == Some(&b'\n') {
-                part_start += 1;
             }
             current_start = Some(part_start);
             search_from = part_start;
         }
+        // Flush a final part when the multipart payload has no closing boundary
+        // (truncated stream or malformed sender).
+        if !closed
+            && !stop
+            && idx < max_attachments
+            && budget.can_push()
+            && budget.remaining > 0
+            && max_part_bytes > 0
+            && let Some(start) = current_start
+            && start < raw.len()
+            && let Some((name, mime, data, part_trunc)) =
+                parse_mime_part_capped(&raw[start..], idx, false, max_part_bytes)
+        {
+            let _ = on_part(name, mime, data, part_trunc, budget);
+        }
     } else if max_attachments > 0 && budget.can_push() && budget.remaining > 0 {
         let eff_cap = max_part_bytes;
-        if let Some((name, mime, mut data)) = parse_mime_part(raw, 0, true, eff_cap) {
-            if data.len() > eff_cap {
-                data.truncate(eff_cap);
-            }
-            let _ = on_part(name, mime, data, budget);
+        if let Some((name, mime, data, part_trunc)) = parse_mime_part_capped(raw, 0, true, eff_cap)
+        {
+            let _ = on_part(name, mime, data, part_trunc, budget);
         }
     }
 }
@@ -1968,7 +2188,7 @@ fn parse_smtp_attachments(
         max_part_bytes,
         max_attachments,
         &mut budget,
-        |n, m, d, b| {
+        |n, m, d, _trunc, b| {
             b.remaining = b.remaining.saturating_sub(d.len());
             out.push((n, m, d));
             true
@@ -2001,6 +2221,8 @@ fn stream_is_smtp(index: &CaptureIndex, stream: &StreamSummary) -> bool {
 
 fn extract_smtp(
     index: &CaptureIndex,
+    file: &mut std::fs::File,
+    scratch: &mut Vec<u8>,
     max_file_bytes: usize,
     budget: &mut ArtifactBudget,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -2022,7 +2244,7 @@ fn extract_smtp(
             .saturating_mul(2)
             .max(64 * 1024)
             .min(budget.remaining.saturating_add(64 * 1024));
-        let payload = match index.follow_stream(stream.id, follow_limit) {
+        let payload = match index.follow_stream_from(file, scratch, stream.id, follow_limit) {
             Ok(p) => p,
             Err(_) => {
                 diag.read_errors = diag.read_errors.saturating_add(1);
@@ -2030,6 +2252,10 @@ fn extract_smtp(
                 continue;
             }
         };
+        let payload_bytes: usize = payload.segments.iter().map(|seg| seg.data.len()).sum();
+        let stream_truncated = payload.truncated;
+        let payload_reserved = budget.reserve_temp(payload_bytes);
+        let split_reserved = budget.reserve_temp(payload_bytes);
         let mut a2b = Vec::new();
         let mut b2a = Vec::new();
         for seg in payload.segments {
@@ -2039,14 +2265,17 @@ fn extract_smtp(
                 a2b.extend_from_slice(&seg.data);
             }
         }
+        budget.release_temp(payload_reserved);
         for buf in [a2b, b2a] {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 diag.cancelled = true;
+                budget.release_temp(split_reserved);
                 return out;
             }
             if buf.is_empty() || !budget.can_push() || budget.remaining == 0 {
                 continue;
             }
+            let unstuff_reserved = budget.reserve_temp(buf.len());
             let unstuffed = unstuff_smtp_dots(&buf);
             drop(buf);
             let has_marker = find_subslice_ascii_ci(&unstuffed, b"content-disposition:").is_some()
@@ -2054,6 +2283,7 @@ fn extract_smtp(
                 || find_subslice_ascii_ci(&unstuffed, b"filename=").is_some()
                 || find_subslice_ascii_ci(&unstuffed, b"filename*=").is_some();
             if !has_marker {
+                budget.release_temp(unstuff_reserved);
                 continue;
             }
             let rem_slots = budget.max_artifacts.saturating_sub(budget.built);
@@ -2063,29 +2293,34 @@ fn extract_smtp(
                 max_file_bytes,
                 max_att,
                 budget,
-                |name, mime, data, b| {
+                |name, mime, data, part_trunc, b| {
                     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                         diag.cancelled = true;
                         return false;
                     }
                     let id = out.len();
-                    let Some(artifact) = b.build(
+                    let Some(mut artifact) = b.build_owned(
                         id,
                         None,
                         stream.id,
                         ArtifactSource::SmtpAttachment,
                         name,
                         mime,
-                        &data,
+                        data,
                         max_file_bytes,
                     ) else {
                         return false;
                     };
+                    if part_trunc || stream_truncated {
+                        artifact.truncated = true;
+                    }
                     out.push(artifact);
                     b.can_push() && b.remaining > 0
                 },
             );
+            budget.release_temp(unstuff_reserved);
         }
+        budget.release_temp(split_reserved);
     }
     out
 }
@@ -2129,26 +2364,47 @@ pub fn extract_artifacts_cancellable(
         return (out, diag);
     }
     if budget.can_push() && budget.remaining > 0 {
-        out.extend(extract_ftp(
-            index,
-            max_file_bytes,
-            &mut budget,
-            cancel,
-            &mut diag,
-        ));
-    }
-    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-        diag.cancelled = true;
-        return (out, diag);
-    }
-    if budget.can_push() && budget.remaining > 0 {
-        out.extend(extract_smtp(
-            index,
-            max_file_bytes,
-            &mut budget,
-            cancel,
-            &mut diag,
-        ));
+        let needs_stream_io = index
+            .streams
+            .iter()
+            .any(|s| stream_is_ftp(index, s) || stream_is_smtp(index, s));
+        if needs_stream_io {
+            match index.open_verified_capture_file() {
+                Ok(mut file) => {
+                    let mut scratch = Vec::new();
+                    if budget.can_push() && budget.remaining > 0 {
+                        out.extend(extract_ftp(
+                            index,
+                            &mut file,
+                            &mut scratch,
+                            max_file_bytes,
+                            &mut budget,
+                            cancel,
+                            &mut diag,
+                        ));
+                    }
+                    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                        diag.cancelled = true;
+                        return (out, diag);
+                    }
+                    if budget.can_push() && budget.remaining > 0 {
+                        out.extend(extract_smtp(
+                            index,
+                            &mut file,
+                            &mut scratch,
+                            max_file_bytes,
+                            &mut budget,
+                            cancel,
+                            &mut diag,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    diag.open_error = Some(err.to_string());
+                    diag.read_errors = diag.read_errors.saturating_add(1);
+                }
+            }
+        }
     }
     for (i, artifact) in out.iter_mut().enumerate() {
         artifact.id = i;
@@ -2232,16 +2488,20 @@ pub fn carve_polyglot_children_with_budget(
         let child_idx = children.len() + 1;
         let filename = format!("{stem}_carved{child_idx}.{detected_pre}");
         let id = base_id.saturating_add(child_idx - 1);
-        let child = build_artifact(
+        let original_slice_len = raw_slice.len();
+        let mut child = build_artifact(
             id,
             Some(parent.id),
             parent.stream_id,
             ArtifactSource::CarvedPolyglot,
             filename,
             String::new(),
-            slice,
+            raw_slice,
             slice.len().max(1),
         );
+        if parent.truncated || original_slice_len > slice.len() {
+            child.truncated = true;
+        }
         let used = child.data.len();
         carved_bytes = carved_bytes.saturating_add(used);
         *global_remaining_bytes = global_remaining_bytes.saturating_sub(used);
@@ -2348,11 +2608,13 @@ pub fn try_is_inside_capture_tree(
     capture_path: &Path,
     candidate: &Path,
 ) -> Result<bool, CoreError> {
+    let cand_norm = normalize_dir_path_checked(candidate)?;
     let raw_parent = capture_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if try_is_same_or_inside_dir(raw_parent, candidate)? {
+    let raw_norm = normalize_dir_path_checked(raw_parent)?;
+    if cand_norm == raw_norm || cand_norm.starts_with(&raw_norm) {
         return Ok(true);
     }
     match std::fs::symlink_metadata(capture_path) {
@@ -2368,10 +2630,11 @@ pub fn try_is_inside_capture_tree(
                     }
                 ))
             })?;
-            if let Some(canon_parent) = canon_cap.parent().filter(|p| !p.as_os_str().is_empty())
-                && try_is_same_or_inside_dir(canon_parent, candidate)?
-            {
-                return Ok(true);
+            if let Some(canon_parent) = canon_cap.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let canon_norm = normalize_dir_path_checked(canon_parent)?;
+                if cand_norm == canon_norm || cand_norm.starts_with(&canon_norm) {
+                    return Ok(true);
+                }
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -2449,9 +2712,9 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     let link_meta = std::fs::symlink_metadata(path)?;
-    if !link_meta.file_type().is_file() || link_meta.file_type().is_symlink() {
+    if !link_meta.file_type().is_file() || crate::fs_safe::is_symlink_or_reparse(&link_meta) {
         return Err(CoreError::Malformed(format!(
-            "目标不是普通文件：{}",
+            "目标不是普通非重解析点文件：{}",
             path.display()
         )));
     }
@@ -2460,9 +2723,9 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     let file_meta = file.metadata()?;
-    if !file_meta.file_type().is_file() || file_meta.file_type().is_symlink() {
+    if !file_meta.file_type().is_file() || crate::fs_safe::is_symlink_or_reparse(&file_meta) {
         return Err(CoreError::Malformed(format!(
-            "目标打开后不是普通文件：{}",
+            "目标打开后不是普通非重解析点文件：{}",
             path.display()
         )));
     }
@@ -2473,7 +2736,7 @@ fn set_path_readonly_no_follow(path: &Path) -> Result<(), CoreError> {
 fn finalize_placed_readonly(path: &Path) -> Result<(), CoreError> {
     if let Err(err) = set_path_readonly_no_follow(path) {
         if let Ok(meta) = std::fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
+            && !crate::fs_safe::is_symlink_or_reparse(&meta)
             && meta.file_type().is_file()
         {
             remove_temp_file_best_effort(path);
@@ -2490,6 +2753,7 @@ pub fn write_quarantined_artifact(
     capture_path: &Path,
     quarantine_dir: &Path,
 ) -> Result<PathBuf, CoreError> {
+    crate::fs_safe::validate_ancestors_real_dirs(quarantine_dir, "隔离目录")?;
     if try_is_inside_capture_tree(capture_path, quarantine_dir)? {
         return Err(CoreError::Malformed(
             "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
@@ -2497,9 +2761,9 @@ pub fn write_quarantined_artifact(
     }
     match std::fs::symlink_metadata(quarantine_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
                 return Err(CoreError::Malformed(
-                    "隔离目录路径为符号链接或非目录，拒绝写入".to_string(),
+                    "隔离目录路径为符号链接、重解析点或非目录，拒绝写入".to_string(),
                 ));
             }
             check_private_dir_permissions(&meta, quarantine_dir)?;
@@ -2517,6 +2781,7 @@ pub fn write_quarantined_artifact(
         }
         Err(err) => return Err(err.into()),
     }
+    crate::fs_safe::validate_ancestors_real_dirs(quarantine_dir, "隔离目录")?;
     if try_is_inside_capture_tree(capture_path, quarantine_dir)? {
         return Err(CoreError::Malformed(
             "隔离目录不能位于原抓包文件所在目录及其子目录内".to_string(),
@@ -2547,30 +2812,11 @@ pub fn write_quarantined_artifact(
     let dest = quarantine_dir.join(format!("{sha}.bin"));
     let dest_matches = |path: &Path| -> Result<bool, CoreError> {
         use std::io::Read as _;
-        let link_meta = std::fs::symlink_metadata(path)?;
-        if !link_meta.file_type().is_file() || link_meta.file_type().is_symlink() {
-            return Err(CoreError::Malformed(format!(
-                "隔离目标不是普通文件：{}",
-                path.display()
-            )));
-        }
-        let mut file = std::fs::File::open(path)?;
+        let mut file = crate::fs_safe::open_readonly_regular_no_follow(path, None, "隔离目标文件")?;
         let file_meta = file.metadata()?;
-        if !file_meta.file_type().is_file() {
-            return Err(CoreError::Malformed(format!(
-                "隔离目标打开后不是普通文件：{}",
-                path.display()
-            )));
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt as _;
-            if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-                return Err(CoreError::Malformed(format!(
-                    "隔离目标在校验期间发生替换：{}",
-                    path.display()
-                )));
-            }
             if file_meta.nlink() != 1 {
                 return Err(CoreError::Malformed(format!(
                     "隔离目标存在硬链接（nlink={}），拒绝复用：{}",
@@ -2753,9 +2999,15 @@ pub fn write_quarantined_artifact(
 /// extension that should be treated as dangerous on export.
 pub fn is_dangerous_extension(name: &str) -> bool {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let Some((_, ext)) = base.rsplit_once('.') else {
+    let trimmed = base.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    let Some((_, ext)) = trimmed.rsplit_once('.') else {
         return false;
     };
+    let ext = ext
+        .split(':')
+        .next()
+        .unwrap_or(ext)
+        .trim_matches(|c: char| c.is_whitespace() || c == '.');
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "exe"
@@ -2824,8 +3076,35 @@ fn truncate_filename(name: &str, max_chars: usize) -> String {
     name.chars().take(max_chars).collect()
 }
 
+fn truncate_filename_bytes(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        let suffix_len = ext.len() + 1;
+        if suffix_len < max_bytes {
+            let keep = max_bytes - suffix_len;
+            let mut end = keep.min(stem.len());
+            while end > 0 && !stem.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end > 0 {
+                return format!("{}.{ext}", &stem[..end]);
+            }
+        }
+    }
+    let mut end = max_bytes.min(name.len());
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name[..end].to_string()
+}
+
 fn sanitize_filename(name: &str) -> String {
-    let mut s = String::with_capacity(name.len());
+    let mut s = String::with_capacity(name.len().min(512));
     for ch in name.chars() {
         if ch == '/'
             || ch == '\\'
@@ -2837,28 +3116,52 @@ fn sanitize_filename(name: &str) -> String {
             s.push(ch);
         }
     }
-    while s.contains("..") {
-        s = s.replace("..", "");
+    // Collapse dot runs in a single pass so `....` / `..` cannot survive and cannot trigger O(n^2).
+    let mut cleaned = String::with_capacity(s.len());
+    let mut prev_dot = false;
+    for ch in s.chars() {
+        if ch == '.' {
+            if prev_dot {
+                continue;
+            }
+            prev_dot = true;
+            cleaned.push('.');
+        } else {
+            prev_dot = false;
+            cleaned.push(ch);
+        }
     }
-    let s = s.trim().trim_end_matches(['.', ' ']).to_string();
-    let mut result = if s.is_empty() || s == "." || s == ".." {
+    // A single leading/trailing `.` may remain; strip traversal sequences that contain `..`.
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "");
+    }
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']);
+    let mut result = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "artifact.bin".to_string()
     } else {
-        s
+        trimmed.to_string()
     };
+    // Truncate by UTF-8 byte budget BEFORE reserved-device-name checks so the checked
+    // prefix cannot be extended into a Windows device file name later.
+    result = truncate_filename_bytes(&result, 200);
     let stem = result
         .split('.')
         .next()
         .unwrap_or(&result)
         .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         result.insert(0, '_');
+        if result.len() > 200 {
+            result = truncate_filename_bytes(&result, 200);
+        }
     }
-    truncate_filename(&result, 120)
+    result
 }
 
 fn split_name_for_collision(name: &str) -> (&str, &str) {
@@ -2879,20 +3182,18 @@ pub fn export_artifact(
     export_artifact_checked(artifact, dest_dir, None, preserve_name)
 }
 
-/// Library-checked variant of [`export_artifact`] that also refuses `dest_dir` inside
-/// `capture_path`'s directory tree when `capture_path` is provided.
-pub fn export_artifact_checked(
-    artifact: &ExtractedArtifact,
-    dest_dir: &Path,
-    capture_path: Option<&Path>,
-    preserve_name: bool,
-) -> Result<PathBuf, CoreError> {
+fn ensure_artifact_exportable(artifact: &ExtractedArtifact) -> Result<(), CoreError> {
     if !artifact.content_retained || (artifact.truncated && artifact.data.is_empty()) {
         return Err(CoreError::Malformed(format!(
             "工件 `{}` 因内存预算未保留正文内容（原大小 {} 字节），拒绝导出 0 字节文件",
             artifact.filename, artifact.size
         )));
     }
+    Ok(())
+}
+
+fn validate_export_dir(dest_dir: &Path, capture_path: Option<&Path>) -> Result<(), CoreError> {
+    crate::fs_safe::validate_ancestors_real_dirs(dest_dir, "导出目录")?;
     if let Some(cap) = capture_path
         && try_is_inside_capture_tree(cap, dest_dir)?
     {
@@ -2902,24 +3203,75 @@ pub fn export_artifact_checked(
     }
     match std::fs::symlink_metadata(dest_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
                 return Err(CoreError::Malformed(
-                    "导出目录为符号链接或非目录，拒绝写入".to_string(),
+                    "导出目录为符号链接、重解析点或非目录，拒绝写入".to_string(),
                 ));
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(dest_dir)?;
+            crate::fs_safe::validate_ancestors_real_dirs(dest_dir, "导出目录")?;
+            if let Some(cap) = capture_path
+                && try_is_inside_capture_tree(cap, dest_dir)?
+            {
+                return Err(CoreError::Malformed(
+                    "导出目录不能位于原抓包文件所在目录及其子目录内".to_string(),
+                ));
+            }
+            {
+                let meta = std::fs::symlink_metadata(dest_dir)?;
+                if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                    return Err(CoreError::Malformed(
+                        "导出目录为符号链接、重解析点或非目录，拒绝写入".to_string(),
+                    ));
+                }
+            }
         }
         Err(err) => return Err(err.into()),
     }
-    if let Some(cap) = capture_path
-        && try_is_inside_capture_tree(cap, dest_dir)?
-    {
-        return Err(CoreError::Malformed(
-            "导出目录不能位于原抓包文件所在目录及其子目录内".to_string(),
-        ));
+    Ok(())
+}
+
+/// Library-checked variant of [`export_artifact`] that also refuses `dest_dir` inside
+/// `capture_path`'s directory tree when `capture_path` is provided.
+pub fn export_artifact_checked(
+    artifact: &ExtractedArtifact,
+    dest_dir: &Path,
+    capture_path: Option<&Path>,
+    preserve_name: bool,
+) -> Result<PathBuf, CoreError> {
+    ensure_artifact_exportable(artifact)?;
+    validate_export_dir(dest_dir, capture_path)?;
+    export_artifact_in_validated_dir(artifact, dest_dir, preserve_name)
+}
+
+/// Batch export helper that validates `dest_dir` and the capture-tree boundary
+/// once for the whole batch, then reuses the validated directory for each artifact.
+pub fn export_artifacts_checked(
+    artifacts: &[ExtractedArtifact],
+    dest_dir: &Path,
+    capture_path: Option<&Path>,
+    preserve_name: bool,
+) -> Result<Vec<PathBuf>, CoreError> {
+    validate_export_dir(dest_dir, capture_path)?;
+    let mut exported = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        ensure_artifact_exportable(artifact)?;
+        exported.push(export_artifact_in_validated_dir(
+            artifact,
+            dest_dir,
+            preserve_name,
+        )?);
     }
+    Ok(exported)
+}
+
+fn export_artifact_in_validated_dir(
+    artifact: &ExtractedArtifact,
+    dest_dir: &Path,
+    preserve_name: bool,
+) -> Result<PathBuf, CoreError> {
     let base_name = if preserve_name {
         let raw = if artifact.filename.trim().is_empty() {
             format!("artifact_{}.bin", artifact.id)
@@ -3180,6 +3532,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+            capture_identity: None,
         }
     }
 
@@ -3440,7 +3793,9 @@ mod tests {
         let part = format!(
             "Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"exact.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64_5bytes}\r\n"
         );
-        let (_, _, data) = parse_mime_part(part.as_bytes(), 0, false, 4).expect("mime part");
+        let (_, _, data, part_trunc) =
+            parse_mime_part(part.as_bytes(), 0, false, 4).expect("mime part");
+        assert!(part_trunc);
         assert_eq!(data.len(), 4);
         assert_eq!(data, b"1234");
 

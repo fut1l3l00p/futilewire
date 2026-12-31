@@ -3,7 +3,7 @@
 //! Enforces bounded single-handle file reads, symlink/reparse-point rejection,
 //! hard message/signal limits, and exact Intel/Motorola bit extraction.
 
-use std::io::Read as _;
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -70,14 +70,66 @@ pub struct DbcDatabase {
     pub signal_count: usize,
     pub truncated: bool,
     pub warnings: Vec<String>,
+    #[serde(skip)]
+    message_index: HashMap<(u32, bool), usize>,
+    #[serde(skip)]
+    selector_index: HashMap<(u32, bool), Option<usize>>,
+    #[serde(skip)]
+    index_built: bool,
 }
 
 impl DbcDatabase {
+    fn rebuild_index(&mut self) {
+        self.message_index.clear();
+        self.selector_index.clear();
+        for (idx, msg) in self.messages.iter().enumerate() {
+            let key = (msg.id, msg.is_extended);
+            self.message_index.entry(key).or_insert(idx);
+            let selector = selector_index(msg);
+            self.selector_index.entry(key).or_insert(selector);
+        }
+        self.index_built = true;
+    }
+
     /// Find a message by CAN id and addressing mode (11-bit standard vs 29-bit extended).
     pub fn find_message(&self, can_id: u32, is_extended: bool) -> Option<&DbcMessage> {
+        let key = (can_id, is_extended);
+        if self.index_built {
+            return self
+                .message_index
+                .get(&key)
+                .and_then(|&idx| self.messages.get(idx));
+        }
         self.messages
             .iter()
             .find(|msg| msg.id == can_id && msg.is_extended == is_extended)
+    }
+
+    /// Borrowed decode of a message's signals, invoking `visit` without
+    /// allocating a `Vec` or cloning signal names/units. Returns `false` when
+    /// no such message exists.
+    pub fn decode_can_signals_with<F>(
+        &self,
+        can_id: u32,
+        is_extended: bool,
+        data: &[u8],
+        mut visit: F,
+    ) -> bool
+    where
+        F: FnMut(&DbcSignal, u64, f64),
+    {
+        let key = (can_id, is_extended);
+        let Some(msg) = self.find_message(can_id, is_extended) else {
+            return false;
+        };
+        let selector_idx = match self.selector_index.get(&key) {
+            Some(&selector) => selector,
+            None => selector_index(msg),
+        };
+        decode_message_impl(msg, selector_idx, data, |sig, raw, physical| {
+            visit(sig, raw as u64, physical);
+        });
+        true
     }
 }
 
@@ -90,478 +142,9 @@ pub struct DecodedDbcSignal {
     pub unit: String,
 }
 
-#[cfg(windows)]
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
-}
-
-#[cfg(not(windows))]
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
-
-fn validate_dbc_ancestors(path: &Path) -> Result<(), CoreError> {
-    let check_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| CoreError::Malformed(format!("无法获取当前工作目录：{e}")))?
-            .join(path)
-    };
-    for ancestor in check_path.ancestors().skip(1) {
-        if ancestor.as_os_str().is_empty() {
-            continue;
-        }
-        match std::fs::symlink_metadata(ancestor) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(CoreError::Malformed(format!(
-                        "安全拒绝：DBC 路径祖先是符号链接、重解析点或非目录：{}",
-                        ancestor.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(CoreError::Io(err)),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100000;
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NONBLOCK: i32 = 0o4000;
-#[cfg(all(
-    unix,
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "riscv64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NOCTTY: i32 = 0o400;
-#[cfg(all(unix, target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, target_os = "macos"))]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(all(unix, target_os = "macos"))]
-const O_NOCTTY: i32 = 0x20000;
-#[cfg(all(
-    unix,
-    any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(
-    unix,
-    any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
-))]
-const O_NONBLOCK: i32 = 0x0004;
-#[cfg(all(
-    unix,
-    any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd")
-))]
-const O_NOCTTY: i32 = 0x8000;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))
-))]
-const O_NOFOLLOW: i32 = 0;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))
-))]
-const O_NONBLOCK: i32 = 0;
-#[cfg(all(
-    unix,
-    not(any(
-        all(
-            any(target_os = "linux", target_os = "android"),
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "aarch64",
-                target_arch = "arm",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))
-))]
-const O_NOCTTY: i32 = 0;
-
-#[cfg(windows)]
-mod win_file_id {
-    use std::ffi::c_void;
-    use std::fs::File;
-    use std::os::windows::ffi::OsStrExt as _;
-    use std::os::windows::io::AsRawHandle as _;
-    use std::path::Path;
-
-    use crate::error::CoreError;
-
-    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-    const OPEN_EXISTING: u32 = 3;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct FileTime {
-        low: u32,
-        high: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct ByHandleFileInformation {
-        file_attributes: u32,
-        creation_time: FileTime,
-        last_access_time: FileTime,
-        last_write_time: FileTime,
-        volume_serial_number: u32,
-        file_size_high: u32,
-        file_size_low: u32,
-        number_of_links: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateFileW(
-            file_name: *const u16,
-            desired_access: u32,
-            share_mode: u32,
-            security_attributes: *mut c_void,
-            creation_disposition: u32,
-            flags_and_attributes: u32,
-            template_file: *mut c_void,
-        ) -> *mut c_void;
-        fn GetFileInformationByHandle(file: *mut c_void, info: *mut ByHandleFileInformation)
-        -> i32;
-        fn CloseHandle(object: *mut c_void) -> i32;
-    }
-
-    struct RawHandleGuard(*mut c_void);
-
-    impl Drop for RawHandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 as isize != INVALID_HANDLE_VALUE {
-                // SAFETY: `self.0` is an owned valid handle opened by `CreateFileW`.
-                unsafe {
-                    let _ = CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct WinFileId {
-        volume_serial_number: u32,
-        file_index_high: u32,
-        file_index_low: u32,
-        attributes: u32,
-    }
-
-    impl WinFileId {
-        pub(super) fn identity_tuple(self) -> (u32, u32, u32) {
-            (
-                self.volume_serial_number,
-                self.file_index_high,
-                self.file_index_low,
-            )
-        }
-
-        pub(super) fn is_regular_non_reparse(self) -> bool {
-            (self.attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0
-        }
-    }
-
-    fn to_wide_null(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn id_from_info(info: ByHandleFileInformation) -> WinFileId {
-        WinFileId {
-            volume_serial_number: info.volume_serial_number,
-            file_index_high: info.file_index_high,
-            file_index_low: info.file_index_low,
-            attributes: info.file_attributes,
-        }
-    }
-
-    pub(super) fn id_from_handle(file: &File) -> Result<WinFileId, CoreError> {
-        let raw = file.as_raw_handle();
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: `raw` is a valid open File handle and `info` is initialized.
-        let ok = unsafe { GetFileInformationByHandle(raw, &mut info) };
-        if ok == 0 {
-            return Err(CoreError::Malformed(format!(
-                "无法读取 DBC 文件 Windows 句柄标识：{}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(id_from_info(info))
-    }
-
-    pub(super) fn id_from_path_no_reparse(path: &Path) -> Result<WinFileId, CoreError> {
-        let wide = to_wide_null(path);
-        // SAFETY: `wide` is NUL-terminated UTF-16; open without following reparse points.
-        let h = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                std::ptr::null_mut(),
-                OPEN_EXISTING,
-                FILE_FLAG_OPEN_REPARSE_POINT,
-                std::ptr::null_mut(),
-            )
-        };
-        if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
-            return Err(CoreError::Malformed(format!(
-                "无法查询 DBC 文件句柄标识 {}：{}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        let _guard = RawHandleGuard(h);
-        let mut info = ByHandleFileInformation::default();
-        // SAFETY: `h` is a valid handle owned by `_guard`.
-        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
-        if ok == 0 {
-            return Err(CoreError::Malformed(format!(
-                "无法读取 DBC 文件标识 {}：{}",
-                path.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
-        Ok(id_from_info(info))
-    }
-}
-
-fn validate_dbc_post_open(
-    path: &Path,
-    file: &std::fs::File,
-    open_meta: &std::fs::Metadata,
-) -> Result<(), CoreError> {
-    let _ = (file, open_meta);
-    validate_dbc_ancestors(path)?;
-    let canonical = std::fs::canonicalize(path).map_err(|e| {
-        CoreError::Malformed(format!("无法规范化 DBC 路径 {}：{e}", path.display()))
-    })?;
-    validate_dbc_ancestors(&canonical)?;
-    let canonical_meta = std::fs::symlink_metadata(&canonical)?;
-    if is_symlink_or_reparse(&canonical_meta) || !canonical_meta.file_type().is_file() {
-        return Err(CoreError::Malformed(format!(
-            "安全拒绝：规范化后的 DBC 文件不是普通非符号链接文件：{}",
-            canonical.display()
-        )));
-    }
-    if canonical_meta.len() > MAX_DBC_FILE_BYTES as u64 {
-        return Err(CoreError::Malformed(format!(
-            "DBC 文件超过大小上限 {MAX_DBC_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if open_meta.dev() != canonical_meta.dev() || open_meta.ino() != canonical_meta.ino() {
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：DBC 文件规范化路径与已打开句柄身份不一致：{}",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(windows)]
-    {
-        let open_id = win_file_id::id_from_handle(file)?;
-        let canonical_id = win_file_id::id_from_path_no_reparse(&canonical)?;
-        if !open_id.is_regular_non_reparse()
-            || !canonical_id.is_regular_non_reparse()
-            || open_id.identity_tuple() != canonical_id.identity_tuple()
-        {
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：DBC 文件规范化路径与已打开句柄身份不一致：{}",
-                path.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
 /// Safely load and parse a `.dbc` file (read-only, single handle, bounded to 4 MiB).
 pub fn load_dbc_file(path: &Path) -> Result<DbcDatabase, CoreError> {
-    validate_dbc_ancestors(path)?;
-    let link_meta = std::fs::symlink_metadata(path)?;
-    if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-        return Err(CoreError::Malformed(format!(
-            "安全拒绝：DBC 文件必须是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    if link_meta.len() > MAX_DBC_FILE_BYTES as u64 {
-        return Err(CoreError::Malformed(format!(
-            "DBC 文件超过大小上限 {MAX_DBC_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    let pre_id = win_file_id::id_from_path_no_reparse(path)?;
-
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT.
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path)?;
-    let open_meta = file.metadata()?;
-    if is_symlink_or_reparse(&open_meta) || !open_meta.file_type().is_file() {
-        return Err(CoreError::Malformed(format!(
-            "安全拒绝：DBC 文件打开后不是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if open_meta.dev() != link_meta.dev() || open_meta.ino() != link_meta.ino() {
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：DBC 文件在读前校验后发生替换：{}",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(windows)]
-    {
-        let open_id = win_file_id::id_from_handle(&file)?;
-        if !pre_id.is_regular_non_reparse()
-            || !open_id.is_regular_non_reparse()
-            || pre_id.identity_tuple() != open_id.identity_tuple()
-        {
-            return Err(CoreError::Malformed(format!(
-                "安全拒绝：DBC 文件校验失败或发生替换：{}",
-                path.display()
-            )));
-        }
-    }
-    validate_dbc_post_open(path, &file, &open_meta)?;
-
-    let mut buf = Vec::new();
-    file.take(MAX_DBC_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_DBC_FILE_BYTES {
-        return Err(CoreError::Malformed(format!(
-            "DBC 文件超过读取上限 {MAX_DBC_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
+    let buf = crate::fs_safe::read_bounded_regular_file(path, MAX_DBC_FILE_BYTES, "DBC")?;
     let (text, had_invalid_utf8) = match std::str::from_utf8(&buf) {
         Ok(s) => (std::borrow::Cow::Borrowed(s), false),
         Err(_) => (String::from_utf8_lossy(&buf), true),
@@ -785,9 +368,11 @@ pub fn parse_dbc_str(input: &str) -> Result<DbcDatabase, CoreError> {
                 continue;
             };
             if name == "VECTOR__INDEPENDENT_SIG_MSG" || raw_id == 0xC000_0000 {
+                current = None;
                 continue;
             }
             let Some((id, is_extended)) = decode_dbc_message_id(raw_id) else {
+                current = None;
                 push_warning(
                     &mut db.warnings,
                     format!("第 {} 行：跳过无效报文 ID {raw_id}", line_no + 1),
@@ -795,6 +380,7 @@ pub fn parse_dbc_str(input: &str) -> Result<DbcDatabase, CoreError> {
                 continue;
             };
             if db.messages.len() >= MAX_DBC_MESSAGES {
+                current = None;
                 db.truncated = true;
                 continue;
             }
@@ -848,6 +434,7 @@ pub fn parse_dbc_str(input: &str) -> Result<DbcDatabase, CoreError> {
     }
     db.message_count = db.messages.len();
     db.signal_count = total_signals;
+    db.rebuild_index();
     Ok(db)
 }
 
@@ -865,34 +452,47 @@ pub fn extract_signal_raw(
     if bit_len == 0 || bit_len > 64 {
         return None;
     }
-    let mut raw = 0u64;
-    match byte_order {
+    let bit_len_usize = bit_len as usize;
+    let mask: u128 = if bit_len == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << bit_len) - 1
+    };
+    let raw = match byte_order {
         DbcByteOrder::Intel => {
-            for i in 0..bit_len as usize {
-                let pos = usize::from(start_bit) + i;
-                let byte_idx = pos / 8;
-                let bit_idx = pos % 8;
-                let byte = *data.get(byte_idx)?;
-                let bit = (byte >> bit_idx) & 1;
-                raw |= u64::from(bit) << i;
+            // Little-endian bit numbering: bit `i` lives at `start_bit + i`.
+            let start = usize::from(start_bit);
+            let start_byte = start / 8;
+            let bit_off = start % 8;
+            let total_bits = bit_off.checked_add(bit_len_usize)?;
+            let byte_span = total_bits.div_ceil(8);
+            let end_byte = start_byte.checked_add(byte_span)?;
+            let bytes = data.get(start_byte..end_byte)?;
+            let mut acc = 0u128;
+            for (i, &byte) in bytes.iter().enumerate() {
+                acc |= u128::from(byte) << (i * 8);
             }
+            ((acc >> bit_off) & mask) as u64
         }
         DbcByteOrder::Motorola => {
-            let mut byte_idx = usize::from(start_bit / 8);
-            let mut bit_idx = (start_bit % 8) as u8;
-            for _ in 0..bit_len {
-                let byte = *data.get(byte_idx)?;
-                let bit = (byte >> bit_idx) & 1;
-                raw = (raw << 1) | u64::from(bit);
-                if bit_idx == 0 {
-                    byte_idx += 1;
-                    bit_idx = 7;
-                } else {
-                    bit_idx -= 1;
-                }
+            // Motorola traversal starts at `start_bit % 8` and walks down to bit 0,
+            // then resumes at bit 7 of the next byte. That is a contiguous slice of
+            // the MSB-first bitstream of the affected bytes.
+            let start_byte = usize::from(start_bit / 8);
+            let start_bit_in_byte = usize::from(start_bit % 8);
+            let bits_before = 7 - start_bit_in_byte;
+            let total_bits = bits_before.checked_add(bit_len_usize)?;
+            let byte_span = total_bits.div_ceil(8);
+            let end_byte = start_byte.checked_add(byte_span)?;
+            let bytes = data.get(start_byte..end_byte)?;
+            let mut acc = 0u128;
+            for &byte in bytes {
+                acc = (acc << 8) | u128::from(byte);
             }
+            let trailing_bits = byte_span * 8 - total_bits;
+            ((acc >> trailing_bits) & mask) as u64
         }
-    }
+    };
     if is_signed {
         if bit_len == 64 {
             Some(i128::from(raw as i64))
@@ -909,17 +509,21 @@ pub fn extract_signal_raw(
     }
 }
 
-/// Decode all applicable signals (including multiplexor filtering) for a message payload.
-pub fn decode_can_signals(msg: &DbcMessage, data: &[u8]) -> Vec<DecodedDbcSignal> {
-    let selector_raw = msg
-        .signals
+fn selector_index(msg: &DbcMessage) -> Option<usize> {
+    msg.signals
         .iter()
-        .find(|sig| matches!(sig.multiplexer, Some(DbcMux::Selector)))
+        .position(|sig| matches!(sig.multiplexer, Some(DbcMux::Selector)))
+}
+
+fn decode_message_impl<F>(msg: &DbcMessage, selector_idx: Option<usize>, data: &[u8], mut visit: F)
+where
+    F: FnMut(&DbcSignal, i128, f64),
+{
+    let selector_raw = selector_idx
+        .and_then(|idx| msg.signals.get(idx))
         .and_then(|sig| {
             extract_signal_raw(data, sig.start_bit, sig.bit_len, sig.byte_order, false)
         });
-
-    let mut out = Vec::new();
     for sig in &msg.signals {
         match &sig.multiplexer {
             None | Some(DbcMux::Selector) => {}
@@ -945,13 +549,42 @@ pub fn decode_can_signals(msg: &DbcMessage, data: &[u8]) -> Vec<DecodedDbcSignal
         if !physical_value.is_finite() {
             continue;
         }
+        visit(sig, raw_value, physical_value);
+    }
+}
+
+/// Shared decode path for list/named-free entry points: resolves the
+/// multiplexor selector exactly once per frame, then delegates to
+/// [`decode_message_impl`].
+fn decode_message_scanned<F>(msg: &DbcMessage, data: &[u8], visit: F)
+where
+    F: FnMut(&DbcSignal, i128, f64),
+{
+    decode_message_impl(msg, selector_index(msg), data, visit);
+}
+
+/// Borrowed, allocation-free decode of all applicable signals (including
+/// multiplexor filtering) for a message payload.
+pub fn decode_can_signals_with<F>(msg: &DbcMessage, data: &[u8], mut visit: F)
+where
+    F: FnMut(&DbcSignal, u64, f64),
+{
+    decode_message_scanned(msg, data, |sig, raw, physical| {
+        visit(sig, raw as u64, physical);
+    });
+}
+
+/// Decode all applicable signals (including multiplexor filtering) for a message payload.
+pub fn decode_can_signals(msg: &DbcMessage, data: &[u8]) -> Vec<DecodedDbcSignal> {
+    let mut out = Vec::new();
+    decode_message_scanned(msg, data, |sig, raw_value, physical_value| {
         out.push(DecodedDbcSignal {
             signal_name: sig.name.clone(),
             raw_value,
             physical_value,
             unit: sig.unit.clone(),
         });
-    }
+    });
     out
 }
 

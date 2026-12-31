@@ -10,11 +10,11 @@
 //!   explicit `truncated` reporting.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 
 use crate::dns_deep::DnsDeepReport;
@@ -38,6 +38,8 @@ pub const MAX_SIGMA_RULES: usize = 512;
 pub const MAX_EVE_EVENTS: usize = 10_000;
 /// Maximum cross-correlation matches emitted in one [`IocMatchReport`].
 pub const MAX_IOC_MATCHES: usize = 1_000;
+/// Maximum dedup keys retained in [`MatchCollector`] (`MAX_IOC_MATCHES * 4`).
+pub const MAX_IOC_DEDUP_KEYS: usize = MAX_IOC_MATCHES * 4;
 /// Maximum number of rule files accepted in one batch load.
 pub const MAX_IOC_RULE_FILES: usize = 32;
 /// Maximum stored byte length for any single parsed field string.
@@ -305,6 +307,8 @@ pub struct IocMatchReport {
     pub matches: Vec<IocMatch>,
     pub total_matches: usize,
     pub truncated: bool,
+    #[serde(default)]
+    pub cancelled: bool,
     pub matched_endpoints: Vec<String>,
     pub matched_artifact_sha256s: Vec<String>,
     pub warnings: Vec<String>,
@@ -315,86 +319,18 @@ pub struct IocMatchReport {
 // ---------------------------------------------------------------------------
 
 fn read_bounded_rule_file(path: &Path) -> Result<String, CoreError> {
-    let link_meta = std::fs::symlink_metadata(path).map_err(|_| {
-        CoreError::InvalidArgument(format!("无法访问规则/IOC 文件：{}", path.display()))
-    })?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(CoreError::InvalidArgument(format!(
-            "规则/IOC 文件必须是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        if (link_meta.file_attributes() & 0x0400) != 0 {
-            return Err(CoreError::InvalidArgument(format!(
-                "规则/IOC 文件是重解析点/符号链接，已拒绝：{}",
-                path.display()
-            )));
-        }
-    }
-    if link_meta.len() > MAX_IOC_FILE_BYTES as u64 {
-        return Err(CoreError::InvalidArgument(format!(
-            "规则/IOC 文件超过大小上限 {MAX_IOC_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path).map_err(|_| {
-        CoreError::InvalidArgument(format!("无法打开规则/IOC 文件：{}", path.display()))
-    })?;
-    let file_meta = file.metadata().map_err(|_| {
-        CoreError::InvalidArgument(format!("无法读取规则/IOC 文件元数据：{}", path.display()))
-    })?;
-    if !file_meta.file_type().is_file() || file_meta.file_type().is_symlink() {
-        return Err(CoreError::InvalidArgument(format!(
-            "规则/IOC 文件打开后不是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        // FILE_ATTRIBUTE_REPARSE_POINT
-        if (file_meta.file_attributes() & 0x0400) != 0 {
-            return Err(CoreError::InvalidArgument(format!(
-                "规则/IOC 文件是重解析点/符号链接，已拒绝：{}",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-            return Err(CoreError::InvalidArgument(format!(
-                "规则/IOC 文件在读取期间发生替换：{}",
-                path.display()
-            )));
-        }
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_IOC_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| {
-            CoreError::InvalidArgument(format!("读取规则/IOC 文件失败：{}", path.display()))
+    let display_path = sanitize_terminal_inline(&path.display().to_string());
+    let buf = crate::fs_safe::read_bounded_regular_file(path, MAX_IOC_FILE_BYTES, "规则/IOC 文件")
+        .map_err(|e| match e {
+            CoreError::Malformed(msg) => CoreError::InvalidArgument(sanitize_terminal_inline(&msg)),
+            CoreError::Io(io_err) => CoreError::InvalidArgument(format!(
+                "无法读取规则/IOC 文件 {display_path}：{}",
+                sanitize_terminal_inline(&io_err.to_string())
+            )),
+            other => other,
         })?;
-    if buf.len() > MAX_IOC_FILE_BYTES {
-        return Err(CoreError::InvalidArgument(format!(
-            "规则/IOC 文件超出读取上限 {MAX_IOC_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
     let text = std::str::from_utf8(&buf).map_err(|_| {
-        CoreError::InvalidArgument(format!("规则/IOC 文件不是有效 UTF-8：{}", path.display()))
+        CoreError::InvalidArgument(format!("规则/IOC 文件不是有效 UTF-8：{display_path}"))
     })?;
     Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
 }
@@ -600,19 +536,18 @@ impl IpPattern {
             }
         }
     }
-}
 
-fn domain_eq_or_sub(pattern: &str, candidate: &str) -> bool {
-    let Some(p) = normalize_domain_name(pattern) else {
-        return false;
-    };
-    let Some(c) = normalize_domain_name(candidate) else {
-        return false;
-    };
-    if let Some(suffix) = p.strip_prefix('.') {
-        !suffix.is_empty() && (c == suffix || c.ends_with(&format!(".{suffix}")))
-    } else {
-        c == p || c.ends_with(&format!(".{p}"))
+    /// Return the canonical exact address when this pattern has no wildcard bits.
+    fn exact_ip(self) -> Option<IpAddr> {
+        match self {
+            Self::V4 { network, mask } if mask == u32::MAX => {
+                Some(IpAddr::V4(Ipv4Addr::from(network)))
+            }
+            Self::V6 { network, mask, .. } if mask == u128::MAX => {
+                Some(IpAddr::V6(Ipv6Addr::from(network)).to_canonical())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -623,36 +558,100 @@ fn canonical_ip_string(raw: &str) -> Option<String> {
         .map(|ip| ip.to_canonical().to_string())
 }
 
+fn stream_summary_by_id(
+    index: &CaptureIndex,
+    stream_id: u32,
+) -> Option<&crate::model::StreamSummary> {
+    index
+        .streams
+        .get(stream_id as usize)
+        .filter(|s| s.id == stream_id)
+}
+
+#[derive(Default)]
+struct CompiledDomainIndex {
+    by_name: HashMap<String, Vec<usize>>,
+}
+
+impl CompiledDomainIndex {
+    fn insert(&mut self, idx: usize, domain: &str) {
+        let Some(nd) = normalize_domain_name(domain) else {
+            return;
+        };
+        let base = nd.strip_prefix('.').unwrap_or(&nd);
+        if base.is_empty() {
+            return;
+        }
+        self.by_name.entry(base.to_string()).or_default().push(idx);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
+    /// Match a candidate that has already been normalized via [`normalize_domain_name`].
+    fn match_normalized(&self, c: &str) -> Vec<usize> {
+        if c.is_empty() {
+            return Vec::new();
+        }
+        let mut hits: Vec<usize> = Vec::new();
+        if let Some(v) = self.by_name.get(c) {
+            hits.extend_from_slice(v);
+        }
+        for (pos, _) in c.match_indices('.') {
+            if let Some(v) = self.by_name.get(&c[pos + 1..]) {
+                hits.extend_from_slice(v);
+            }
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
+    /// Match a candidate domain (normalized internally via [`normalize_domain_name`]).
+    fn match_indices(&self, domain: &str) -> Vec<usize> {
+        let Some(norm) = normalize_domain_name(domain) else {
+            return Vec::new();
+        };
+        self.match_normalized(&norm)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Format auto-detection & parsers
 // ---------------------------------------------------------------------------
 
-fn detect_format(text: &str, source_name: &str) -> IocFormat {
+/// Detect input format while returning an already-parsed JSON value for inputs
+/// that start with `{`, so detection never performs a second full parse.
+fn detect_format_with_json(
+    text: &str,
+    source_name: &str,
+) -> (IocFormat, Option<serde_json::Value>) {
     let lower_name = source_name.to_ascii_lowercase();
     let trimmed = text.trim_start();
     if lower_name.ends_with(".yaml") || lower_name.ends_with(".yml") {
-        return IocFormat::SigmaYaml;
+        return (IocFormat::SigmaYaml, None);
     }
     if lower_name.ends_with(".csv") {
-        return IocFormat::Csv;
+        return (IocFormat::Csv, None);
     }
     if trimmed.starts_with('[') {
-        return IocFormat::Json;
+        return (IocFormat::Json, None);
     }
     if trimmed.starts_with('{') {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
             if let Some(obj) = val.as_object() {
                 if obj.contains_key("detection") && obj.contains_key("title") {
-                    return IocFormat::SigmaJson;
+                    return (IocFormat::SigmaJson, Some(val));
                 }
                 if obj.contains_key("iocs")
                     || obj.contains_key("items")
                     || obj.contains_key("events")
                 {
-                    return IocFormat::Json;
+                    return (IocFormat::Json, Some(val));
                 }
                 if obj.contains_key("event_type") {
-                    return IocFormat::SuricataEve;
+                    return (IocFormat::SuricataEve, Some(val));
                 }
                 if obj.contains_key("ip")
                     || obj.contains_key("domain")
@@ -660,13 +659,13 @@ fn detect_format(text: &str, source_name: &str) -> IocFormat {
                     || obj.contains_key("ja3")
                     || obj.contains_key("url")
                 {
-                    return IocFormat::Json;
+                    return (IocFormat::Json, Some(val));
                 }
             }
-            return IocFormat::Json;
+            return (IocFormat::Json, Some(val));
         }
         // Multiple JSON objects separated by newlines -> Suricata EVE JSONL.
-        return IocFormat::SuricataEve;
+        return (IocFormat::SuricataEve, None);
     }
     // Check for YAML Sigma indicators, skipping document markers (`---`).
     let first_non_comment = trimmed
@@ -677,23 +676,32 @@ fn detect_format(text: &str, source_name: &str) -> IocFormat {
     if (first_non_comment.starts_with("title:") || first_non_comment.starts_with("id:"))
         && text.contains("\ndetection:")
     {
-        return IocFormat::SigmaYaml;
+        return (IocFormat::SigmaYaml, None);
     }
     if first_non_comment.starts_with('{') {
-        return IocFormat::SuricataEve;
+        return (IocFormat::SuricataEve, None);
     }
-    IocFormat::Csv
+    (IocFormat::Csv, None)
 }
 
 /// Parse an offline IOC / Suricata EVE / Sigma-like rule document from UTF-8 text.
 pub fn parse_ioc_str(text: &str, source_name: &str) -> Result<IocRuleSet, CoreError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let fmt = detect_format(text, source_name);
+    let (fmt, pre_parsed_json) = detect_format_with_json(text, source_name);
     let mut rs = match fmt {
         IocFormat::Csv => parse_csv_iocs(text)?,
-        IocFormat::Json => parse_json_iocs(text)?,
-        IocFormat::SuricataEve => parse_suricata_eve_jsonl(text)?,
-        IocFormat::SigmaJson => parse_sigma_json(text)?,
+        IocFormat::Json => match pre_parsed_json {
+            Some(val) => parse_json_iocs_value(val)?,
+            None => parse_json_iocs(text)?,
+        },
+        IocFormat::SuricataEve => match pre_parsed_json {
+            Some(val) => parse_suricata_eve_value(val),
+            None => parse_suricata_eve_jsonl(text)?,
+        },
+        IocFormat::SigmaJson => match pre_parsed_json {
+            Some(val) => parse_sigma_json_value(val)?,
+            None => parse_sigma_json(text)?,
+        },
         IocFormat::SigmaYaml => parse_sigma_yaml(text)?,
     };
     rs.loaded_files.push(sanitize_terminal_inline(source_name));
@@ -704,84 +712,33 @@ pub fn parse_ioc_str(text: &str, source_name: &str) -> Result<IocRuleSet, CoreEr
     Ok(rs)
 }
 
-/// RFC 4180 quote-aware CSV parser (handles CRLF, BOM, embedded quotes, `#` comment lines).
-/// Returns `(records, truncated)`.
-fn parse_csv_records(text: &str) -> (Vec<Vec<String>>, bool) {
-    let mut records = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    let n = bytes.len();
+/// Streaming RFC 4180 quote-aware CSV record reader (handles CRLF, BOM, embedded
+/// quotes, `#` comment lines) without materializing the whole `Vec<Vec<String>>`.
+struct CsvRecordReader<'a> {
+    text: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    records_seen: usize,
+    truncated: bool,
+}
 
-    while i < n && records.len() < MAX_INPUT_LINES {
-        // Skip empty lines and `#` comments at record start.
-        if bytes[i] == b'\r' || bytes[i] == b'\n' {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            while i < n && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        let mut fields = Vec::new();
-        loop {
-            if i < n && bytes[i] == b'"' {
-                i += 1; // opening quote
-                let start = i;
-                let mut field = String::new();
-                let mut chunk_start = start;
-                while i < n {
-                    if bytes[i] == b'"' {
-                        field.push_str(&text[chunk_start..i]);
-                        if i + 1 < n && bytes[i + 1] == b'"' {
-                            field.push('"');
-                            i += 2;
-                            chunk_start = i;
-                        } else {
-                            i += 1; // closing quote
-                            chunk_start = i;
-                            break;
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-                if chunk_start < i {
-                    field.push_str(&text[chunk_start..i]);
-                }
-                // Consume/skip any trailing garbage after closing quote until delimiter/newline/EOF.
-                while i < n && bytes[i] != b',' && bytes[i] != b'\r' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                fields.push(clip_str(&field));
-            } else {
-                let start = i;
-                while i < n && bytes[i] != b',' && bytes[i] != b'\r' && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                fields.push(clip_str(&text[start..i]));
-            }
-            if i < n && bytes[i] == b',' {
-                i += 1;
-                continue;
-            }
-            if i < n && bytes[i] == b'\r' {
-                i += 1;
-            }
-            if i < n && bytes[i] == b'\n' {
-                i += 1;
-            }
-            break;
-        }
-        if fields.iter().any(|f| !f.is_empty()) {
-            records.push(fields);
+impl<'a> CsvRecordReader<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos: 0,
+            records_seen: 0,
+            truncated: false,
         }
     }
-    let mut truncated = false;
-    if records.len() >= MAX_INPUT_LINES {
+
+    fn mark_truncated_if_more_content(&mut self) {
+        let bytes = self.bytes;
+        let n = bytes.len();
+        let mut i = self.pos;
         while i < n {
-            if bytes[i] == b'\r' || bytes[i] == b'\n' || bytes[i] == b' ' || bytes[i] == b'\t' {
+            if matches!(bytes[i], b'\r' | b'\n' | b' ' | b'\t') {
                 i += 1;
                 continue;
             }
@@ -791,25 +748,112 @@ fn parse_csv_records(text: &str) -> (Vec<Vec<String>>, bool) {
                 }
                 continue;
             }
-            truncated = true;
+            self.truncated = true;
             break;
         }
+        self.pos = n;
     }
-    (records, truncated)
+
+    fn next_record(&mut self) -> Option<Vec<String>> {
+        loop {
+            if self.records_seen >= MAX_INPUT_LINES {
+                self.mark_truncated_if_more_content();
+                return None;
+            }
+            let n = self.bytes.len();
+            // Skip empty lines and `#` comments at record start.
+            loop {
+                while self.pos < n && matches!(self.bytes[self.pos], b'\r' | b'\n') {
+                    self.pos += 1;
+                }
+                if self.pos >= n {
+                    return None;
+                }
+                if self.bytes[self.pos] == b'#' {
+                    while self.pos < n && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+            let mut fields = Vec::new();
+            loop {
+                if self.pos < n && self.bytes[self.pos] == b'"' {
+                    self.pos += 1; // opening quote
+                    let start = self.pos;
+                    let mut field = String::new();
+                    let mut chunk_start = start;
+                    while self.pos < n {
+                        if self.bytes[self.pos] == b'"' {
+                            field.push_str(&self.text[chunk_start..self.pos]);
+                            if self.pos + 1 < n && self.bytes[self.pos + 1] == b'"' {
+                                field.push('"');
+                                self.pos += 2;
+                                chunk_start = self.pos;
+                            } else {
+                                self.pos += 1; // closing quote
+                                chunk_start = self.pos;
+                                break;
+                            }
+                        } else {
+                            self.pos += 1;
+                        }
+                    }
+                    if chunk_start < self.pos {
+                        field.push_str(&self.text[chunk_start..self.pos]);
+                    }
+                    // Consume/skip trailing garbage after closing quote until delimiter/newline/EOF.
+                    while self.pos < n
+                        && self.bytes[self.pos] != b','
+                        && self.bytes[self.pos] != b'\r'
+                        && self.bytes[self.pos] != b'\n'
+                    {
+                        self.pos += 1;
+                    }
+                    fields.push(clip_str(&field));
+                } else {
+                    let start = self.pos;
+                    while self.pos < n
+                        && self.bytes[self.pos] != b','
+                        && self.bytes[self.pos] != b'\r'
+                        && self.bytes[self.pos] != b'\n'
+                    {
+                        self.pos += 1;
+                    }
+                    fields.push(clip_str(&self.text[start..self.pos]));
+                }
+                if self.pos < n && self.bytes[self.pos] == b',' {
+                    self.pos += 1;
+                    continue;
+                }
+                if self.pos < n && self.bytes[self.pos] == b'\r' {
+                    self.pos += 1;
+                }
+                if self.pos < n && self.bytes[self.pos] == b'\n' {
+                    self.pos += 1;
+                }
+                break;
+            }
+            if fields.iter().any(|f| !f.is_empty()) {
+                self.records_seen += 1;
+                return Some(fields);
+            }
+        }
+    }
 }
 
 fn parse_csv_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
     let mut rs = IocRuleSet::default();
-    let (records, lines_truncated) = parse_csv_records(text);
-    if lines_truncated {
-        rs.truncated = true;
-        rs.warnings
-            .push(format!("CSV 行数超过上限 {MAX_INPUT_LINES}，已截断"));
-    }
-    if records.is_empty() {
+    let mut reader = CsvRecordReader::new(text);
+    let Some(header) = reader.next_record() else {
+        if reader.truncated {
+            rs.truncated = true;
+            rs.warnings
+                .push(format!("CSV 行数超过上限 {MAX_INPUT_LINES}，已截断"));
+        }
         return Ok(rs);
-    }
-    let header = &records[0];
+    };
     let col_names: Vec<String> = header
         .iter()
         .map(|h| h.trim().to_ascii_lowercase())
@@ -818,19 +862,28 @@ fn parse_csv_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
         "ip", "domain", "sha256", "ja3", "url", "process", "pid", "ts", "source", "label",
         "severity",
     ];
+    let matchable = ["ip", "domain", "sha256", "ja3", "url"];
     if !col_names.iter().any(|c| known.contains(&c.as_str())) {
         return Err(CoreError::InvalidArgument(
             "CSV 缺少可识别的 IOC 表头列（至少包含 ip/domain/sha256/ja3/url 之一）".to_string(),
         ));
     }
+    if !col_names.iter().any(|c| matchable.contains(&c.as_str())) {
+        return Err(CoreError::InvalidArgument(
+            "CSV 表头仅包含元数据列，缺少可匹配 IOC 列（至少包含 ip/domain/sha256/ja3/url 之一）"
+                .to_string(),
+        ));
+    }
 
-    for (row_idx, row) in records.iter().skip(1).enumerate() {
+    let mut row_idx = 0usize;
+    while let Some(row) = reader.next_record() {
         if rs.entries.len() >= MAX_IOC_ENTRIES {
             rs.truncated = true;
             rs.warnings
                 .push(format!("CSV IOC 达到上限 {MAX_IOC_ENTRIES}，已截断"));
             break;
         }
+        let row_no = row_idx + 2;
         let mut entry = IocEntry::default();
         for (idx, col) in col_names.iter().enumerate() {
             let Some(val) = row.get(idx) else {
@@ -846,8 +899,7 @@ fn parse_csv_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
                             entry.ip = Some(ip);
                         } else if rs.warnings.len() < 16 {
                             rs.warnings.push(format!(
-                                "CSV 第 {} 行跳过无效 IP/CIDR：`{}`",
-                                row_idx + 2,
+                                "CSV 第 {row_no} 行跳过无效 IP/CIDR：`{}`",
                                 sanitize_terminal_inline(&ip)
                             ));
                         }
@@ -869,6 +921,12 @@ fn parse_csv_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
         if has_matchable_ioc(&entry) {
             rs.entries.push(entry);
         }
+        row_idx += 1;
+    }
+    if reader.truncated {
+        rs.truncated = true;
+        rs.warnings
+            .push(format!("CSV 行数超过上限 {MAX_INPUT_LINES}，已截断"));
     }
     Ok(rs)
 }
@@ -938,8 +996,16 @@ fn parse_ioc_json_object(
 }
 
 fn parse_json_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
-    let val: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| CoreError::InvalidArgument(format!("IOC JSON 解析失败：{e}")))?;
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        CoreError::InvalidArgument(format!(
+            "IOC JSON 解析失败：{}",
+            sanitize_terminal_inline(&e.to_string())
+        ))
+    })?;
+    parse_json_iocs_value(val)
+}
+
+fn parse_json_iocs_value(val: serde_json::Value) -> Result<IocRuleSet, CoreError> {
     let mut rs = IocRuleSet::default();
     let arr_opt = match &val {
         serde_json::Value::Array(arr) => Some(arr.as_slice()),
@@ -981,6 +1047,85 @@ fn parse_json_iocs(text: &str) -> Result<IocRuleSet, CoreError> {
     Ok(rs)
 }
 
+fn parse_eve_alert_from_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<EveAlertEntry> {
+    let ev_type = obj.get("event_type").and_then(|v| v.as_str()).unwrap_or("");
+    if ev_type != "alert" {
+        return None;
+    }
+    let alert_obj = obj.get("alert").and_then(|v| v.as_object());
+    let signature = alert_obj
+        .and_then(|a| a.get("signature"))
+        .and_then(|v| v.as_str())
+        .map(|s| sanitize_terminal_inline(&clip_str(s)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Suricata Alert".to_string());
+    let severity = parse_eve_severity(
+        alert_obj
+            .and_then(|a| a.get("severity"))
+            .and_then(|v| v.as_u64()),
+    );
+    let src_ip = obj
+        .get("src_ip")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_ip_string);
+    let dest_ip = obj
+        .get("dest_ip")
+        .and_then(|v| v.as_str())
+        .and_then(canonical_ip_string);
+    let dest_port = obj
+        .get("dest_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok());
+    let timestamp = obj.get("timestamp").and_then(json_val_to_string);
+    let hostname = obj
+        .get("http")
+        .and_then(|h| h.get("hostname"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_domain_name);
+    let sni = obj
+        .get("tls")
+        .and_then(|t| t.get("sni"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_domain_name);
+    let rrname = obj
+        .get("dns")
+        .and_then(|d| d.get("rrname"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_domain_name);
+    if src_ip.is_some()
+        || dest_ip.is_some()
+        || hostname.is_some()
+        || sni.is_some()
+        || rrname.is_some()
+    {
+        Some(EveAlertEntry {
+            timestamp,
+            src_ip,
+            dest_ip,
+            dest_port,
+            signature,
+            severity,
+            hostname,
+            sni,
+            rrname,
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_suricata_eve_value(val: serde_json::Value) -> IocRuleSet {
+    let mut rs = IocRuleSet::default();
+    if let Some(obj) = val.as_object()
+        && let Some(alert) = parse_eve_alert_from_object(obj)
+    {
+        rs.eve_alerts.push(alert);
+    }
+    rs
+}
+
 fn parse_suricata_eve_jsonl(text: &str) -> Result<IocRuleSet, CoreError> {
     let mut rs = IocRuleSet::default();
     for (line_no, line) in text.lines().enumerate() {
@@ -1015,63 +1160,8 @@ fn parse_suricata_eve_jsonl(text: &str) -> Result<IocRuleSet, CoreError> {
             ));
             break;
         }
-        let alert_obj = obj.get("alert").and_then(|v| v.as_object());
-        let signature = alert_obj
-            .and_then(|a| a.get("signature"))
-            .and_then(|v| v.as_str())
-            .map(|s| sanitize_terminal_inline(&clip_str(s)))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Suricata Alert".to_string());
-        let severity = parse_eve_severity(
-            alert_obj
-                .and_then(|a| a.get("severity"))
-                .and_then(|v| v.as_u64()),
-        );
-        let src_ip = obj
-            .get("src_ip")
-            .and_then(|v| v.as_str())
-            .and_then(canonical_ip_string);
-        let dest_ip = obj
-            .get("dest_ip")
-            .and_then(|v| v.as_str())
-            .and_then(canonical_ip_string);
-        let dest_port = obj
-            .get("dest_port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok());
-        let timestamp = obj.get("timestamp").and_then(json_val_to_string);
-        let hostname = obj
-            .get("http")
-            .and_then(|h| h.get("hostname"))
-            .and_then(|v| v.as_str())
-            .and_then(normalize_domain_name);
-        let sni = obj
-            .get("tls")
-            .and_then(|t| t.get("sni"))
-            .and_then(|v| v.as_str())
-            .and_then(normalize_domain_name);
-        let rrname = obj
-            .get("dns")
-            .and_then(|d| d.get("rrname"))
-            .and_then(|v| v.as_str())
-            .and_then(normalize_domain_name);
-        if src_ip.is_some()
-            || dest_ip.is_some()
-            || hostname.is_some()
-            || sni.is_some()
-            || rrname.is_some()
-        {
-            rs.eve_alerts.push(EveAlertEntry {
-                timestamp,
-                src_ip,
-                dest_ip,
-                dest_port,
-                signature,
-                severity,
-                hostname,
-                sni,
-                rrname,
-            });
+        if let Some(alert) = parse_eve_alert_from_object(obj) {
+            rs.eve_alerts.push(alert);
         }
     }
     Ok(rs)
@@ -1111,13 +1201,12 @@ fn parse_sigma_field_spec(raw: &str) -> Result<(String, SigmaModifier), CoreErro
                 )));
             }
         },
-        (Some(_), Some(_)) => {
+        (Some(_), Some(_)) | (None, Some(_)) => {
             return Err(CoreError::InvalidArgument(format!(
                 "Sigma 规则不支持链式修饰符：`{}`",
                 sanitize_terminal_inline(raw)
             )));
         }
-        (None, Some(_)) => unreachable!(),
     };
     Ok((field, modifier))
 }
@@ -1379,16 +1468,77 @@ fn parse_sigma_json_rule(
 }
 
 fn parse_sigma_json(text: &str) -> Result<IocRuleSet, CoreError> {
-    let val: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| CoreError::InvalidArgument(format!("Sigma JSON 解析失败：{e}")))?;
+    let val: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+        CoreError::InvalidArgument(format!(
+            "Sigma JSON 解析失败：{}",
+            sanitize_terminal_inline(&e.to_string())
+        ))
+    })?;
+    parse_sigma_json_value(val)
+}
+
+fn parse_sigma_json_value(val: serde_json::Value) -> Result<IocRuleSet, CoreError> {
     let mut rs = IocRuleSet::default();
     let Some(obj) = val.as_object() else {
         return Err(CoreError::InvalidArgument(
             "Sigma JSON 顶层必须为对象".to_string(),
         ));
     };
-    rs.sigma_rules.push(parse_sigma_json_rule(obj)?);
+    let rule = parse_sigma_json_rule(obj)?;
+    validate_sigma_rule_values(&rule, &mut rs.warnings);
+    rs.sigma_rules.push(rule);
     Ok(rs)
+}
+
+fn push_sigma_warning(warnings: &mut Vec<String>, message: String) {
+    if warnings.len() < 64 && !warnings.contains(&message) {
+        warnings.push(message);
+    }
+}
+
+fn invalid_sigma_ip_warning(rule_id: &str, field: &str, value: &str) -> String {
+    format!(
+        "Sigma 规则 `{}` 字段 `{}` 的无效 IP/CIDR 已忽略：`{}`",
+        sanitize_terminal_inline(rule_id),
+        sanitize_terminal_inline(field),
+        sanitize_terminal_inline(value)
+    )
+}
+
+fn invalid_sigma_port_warning(rule_id: &str, field: &str, value: &str) -> String {
+    format!(
+        "Sigma 规则 `{}` 字段 `{}` 的无效端口已忽略：`{}`",
+        sanitize_terminal_inline(rule_id),
+        sanitize_terminal_inline(field),
+        sanitize_terminal_inline(value)
+    )
+}
+
+fn validate_sigma_rule_values(rule: &SigmaRule, warnings: &mut Vec<String>) {
+    for block in &rule.detection_blocks {
+        for matcher in &block.matchers {
+            let field = matcher.field.as_str();
+            if matches!(field, "ip" | "src_ip" | "dst_ip") {
+                for value in &matcher.values {
+                    if IpPattern::parse(value).is_none() {
+                        push_sigma_warning(
+                            warnings,
+                            invalid_sigma_ip_warning(&rule.id, field, value),
+                        );
+                    }
+                }
+            } else if field == "dst_port" {
+                for value in &matcher.values {
+                    if value.trim().parse::<u16>().is_err() {
+                        push_sigma_warning(
+                            warnings,
+                            invalid_sigma_port_warning(&rule.id, field, value),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
@@ -1561,7 +1711,9 @@ fn parse_sigma_yaml_doc(doc: &str) -> Result<SigmaRule, CoreError> {
 
     for (line_no, raw_line) in doc.lines().enumerate() {
         if line_no >= MAX_YAML_LINES {
-            break;
+            return Err(CoreError::InvalidArgument(format!(
+                "Sigma YAML 规则超过行数上限 {MAX_YAML_LINES}，拒绝静默截断解析"
+            )));
         }
         let no_cr = raw_line.trim_end_matches('\r');
         let trimmed_start = no_cr.trim_start_matches([' ', '\t']);
@@ -1739,7 +1891,9 @@ fn parse_sigma_yaml_doc(doc: &str) -> Result<SigmaRule, CoreError> {
     for (bname, matchers) in &blocks {
         if matchers.is_empty() {
             return Err(CoreError::InvalidArgument(format!(
-                "Sigma YAML 规则 `{title}` 的 detection 块 `{bname}` 为空"
+                "Sigma YAML 规则 `{}` 的 detection 块 `{}` 为空",
+                sanitize_terminal_inline(&title),
+                sanitize_terminal_inline(bname)
             )));
         }
     }
@@ -1788,7 +1942,9 @@ fn parse_sigma_yaml(text: &str) -> Result<IocRuleSet, CoreError> {
                 .push(format!("Sigma YAML 规则达到上限 {MAX_SIGMA_RULES}，已截断"));
             break;
         }
-        rs.sigma_rules.push(parse_sigma_yaml_doc(&doc)?);
+        let rule = parse_sigma_yaml_doc(&doc)?;
+        validate_sigma_rule_values(&rule, &mut rs.warnings);
+        rs.sigma_rules.push(rule);
     }
     Ok(rs)
 }
@@ -1797,13 +1953,82 @@ fn parse_sigma_yaml(text: &str) -> Result<IocRuleSet, CoreError> {
 // Cross-correlation engine
 // ---------------------------------------------------------------------------
 
-type MatchDedupKey = (u8, u8, String, String, String, Option<u32>, Option<u32>);
+#[derive(Clone, Copy)]
+enum MatchRuleRef<'a> {
+    Ioc(usize),
+    Eve(usize),
+    Rule(&'a str),
+}
+
+#[derive(Clone)]
+enum MatchRuleOwned {
+    Ioc(usize),
+    Eve(usize),
+    Rule(String),
+}
+
+impl MatchRuleOwned {
+    fn matches_ref(&self, other: MatchRuleRef<'_>) -> bool {
+        match (self, other) {
+            (Self::Ioc(a), MatchRuleRef::Ioc(b)) => *a == b,
+            (Self::Eve(a), MatchRuleRef::Eve(b)) => *a == b,
+            (Self::Rule(a), MatchRuleRef::Rule(b)) => a.as_str() == b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoredMatchKey {
+    kind: u8,
+    target: u8,
+    rule: MatchRuleOwned,
+    matched_field: String,
+    matched_value: String,
+    stream_id: Option<u32>,
+    frame_number: Option<u32>,
+}
+
+fn hash_match_key(
+    kind: u8,
+    target: u8,
+    rule: MatchRuleRef<'_>,
+    matched_field: &str,
+    matched_value: &str,
+    stream_id: Option<u32>,
+    frame_number: Option<u32>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    kind.hash(&mut h);
+    target.hash(&mut h);
+    match rule {
+        MatchRuleRef::Ioc(i) => {
+            0u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        MatchRuleRef::Eve(i) => {
+            1u8.hash(&mut h);
+            i.hash(&mut h);
+        }
+        MatchRuleRef::Rule(id) => {
+            2u8.hash(&mut h);
+            id.hash(&mut h);
+        }
+    }
+    matched_field.hash(&mut h);
+    matched_value.hash(&mut h);
+    stream_id.hash(&mut h);
+    frame_number.hash(&mut h);
+    h.finish()
+}
 
 struct MatchCollector {
     matches: Vec<IocMatch>,
     total_matches: usize,
     truncated: bool,
-    seen: HashSet<MatchDedupKey>,
+    seen: HashMap<u64, Vec<StoredMatchKey>>,
+    seen_keys: usize,
     matched_endpoints: BTreeSet<String>,
     matched_artifacts: BTreeSet<String>,
 }
@@ -1814,51 +2039,308 @@ impl MatchCollector {
             matches: Vec::new(),
             total_matches: 0,
             truncated: false,
-            seen: HashSet::new(),
+            seen: HashMap::new(),
+            seen_keys: 0,
             matched_endpoints: BTreeSet::new(),
             matched_artifacts: BTreeSet::new(),
         }
     }
 
-    fn push(&mut self, m: IocMatch) {
-        let key = (
-            m.kind as u8,
-            m.target as u8,
-            m.rule_id.clone(),
-            m.matched_field.clone(),
-            m.matched_value.clone(),
-            m.stream_id,
-            m.frame_number,
+    /// Reserve a dedup key and decide whether the caller should construct and
+    /// commit a full [`IocMatch`]. Returns `true` only when the match will be kept.
+    #[allow(clippy::too_many_arguments)]
+    fn claim(
+        &mut self,
+        kind: IocMatchKind,
+        target: IocMatchTarget,
+        rule: MatchRuleRef<'_>,
+        matched_field: &str,
+        matched_value: &str,
+        stream_id: Option<u32>,
+        frame_number: Option<u32>,
+        src_ip: Option<&str>,
+        dst_ip: Option<&str>,
+        artifact_sha256: Option<&str>,
+    ) -> bool {
+        let kind_byte = kind as u8;
+        let target_byte = target as u8;
+        let hash = hash_match_key(
+            kind_byte,
+            target_byte,
+            rule,
+            matched_field,
+            matched_value,
+            stream_id,
+            frame_number,
         );
-        if !self.seen.insert(key) {
-            return;
+        if let Some(bucket) = self.seen.get(&hash)
+            && bucket.iter().any(|k| {
+                k.kind == kind_byte
+                    && k.target == target_byte
+                    && k.rule.matches_ref(rule)
+                    && k.matched_field == matched_field
+                    && k.matched_value == matched_value
+                    && k.stream_id == stream_id
+                    && k.frame_number == frame_number
+            })
+        {
+            return false;
         }
-        if let Some(ref ip) = m.src_ip {
-            self.matched_endpoints.insert(ip.clone());
+        if self.seen_keys >= MAX_IOC_DEDUP_KEYS {
+            self.truncated = true;
+            return false;
         }
-        if let Some(ref ip) = m.dst_ip {
-            self.matched_endpoints.insert(ip.clone());
+        let owned_rule = match rule {
+            MatchRuleRef::Ioc(i) => MatchRuleOwned::Ioc(i),
+            MatchRuleRef::Eve(i) => MatchRuleOwned::Eve(i),
+            MatchRuleRef::Rule(id) => MatchRuleOwned::Rule(id.to_string()),
+        };
+        self.seen.entry(hash).or_default().push(StoredMatchKey {
+            kind: kind_byte,
+            target: target_byte,
+            rule: owned_rule,
+            matched_field: matched_field.to_string(),
+            matched_value: matched_value.to_string(),
+            stream_id,
+            frame_number,
+        });
+        self.seen_keys += 1;
+        if let Some(ip) = src_ip {
+            self.matched_endpoints.insert(ip.to_string());
         }
-        if let Some(ref sha) = m.artifact_sha256 {
+        if let Some(ip) = dst_ip {
+            self.matched_endpoints.insert(ip.to_string());
+        }
+        if let Some(sha) = artifact_sha256 {
             self.matched_artifacts.insert(sha.to_ascii_lowercase());
         }
         self.total_matches = self.total_matches.saturating_add(1);
         if self.matches.len() < MAX_IOC_MATCHES {
-            self.matches.push(m);
+            true
         } else {
             self.truncated = true;
+            false
         }
+    }
+
+    fn commit(&mut self, m: IocMatch) {
+        self.matches.push(m);
     }
 }
 
-fn str_matches_modifier(candidate: &str, pattern: &str, modifier: SigmaModifier) -> bool {
-    let c = candidate.to_ascii_lowercase();
-    let p = pattern.to_ascii_lowercase();
+fn str_matches_lower(candidate_lower: &str, pattern_lower: &str, modifier: SigmaModifier) -> bool {
     match modifier {
-        SigmaModifier::Exact => c == p,
-        SigmaModifier::Contains => c.contains(&p),
-        SigmaModifier::StartsWith => c.starts_with(&p),
-        SigmaModifier::EndsWith => c.ends_with(&p),
+        SigmaModifier::Exact => candidate_lower == pattern_lower,
+        SigmaModifier::Contains => candidate_lower.contains(pattern_lower),
+        SigmaModifier::StartsWith => candidate_lower.starts_with(pattern_lower),
+        SigmaModifier::EndsWith => candidate_lower.ends_with(pattern_lower),
+    }
+}
+
+const FMASK_IP: u32 = 1 << 0;
+const FMASK_SRC_IP: u32 = 1 << 1;
+const FMASK_DST_IP: u32 = 1 << 2;
+const FMASK_DST_PORT: u32 = 1 << 3;
+const FMASK_DOMAIN: u32 = 1 << 4;
+const FMASK_DNS_QNAME: u32 = 1 << 5;
+const FMASK_TLS_SNI: u32 = 1 << 6;
+const FMASK_HTTP_HOST: u32 = 1 << 7;
+const FMASK_URL: u32 = 1 << 8;
+const FMASK_HTTP_URI: u32 = 1 << 9;
+const FMASK_HTTP_METHOD: u32 = 1 << 10;
+const FMASK_HTTP_UA: u32 = 1 << 11;
+const FMASK_JA3: u32 = 1 << 12;
+const FMASK_SHA256: u32 = 1 << 13;
+
+fn sigma_field_mask(field: &str) -> u32 {
+    match field {
+        "ip" => FMASK_IP,
+        "src_ip" => FMASK_SRC_IP,
+        "dst_ip" => FMASK_DST_IP,
+        "dst_port" => FMASK_DST_PORT,
+        "domain" => FMASK_DOMAIN,
+        "dns.question.name" => FMASK_DNS_QNAME,
+        "tls.sni" => FMASK_TLS_SNI,
+        "http.host" => FMASK_HTTP_HOST,
+        "url" => FMASK_URL,
+        "http.uri" => FMASK_HTTP_URI,
+        "http.method" => FMASK_HTTP_METHOD,
+        "http.user_agent" => FMASK_HTTP_UA,
+        "ja3" => FMASK_JA3,
+        "sha256" => FMASK_SHA256,
+        _ => 0,
+    }
+}
+
+const CTX_MASK_STREAM: u32 = FMASK_IP | FMASK_SRC_IP | FMASK_DST_IP | FMASK_DST_PORT;
+const CTX_MASK_ARTIFACT: u32 = CTX_MASK_STREAM | FMASK_SHA256;
+const CTX_MASK_HTTP: u32 = CTX_MASK_STREAM
+    | FMASK_DOMAIN
+    | FMASK_HTTP_HOST
+    | FMASK_URL
+    | FMASK_HTTP_URI
+    | FMASK_HTTP_METHOD
+    | FMASK_HTTP_UA;
+const CTX_MASK_TLS: u32 = CTX_MASK_STREAM | FMASK_DOMAIN | FMASK_TLS_SNI | FMASK_JA3;
+const CTX_MASK_DNS: u32 = CTX_MASK_STREAM | FMASK_DOMAIN | FMASK_DNS_QNAME;
+const CTX_MASK_SNI: u32 = CTX_MASK_STREAM | FMASK_DOMAIN | FMASK_TLS_SNI | FMASK_JA3;
+
+struct CompiledSigmaMatcher {
+    field: String,
+    modifier: SigmaModifier,
+    field_mask: u32,
+    values_lower: Vec<String>,
+    normalized_domains: Vec<Option<String>>,
+    exact_ips: HashSet<IpAddr>,
+    ip_patterns: Vec<IpPattern>,
+    ports: HashSet<u16>,
+}
+
+struct CompiledSigmaBlock {
+    name: String,
+    matchers: Vec<CompiledSigmaMatcher>,
+}
+
+struct CompiledSigmaRule {
+    blocks: Vec<CompiledSigmaBlock>,
+    rule_mask: u32,
+    caps: SigmaRuleCaps,
+}
+
+#[derive(Clone, Copy)]
+struct SigmaRuleCaps {
+    only_l3_l4: bool,
+    references_sha256: bool,
+    can_match_l3_l4_only: bool,
+}
+
+fn compile_sigma_matcher(
+    m: &SigmaMatcher,
+    rule_id: &str,
+    warnings: &mut Vec<String>,
+) -> CompiledSigmaMatcher {
+    let f = m.field.as_str();
+    let field_mask = sigma_field_mask(f);
+    let values_lower: Vec<String> = m.values.iter().map(|v| v.to_ascii_lowercase()).collect();
+    let normalized_domains: Vec<Option<String>> =
+        if matches!(f, "domain" | "dns.question.name" | "tls.sni" | "http.host") {
+            m.values.iter().map(|v| normalize_domain_name(v)).collect()
+        } else {
+            Vec::new()
+        };
+    let mut exact_ips = HashSet::new();
+    let mut ip_patterns = Vec::new();
+    if matches!(f, "ip" | "src_ip" | "dst_ip") {
+        for v in &m.values {
+            match IpPattern::parse(v) {
+                Some(pat) => {
+                    if let Some(exact) = pat.exact_ip() {
+                        exact_ips.insert(exact);
+                    } else {
+                        ip_patterns.push(pat);
+                    }
+                }
+                None => push_sigma_warning(warnings, invalid_sigma_ip_warning(rule_id, f, v)),
+            }
+        }
+    }
+    let mut ports = HashSet::new();
+    if f == "dst_port" {
+        for v in &m.values {
+            match v.trim().parse::<u16>() {
+                Ok(port) => {
+                    ports.insert(port);
+                }
+                Err(_) => push_sigma_warning(warnings, invalid_sigma_port_warning(rule_id, f, v)),
+            }
+        }
+    }
+    CompiledSigmaMatcher {
+        field: m.field.clone(),
+        modifier: m.modifier,
+        field_mask,
+        values_lower,
+        normalized_domains,
+        exact_ips,
+        ip_patterns,
+        ports,
+    }
+}
+
+fn compile_sigma_rule(rule: &SigmaRule, warnings: &mut Vec<String>) -> CompiledSigmaRule {
+    let is_l3_l4_field = |f: &str| matches!(f, "ip" | "src_ip" | "dst_ip" | "dst_port");
+    let block_is_l3_l4_only = |b: &SigmaBlock| {
+        !b.matchers.is_empty() && b.matchers.iter().all(|m| is_l3_l4_field(&m.field))
+    };
+    let only_l3_l4 =
+        !rule.detection_blocks.is_empty() && rule.detection_blocks.iter().all(block_is_l3_l4_only);
+    let references_sha256 = rule
+        .detection_blocks
+        .iter()
+        .any(|b| b.matchers.iter().any(|m| m.field == "sha256"));
+    let can_match_l3_l4_only = match &rule.condition {
+        SigmaCondition::Named(name) => rule
+            .detection_blocks
+            .iter()
+            .find(|b| b.name == *name)
+            .is_some_and(block_is_l3_l4_only),
+        // `AndNot` can only safely be evaluated in the pure stream-level stage
+        // when both the positive and the negative block are L3/L4-only; a
+        // negative L7 filter must never be bypassed by stream-only evaluation.
+        SigmaCondition::AndNot { positive, negative } => {
+            rule.detection_blocks
+                .iter()
+                .find(|b| b.name == *positive)
+                .is_some_and(block_is_l3_l4_only)
+                && rule
+                    .detection_blocks
+                    .iter()
+                    .find(|b| b.name == *negative)
+                    .is_some_and(block_is_l3_l4_only)
+        }
+        SigmaCondition::AllOfThem => only_l3_l4,
+        SigmaCondition::OneOfThem => rule.detection_blocks.iter().any(block_is_l3_l4_only),
+        SigmaCondition::AllOfPrefix(prefix) => {
+            let mut any = false;
+            let all_l3_l4 = rule
+                .detection_blocks
+                .iter()
+                .filter(|b| b.name.starts_with(prefix.as_str()))
+                .all(|b| {
+                    any = true;
+                    block_is_l3_l4_only(b)
+                });
+            any && all_l3_l4
+        }
+        SigmaCondition::OneOfPrefix(prefix) => rule
+            .detection_blocks
+            .iter()
+            .filter(|b| b.name.starts_with(prefix.as_str()))
+            .any(block_is_l3_l4_only),
+    };
+    let mut rule_mask = 0u32;
+    let mut blocks = Vec::with_capacity(rule.detection_blocks.len());
+    for b in &rule.detection_blocks {
+        let mut matchers = Vec::with_capacity(b.matchers.len());
+        for m in &b.matchers {
+            matchers.push(compile_sigma_matcher(m, &rule.id, warnings));
+        }
+        for cm in &matchers {
+            rule_mask |= cm.field_mask;
+        }
+        blocks.push(CompiledSigmaBlock {
+            name: b.name.clone(),
+            matchers,
+        });
+    }
+    CompiledSigmaRule {
+        blocks,
+        rule_mask,
+        caps: SigmaRuleCaps {
+            only_l3_l4,
+            references_sha256,
+            can_match_l3_l4_only,
+        },
     }
 }
 
@@ -1885,6 +2367,12 @@ fn http_uri_with_query(txn: &HttpTransaction) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LoweredStr<'a> {
+    raw: &'a str,
+    lower: &'a str,
+}
+
 struct SigmaEvalCtx<'a> {
     src_ip: Option<IpAddr>,
     dst_ip: Option<IpAddr>,
@@ -1893,167 +2381,144 @@ struct SigmaEvalCtx<'a> {
     dns_qname: Option<&'a str>,
     tls_sni: Option<&'a str>,
     http_host: Option<&'a str>,
-    url: Option<&'a str>,
-    http_uri: Option<&'a str>,
-    http_method: Option<&'a str>,
-    http_user_agent: Option<&'a str>,
-    ja3: Option<&'a str>,
-    sha256: Option<&'a str>,
+    url: Option<LoweredStr<'a>>,
+    http_uri: Option<LoweredStr<'a>>,
+    http_method: Option<LoweredStr<'a>>,
+    http_user_agent: Option<LoweredStr<'a>>,
+    ja3: Option<LoweredStr<'a>>,
+    sha256: Option<LoweredStr<'a>>,
 }
 
-fn eval_sigma_matcher(m: &SigmaMatcher, ctx: &SigmaEvalCtx<'_>) -> Option<(String, String)> {
+fn empty_sigma_ctx<'a>() -> SigmaEvalCtx<'a> {
+    SigmaEvalCtx {
+        src_ip: None,
+        dst_ip: None,
+        dst_port: None,
+        domains: Vec::new(),
+        dns_qname: None,
+        tls_sni: None,
+        http_host: None,
+        url: None,
+        http_uri: None,
+        http_method: None,
+        http_user_agent: None,
+        ja3: None,
+        sha256: None,
+    }
+}
+
+fn domain_eq_or_sub_normalized(norm_pattern: &str, candidate_norm: &str) -> bool {
+    let p = norm_pattern.strip_prefix('.').unwrap_or(norm_pattern);
+    if p.is_empty() {
+        return false;
+    }
+    candidate_norm == p
+        || (candidate_norm.len() > p.len()
+            && candidate_norm.ends_with(p)
+            && candidate_norm.as_bytes()[candidate_norm.len() - p.len() - 1] == b'.')
+}
+
+fn eval_domain_matcher(m: &CompiledSigmaMatcher, candidate_norm: &str) -> bool {
+    for (i, v_lower) in m.values_lower.iter().enumerate() {
+        let domain_hit = m.modifier == SigmaModifier::Exact
+            && m.normalized_domains
+                .get(i)
+                .and_then(|o| o.as_deref())
+                .is_some_and(|np| domain_eq_or_sub_normalized(np, candidate_norm));
+        if domain_hit || str_matches_lower(candidate_norm, v_lower, m.modifier) {
+            return true;
+        }
+    }
+    false
+}
+
+fn eval_ip_matcher(m: &CompiledSigmaMatcher, ip: IpAddr) -> Option<(String, String)> {
+    let ip = ip.to_canonical();
+    if m.exact_ips.contains(&ip) || m.ip_patterns.iter().any(|p| p.matches(ip)) {
+        Some((m.field.clone(), ip.to_string()))
+    } else {
+        None
+    }
+}
+
+fn eval_lowered_matcher(
+    m: &CompiledSigmaMatcher,
+    cached: LoweredStr<'_>,
+    clip_result: bool,
+) -> Option<(String, String)> {
+    if m.values_lower
+        .iter()
+        .any(|v| str_matches_lower(cached.lower, v, m.modifier))
+    {
+        let value = if clip_result {
+            clip_str(cached.raw)
+        } else {
+            cached.raw.to_string()
+        };
+        Some((m.field.clone(), value))
+    } else {
+        None
+    }
+}
+
+fn eval_compiled_matcher(
+    m: &CompiledSigmaMatcher,
+    ctx: &SigmaEvalCtx<'_>,
+) -> Option<(String, String)> {
     match m.field.as_str() {
-        "dst_ip" => {
-            let ip = ctx.dst_ip?;
-            for v in &m.values {
-                if let Some(pat) = IpPattern::parse(v)
-                    && pat.matches(ip)
-                {
-                    return Some((m.field.clone(), ip.to_canonical().to_string()));
-                }
-            }
-            None
-        }
-        "src_ip" => {
-            let ip = ctx.src_ip?;
-            for v in &m.values {
-                if let Some(pat) = IpPattern::parse(v)
-                    && pat.matches(ip)
-                {
-                    return Some((m.field.clone(), ip.to_canonical().to_string()));
-                }
-            }
-            None
-        }
+        "dst_ip" => eval_ip_matcher(m, ctx.dst_ip?),
+        "src_ip" => eval_ip_matcher(m, ctx.src_ip?),
         "ip" => {
             for ip in [ctx.src_ip, ctx.dst_ip].into_iter().flatten() {
-                for v in &m.values {
-                    if let Some(pat) = IpPattern::parse(v)
-                        && pat.matches(ip)
-                    {
-                        return Some((m.field.clone(), ip.to_canonical().to_string()));
-                    }
+                if let Some(hit) = eval_ip_matcher(m, ip) {
+                    return Some(hit);
                 }
             }
             None
         }
         "domain" => {
             for d in &ctx.domains {
-                for v in &m.values {
-                    if (m.modifier == SigmaModifier::Exact && domain_eq_or_sub(v, d))
-                        || str_matches_modifier(d, v, m.modifier)
-                    {
-                        return Some((m.field.clone(), (*d).to_string()));
-                    }
+                if eval_domain_matcher(m, d) {
+                    return Some((m.field.clone(), (*d).to_string()));
                 }
             }
             None
         }
         "dns.question.name" => {
             let q = ctx.dns_qname?;
-            for v in &m.values {
-                if (m.modifier == SigmaModifier::Exact && domain_eq_or_sub(v, q))
-                    || str_matches_modifier(q, v, m.modifier)
-                {
-                    return Some((m.field.clone(), q.to_string()));
-                }
-            }
-            None
+            eval_domain_matcher(m, q).then(|| (m.field.clone(), q.to_string()))
         }
         "tls.sni" => {
-            let sni = ctx.tls_sni?;
-            for v in &m.values {
-                if (m.modifier == SigmaModifier::Exact && domain_eq_or_sub(v, sni))
-                    || str_matches_modifier(sni, v, m.modifier)
-                {
-                    return Some((m.field.clone(), sni.to_string()));
-                }
-            }
-            None
+            let q = ctx.tls_sni?;
+            eval_domain_matcher(m, q).then(|| (m.field.clone(), q.to_string()))
         }
         "http.host" => {
-            let h = ctx.http_host?;
-            for v in &m.values {
-                if (m.modifier == SigmaModifier::Exact && domain_eq_or_sub(v, h))
-                    || str_matches_modifier(h, v, m.modifier)
-                {
-                    return Some((m.field.clone(), h.to_string()));
-                }
-            }
-            None
+            let q = ctx.http_host?;
+            eval_domain_matcher(m, q).then(|| (m.field.clone(), q.to_string()))
         }
-        "url" => {
-            let u = ctx.url?;
-            for v in &m.values {
-                if str_matches_modifier(u, v, m.modifier) {
-                    return Some((m.field.clone(), clip_str(u)));
-                }
-            }
-            None
-        }
-        "http.uri" => {
-            let u = ctx.http_uri?;
-            for v in &m.values {
-                if str_matches_modifier(u, v, m.modifier) {
-                    return Some((m.field.clone(), clip_str(u)));
-                }
-            }
-            None
-        }
-        "http.method" => {
-            let meth = ctx.http_method?;
-            for v in &m.values {
-                if str_matches_modifier(meth, v, m.modifier) {
-                    return Some((m.field.clone(), meth.to_string()));
-                }
-            }
-            None
-        }
-        "http.user_agent" => {
-            let ua = ctx.http_user_agent?;
-            for v in &m.values {
-                if str_matches_modifier(ua, v, m.modifier) {
-                    return Some((m.field.clone(), clip_str(ua)));
-                }
-            }
-            None
-        }
-        "ja3" => {
-            let j = ctx.ja3?;
-            for v in &m.values {
-                if str_matches_modifier(j, v, m.modifier) {
-                    return Some((m.field.clone(), j.to_string()));
-                }
-            }
-            None
-        }
+        "url" => eval_lowered_matcher(m, ctx.url?, true),
+        "http.uri" => eval_lowered_matcher(m, ctx.http_uri?, true),
+        "http.method" => eval_lowered_matcher(m, ctx.http_method?, false),
+        "http.user_agent" => eval_lowered_matcher(m, ctx.http_user_agent?, true),
+        "ja3" => eval_lowered_matcher(m, ctx.ja3?, false),
         "dst_port" => {
             let port = ctx.dst_port?;
-            let ps = port.to_string();
-            for v in &m.values {
-                if v.trim() == ps {
-                    return Some((m.field.clone(), ps));
-                }
-            }
-            None
+            m.ports
+                .contains(&port)
+                .then(|| (m.field.clone(), port.to_string()))
         }
-        "sha256" => {
-            let s = ctx.sha256?;
-            for v in &m.values {
-                if str_matches_modifier(s, v, m.modifier) {
-                    return Some((m.field.clone(), s.to_string()));
-                }
-            }
-            None
-        }
+        "sha256" => eval_lowered_matcher(m, ctx.sha256?, false),
         _ => None,
     }
 }
 
-fn eval_sigma_block(block: &SigmaBlock, ctx: &SigmaEvalCtx<'_>) -> Option<(String, String)> {
+fn eval_compiled_block(
+    block: &CompiledSigmaBlock,
+    ctx: &SigmaEvalCtx<'_>,
+) -> Option<(String, String)> {
     let mut first_hit = None;
     for matcher in &block.matchers {
-        let hit = eval_sigma_matcher(matcher, ctx)?;
+        let hit = eval_compiled_matcher(matcher, ctx)?;
         if first_hit.is_none() {
             first_hit = Some(hit);
         }
@@ -2061,28 +2526,32 @@ fn eval_sigma_block(block: &SigmaBlock, ctx: &SigmaEvalCtx<'_>) -> Option<(Strin
     first_hit
 }
 
-fn eval_sigma_rule(rule: &SigmaRule, ctx: &SigmaEvalCtx<'_>) -> Option<(String, String)> {
-    let find_block = |name: &str| rule.detection_blocks.iter().find(|b| b.name == name);
+fn eval_compiled_sigma_rule(
+    compiled: &CompiledSigmaRule,
+    rule: &SigmaRule,
+    ctx: &SigmaEvalCtx<'_>,
+) -> Option<(String, String)> {
+    let find_block = |name: &str| compiled.blocks.iter().find(|b| b.name == name);
     match &rule.condition {
-        SigmaCondition::Named(name) => eval_sigma_block(find_block(name)?, ctx),
+        SigmaCondition::Named(name) => eval_compiled_block(find_block(name)?, ctx),
         SigmaCondition::AllOfThem => {
             let mut first = None;
-            for b in &rule.detection_blocks {
-                let hit = eval_sigma_block(b, ctx)?;
+            for b in &compiled.blocks {
+                let hit = eval_compiled_block(b, ctx)?;
                 if first.is_none() {
                     first = Some(hit);
                 }
             }
             first
         }
-        SigmaCondition::OneOfThem => rule
-            .detection_blocks
+        SigmaCondition::OneOfThem => compiled
+            .blocks
             .iter()
-            .find_map(|b| eval_sigma_block(b, ctx)),
+            .find_map(|b| eval_compiled_block(b, ctx)),
         SigmaCondition::AndNot { positive, negative } => {
-            let hit = eval_sigma_block(find_block(positive)?, ctx)?;
+            let hit = eval_compiled_block(find_block(positive)?, ctx)?;
             if let Some(neg_block) = find_block(negative)
-                && eval_sigma_block(neg_block, ctx).is_some()
+                && eval_compiled_block(neg_block, ctx).is_some()
             {
                 return None;
             }
@@ -2091,24 +2560,76 @@ fn eval_sigma_rule(rule: &SigmaRule, ctx: &SigmaEvalCtx<'_>) -> Option<(String, 
         SigmaCondition::AllOfPrefix(prefix) => {
             let mut matched_any = false;
             let mut first = None;
-            for b in rule
-                .detection_blocks
+            for b in compiled
+                .blocks
                 .iter()
                 .filter(|b| b.name.starts_with(prefix.as_str()))
             {
                 matched_any = true;
-                let hit = eval_sigma_block(b, ctx)?;
+                let hit = eval_compiled_block(b, ctx)?;
                 if first.is_none() {
                     first = Some(hit);
                 }
             }
             if matched_any { first } else { None }
         }
-        SigmaCondition::OneOfPrefix(prefix) => rule
-            .detection_blocks
+        SigmaCondition::OneOfPrefix(prefix) => compiled
+            .blocks
             .iter()
             .filter(|b| b.name.starts_with(prefix.as_str()))
-            .find_map(|b| eval_sigma_block(b, ctx)),
+            .find_map(|b| eval_compiled_block(b, ctx)),
+    }
+}
+
+struct CompiledUrlIndex {
+    ac: Option<AhoCorasick>,
+    id_entries: Vec<Vec<usize>>,
+    fallback: Vec<(String, usize)>,
+}
+
+impl CompiledUrlIndex {
+    fn build(entries: &[(String, usize)]) -> Self {
+        let mut patterns: Vec<String> = Vec::new();
+        let mut pattern_ids: HashMap<String, usize> = HashMap::new();
+        let mut id_entries: Vec<Vec<usize>> = Vec::new();
+        for (pattern, idx) in entries {
+            if let Some(&id) = pattern_ids.get(pattern) {
+                id_entries[id].push(*idx);
+            } else {
+                let id = patterns.len();
+                pattern_ids.insert(pattern.clone(), id);
+                patterns.push(pattern.clone());
+                id_entries.push(vec![*idx]);
+            }
+        }
+        match AhoCorasick::new(patterns.iter().map(|p| p.as_str())) {
+            Ok(ac) => Self {
+                ac: Some(ac),
+                id_entries,
+                fallback: Vec::new(),
+            },
+            Err(_) => Self {
+                ac: None,
+                id_entries: Vec::new(),
+                fallback: entries.to_vec(),
+            },
+        }
+    }
+
+    fn collect_hits(&self, haystack_lower: &str, out: &mut Vec<usize>) {
+        if let Some(ac) = &self.ac {
+            for m in ac.find_overlapping_iter(haystack_lower) {
+                if let Some(entries) = self.id_entries.get(m.pattern().as_usize()) {
+                    out.extend_from_slice(entries);
+                }
+            }
+        } else {
+            for (pattern, idx) in &self.fallback {
+                if haystack_lower.contains(pattern.as_str()) {
+                    out.push(*idx);
+                }
+            }
+        }
     }
 }
 
@@ -2134,15 +2655,22 @@ pub fn match_ioc_rules_cancellable(
         truncated: rules.truncated,
         ..Default::default()
     };
-    if rules.is_empty() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        report.cancelled = true;
         return report;
     }
+    if rules.is_empty() {
+        return report;
+    }
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let mut cancelled = false;
 
     let mut collector = MatchCollector::new();
 
     // Pre-index lookup structures for O(1) exact matching where possible.
-    let mut ioc_ips: Vec<(IpPattern, usize)> = Vec::new();
-    let mut ioc_domains: Vec<(String, usize)> = Vec::new();
+    let mut ioc_exact_ips: HashMap<IpAddr, Vec<usize>> = HashMap::new();
+    let mut ioc_cidr_ips: Vec<(IpPattern, usize)> = Vec::new();
+    let mut ioc_domains = CompiledDomainIndex::default();
     let mut ioc_sha256: HashMap<String, Vec<usize>> = HashMap::new();
     let mut ioc_ja3: HashMap<String, Vec<usize>> = HashMap::new();
     let mut ioc_urls: Vec<(String, usize)> = Vec::new();
@@ -2151,12 +2679,14 @@ pub fn match_ioc_rules_cancellable(
         if let Some(ref ip) = e.ip
             && let Some(pat) = IpPattern::parse(ip)
         {
-            ioc_ips.push((pat, idx));
+            if let Some(exact) = pat.exact_ip() {
+                ioc_exact_ips.entry(exact).or_default().push(idx);
+            } else {
+                ioc_cidr_ips.push((pat, idx));
+            }
         }
-        if let Some(ref d) = e.domain
-            && let Some(nd) = normalize_domain_name(d)
-        {
-            ioc_domains.push((nd, idx));
+        if let Some(ref d) = e.domain {
+            ioc_domains.insert(idx, d);
         }
         if let Some(ref h) = e.sha256 {
             ioc_sha256
@@ -2172,98 +2702,111 @@ pub fn match_ioc_rules_cancellable(
         }
     }
 
-    let stream_endpoints: HashMap<u32, (IpAddr, IpAddr, u16, u32)> = index
-        .streams
-        .iter()
-        .map(|s| (s.id, (s.src_ip, s.dst_ip, s.dst_port, s.first_pkt)))
-        .collect();
-
-    #[derive(Clone, Copy)]
-    struct SigmaRuleCaps {
-        only_l3_l4: bool,
-        references_sha256: bool,
-        can_match_l3_l4_only: bool,
-    }
-    let is_l3_l4_field = |f: &str| matches!(f, "ip" | "src_ip" | "dst_ip" | "dst_port");
-    let block_is_l3_l4_only = |b: &SigmaBlock| {
-        !b.matchers.is_empty() && b.matchers.iter().all(|m| is_l3_l4_field(&m.field))
+    let has_ioc_ips = !ioc_exact_ips.is_empty() || !ioc_cidr_ips.is_empty();
+    let has_ioc_domains = !ioc_domains.is_empty();
+    let has_ioc_sha = !ioc_sha256.is_empty();
+    let has_ioc_ja3 = !ioc_ja3.is_empty();
+    let has_ioc_urls = !ioc_urls.is_empty();
+    let has_eve = !rules.eve_alerts.is_empty();
+    let url_index = if has_ioc_urls {
+        CompiledUrlIndex::build(&ioc_urls)
+    } else {
+        CompiledUrlIndex {
+            ac: None,
+            id_entries: Vec::new(),
+            fallback: Vec::new(),
+        }
     };
-    let sigma_caps: Vec<SigmaRuleCaps> = rules
+
+    // Precompile Sigma rules once per match run, recording warnings for invalid values.
+    let compiled_sigma: Vec<CompiledSigmaRule> = rules
         .sigma_rules
         .iter()
-        .map(|rule| {
-            let only_l3_l4 = !rule.detection_blocks.is_empty()
-                && rule.detection_blocks.iter().all(block_is_l3_l4_only);
-            let references_sha256 = rule
-                .detection_blocks
-                .iter()
-                .any(|b| b.matchers.iter().any(|m| m.field == "sha256"));
-            let can_match_l3_l4_only = match &rule.condition {
-                SigmaCondition::Named(name) => rule
-                    .detection_blocks
-                    .iter()
-                    .find(|b| b.name == *name)
-                    .is_some_and(block_is_l3_l4_only),
-                SigmaCondition::AndNot { positive, negative } => {
-                    rule.detection_blocks
-                        .iter()
-                        .find(|b| b.name == *positive)
-                        .is_some_and(block_is_l3_l4_only)
-                        && rule
-                            .detection_blocks
-                            .iter()
-                            .find(|b| b.name == *negative)
-                            .is_some_and(block_is_l3_l4_only)
-                }
-                SigmaCondition::AllOfThem => only_l3_l4,
-                SigmaCondition::OneOfThem => rule.detection_blocks.iter().any(block_is_l3_l4_only),
-                SigmaCondition::AllOfPrefix(prefix) => {
-                    let mut any = false;
-                    let all_l3_l4 = rule
-                        .detection_blocks
-                        .iter()
-                        .filter(|b| b.name.starts_with(prefix.as_str()))
-                        .all(|b| {
-                            any = true;
-                            block_is_l3_l4_only(b)
-                        });
-                    any && all_l3_l4
-                }
-                SigmaCondition::OneOfPrefix(prefix) => rule
-                    .detection_blocks
-                    .iter()
-                    .filter(|b| b.name.starts_with(prefix.as_str()))
-                    .any(block_is_l3_l4_only),
-            };
-            SigmaRuleCaps {
-                only_l3_l4,
-                references_sha256,
-                can_match_l3_l4_only,
-            }
-        })
+        .map(|rule| compile_sigma_rule(rule, &mut report.warnings))
         .collect();
+
+    // Prefilter Sigma rules by capability so hot loops skip irrelevant rules/stages.
+    let mut sigma_artifact_rules: Vec<usize> = Vec::new();
+    let mut sigma_http_rules: Vec<usize> = Vec::new();
+    let mut sigma_tls_rules: Vec<usize> = Vec::new();
+    let mut sigma_dns_rules: Vec<usize> = Vec::new();
+    let mut sigma_sni_rules: Vec<usize> = Vec::new();
+    let mut sigma_stream_rules: Vec<usize> = Vec::new();
+    for (i, compiled) in compiled_sigma.iter().enumerate() {
+        if compiled.caps.references_sha256 && compiled.rule_mask & CTX_MASK_ARTIFACT != 0 {
+            sigma_artifact_rules.push(i);
+        }
+        if !compiled.caps.only_l3_l4 {
+            if compiled.rule_mask & CTX_MASK_HTTP != 0 {
+                sigma_http_rules.push(i);
+            }
+            if compiled.rule_mask & CTX_MASK_TLS != 0 {
+                sigma_tls_rules.push(i);
+            }
+            if compiled.rule_mask & CTX_MASK_DNS != 0 {
+                sigma_dns_rules.push(i);
+            }
+            if compiled.rule_mask & CTX_MASK_SNI != 0 {
+                sigma_sni_rules.push(i);
+            }
+        }
+        if compiled.caps.can_match_l3_l4_only && compiled.rule_mask & CTX_MASK_STREAM != 0 {
+            sigma_stream_rules.push(i);
+        }
+    }
 
     // 1. Collect unique canonical endpoint IPs with representative (stream_id, frame).
     let mut ep_first_seen: BTreeMap<IpAddr, (Option<u32>, u32)> = BTreeMap::new();
-    for st in &index.streams {
-        ep_first_seen
-            .entry(st.src_ip.to_canonical())
-            .or_insert((Some(st.id), st.first_pkt.saturating_add(1)));
-        ep_first_seen
-            .entry(st.dst_ip.to_canonical())
-            .or_insert((Some(st.id), st.first_pkt.saturating_add(1)));
+    if has_ioc_ips || has_eve {
+        for st in &index.streams {
+            ep_first_seen
+                .entry(st.src_ip.to_canonical())
+                .or_insert((Some(st.id), st.first_pkt.saturating_add(1)));
+            ep_first_seen
+                .entry(st.dst_ip.to_canonical())
+                .or_insert((Some(st.id), st.first_pkt.saturating_add(1)));
+        }
     }
 
-    // Match IOC IPs against endpoints.
-    for (ip, (sid, frame)) in &ep_first_seen {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        let ip_str = ip.to_string();
-        for &(pat, idx) in &ioc_ips {
-            if pat.matches(*ip) {
+    // Match IOC IPs against endpoints: exact IP map plus CIDR-only scan.
+    if has_ioc_ips {
+        for (ip, (sid, frame)) in &ep_first_seen {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let ip_str = ip.to_string();
+            let mut hit_idxs: Vec<usize> = Vec::new();
+            if let Some(exact_idxs) = ioc_exact_ips.get(ip) {
+                hit_idxs.extend_from_slice(exact_idxs);
+            }
+            for &(pat, idx) in &ioc_cidr_ips {
+                if pat.matches(*ip) {
+                    hit_idxs.push(idx);
+                }
+            }
+            if hit_idxs.is_empty() {
+                continue;
+            }
+            hit_idxs.sort_unstable();
+            hit_idxs.dedup();
+            for idx in hit_idxs {
+                if !collector.claim(
+                    IocMatchKind::IocEntry,
+                    IocMatchTarget::Endpoint,
+                    MatchRuleRef::Ioc(idx),
+                    "ip",
+                    &ip_str,
+                    *sid,
+                    Some(*frame),
+                    Some(&ip_str),
+                    None,
+                    None,
+                ) {
+                    continue;
+                }
                 let e = &rules.entries[idx];
-                collector.push(IocMatch {
+                collector.commit(IocMatch {
                     kind: IocMatchKind::IocEntry,
                     target: IocMatchTarget::Endpoint,
                     rule_id: format!("ioc-{}", idx + 1),
@@ -2291,116 +2834,172 @@ pub fn match_ioc_rules_cancellable(
     }
 
     // 2. Match IOC SHA-256 & Sigma rules against extracted artifacts.
-    for art in artifacts {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        let sha = art.sha256.to_ascii_lowercase();
-        let (src_ip, dst_ip, dst_port, frame_no) = stream_endpoints
-            .get(&art.stream_id)
-            .map(|(s, d, p, fp)| (Some(*s), Some(*d), Some(*p), Some(fp.saturating_add(1))))
-            .unwrap_or((None, None, None, None));
-
-        if let Some(idxs) = ioc_sha256.get(&sha) {
-            for &idx in idxs {
-                let e = &rules.entries[idx];
-                collector.push(IocMatch {
-                    kind: IocMatchKind::IocEntry,
-                    target: IocMatchTarget::Artifact,
-                    rule_id: format!("ioc-{}", idx + 1),
-                    title: e
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| format!("IOC SHA-256 命中：{}", art.filename)),
-                    severity: e.severity.unwrap_or(Severity::Critical),
-                    matched_field: "sha256".to_string(),
-                    matched_value: sha.clone(),
-                    src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                    dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                    stream_id: Some(art.stream_id),
-                    frame_number: frame_no,
-                    artifact_sha256: Some(sha.clone()),
-                    host_process: e.process.clone(),
-                    host_pid: e.pid,
-                    host_ts: e.ts.clone(),
-                    host_source: e.source.clone(),
-                    tags: Vec::new(),
-                    detail: format_ioc_detail(e, "SHA-256", &art.filename),
-                });
+    if has_ioc_sha || !sigma_artifact_rules.is_empty() {
+        for art in artifacts {
+            if is_cancelled() {
+                cancelled = true;
+                break;
             }
-        }
+            let sha = art.sha256.to_ascii_lowercase();
+            let st = stream_summary_by_id(index, art.stream_id);
+            let (src_ip, dst_ip, dst_port) = st
+                .map(|s| (Some(s.src_ip), Some(s.dst_ip), Some(s.dst_port)))
+                .unwrap_or((None, None, None));
+            let frame_no = st.map(|s| s.first_pkt.saturating_add(1));
+            let src_ip_s = src_ip.map(|ip| ip.to_canonical().to_string());
+            let dst_ip_s = dst_ip.map(|ip| ip.to_canonical().to_string());
 
-        if !rules.sigma_rules.is_empty() && !sha.is_empty() {
-            let ctx = SigmaEvalCtx {
-                src_ip,
-                dst_ip,
-                dst_port,
-                domains: Vec::new(),
-                dns_qname: None,
-                tls_sni: None,
-                http_host: None,
-                url: None,
-                http_uri: None,
-                http_method: None,
-                http_user_agent: None,
-                ja3: None,
-                sha256: Some(&sha),
-            };
-            for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                if !caps.references_sha256 {
-                    continue;
+            if let Some(idxs) = ioc_sha256.get(&sha) {
+                for &idx in idxs {
+                    if collector.claim(
+                        IocMatchKind::IocEntry,
+                        IocMatchTarget::Artifact,
+                        MatchRuleRef::Ioc(idx),
+                        "sha256",
+                        &sha,
+                        Some(art.stream_id),
+                        frame_no,
+                        src_ip_s.as_deref(),
+                        dst_ip_s.as_deref(),
+                        Some(&sha),
+                    ) {
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
+                            kind: IocMatchKind::IocEntry,
+                            target: IocMatchTarget::Artifact,
+                            rule_id: format!("ioc-{}", idx + 1),
+                            title: e
+                                .label
+                                .clone()
+                                .unwrap_or_else(|| format!("IOC SHA-256 命中：{}", art.filename)),
+                            severity: e.severity.unwrap_or(Severity::Critical),
+                            matched_field: "sha256".to_string(),
+                            matched_value: sha.clone(),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
+                            stream_id: Some(art.stream_id),
+                            frame_number: frame_no,
+                            artifact_sha256: Some(sha.clone()),
+                            host_process: e.process.clone(),
+                            host_pid: e.pid,
+                            host_ts: e.ts.clone(),
+                            host_source: e.source.clone(),
+                            tags: Vec::new(),
+                            detail: format_ioc_detail(e, "SHA-256", &art.filename),
+                        });
+                    }
                 }
-                if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                    collector.push(IocMatch {
-                        kind: IocMatchKind::SigmaRule,
-                        target: IocMatchTarget::Artifact,
-                        rule_id: rule.id.clone(),
-                        title: rule.title.clone(),
-                        severity: rule.level,
-                        matched_field: field,
-                        matched_value: val,
-                        src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                        dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                        stream_id: Some(art.stream_id),
-                        frame_number: frame_no,
-                        artifact_sha256: Some(sha.clone()),
-                        host_process: None,
-                        host_pid: None,
-                        host_ts: None,
-                        host_source: None,
-                        tags: rule.tags.clone(),
-                        detail: format!("提取文件 `{}` 命中规则 `{}`", art.filename, rule.title),
-                    });
+            }
+
+            if !sigma_artifact_rules.is_empty() && !sha.is_empty() {
+                let ctx = SigmaEvalCtx {
+                    src_ip,
+                    dst_ip,
+                    dst_port,
+                    sha256: Some(LoweredStr {
+                        raw: sha.as_str(),
+                        lower: sha.as_str(),
+                    }),
+                    ..empty_sigma_ctx()
+                };
+                for &rule_idx in &sigma_artifact_rules {
+                    let rule = &rules.sigma_rules[rule_idx];
+                    let compiled = &compiled_sigma[rule_idx];
+                    if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                        && collector.claim(
+                            IocMatchKind::SigmaRule,
+                            IocMatchTarget::Artifact,
+                            MatchRuleRef::Rule(&rule.id),
+                            &field,
+                            &val,
+                            Some(art.stream_id),
+                            frame_no,
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            Some(&sha),
+                        )
+                    {
+                        collector.commit(IocMatch {
+                            kind: IocMatchKind::SigmaRule,
+                            target: IocMatchTarget::Artifact,
+                            rule_id: rule.id.clone(),
+                            title: rule.title.clone(),
+                            severity: rule.level,
+                            matched_field: field,
+                            matched_value: val,
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
+                            stream_id: Some(art.stream_id),
+                            frame_number: frame_no,
+                            artifact_sha256: Some(sha.clone()),
+                            host_process: None,
+                            host_pid: None,
+                            host_ts: None,
+                            host_source: None,
+                            tags: rule.tags.clone(),
+                            detail: format!(
+                                "提取文件 `{}` 命中规则 `{}`",
+                                art.filename, rule.title
+                            ),
+                        });
+                    }
                 }
             }
         }
     }
 
     // 3. Match HTTP transactions against IOC domains/URLs, EVE hostnames, and Sigma rules.
-    for txn in txns {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        let (src_ip, dst_ip, dst_port) = stream_endpoints
-            .get(&txn.stream_id)
-            .map(|(s, d, p, _)| (Some(*s), Some(*d), Some(*p)))
-            .unwrap_or((None, None, None));
-        let frame_no = txn
-            .request_frame
-            .or(txn.response_frame)
-            .map(|f| f.saturating_add(1));
-        let url_str = full_http_url(txn);
-        let uri_str = http_uri_with_query(txn);
-        let url_low = url_str.to_ascii_lowercase();
-        let uri_low = uri_str.to_ascii_lowercase();
-        let host_norm = normalize_domain_name(&txn.host);
-        let ua = get_http_user_agent(txn);
+    if has_ioc_domains || has_ioc_urls || !sigma_http_rules.is_empty() {
+        for txn in txns {
+            if is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let st = stream_summary_by_id(index, txn.stream_id);
+            let (src_ip, dst_ip, dst_port) = st
+                .map(|s| (Some(s.src_ip), Some(s.dst_ip), Some(s.dst_port)))
+                .unwrap_or((None, None, None));
+            let src_ip_s = src_ip.map(|ip| ip.to_canonical().to_string());
+            let dst_ip_s = dst_ip.map(|ip| ip.to_canonical().to_string());
+            let frame_no = txn
+                .request_frame
+                .or(txn.response_frame)
+                .map(|f| f.saturating_add(1));
+            let need_host = has_ioc_domains || !sigma_http_rules.is_empty();
+            let host_norm = if need_host {
+                normalize_domain_name(&txn.host)
+            } else {
+                None
+            };
+            let need_url = has_ioc_urls || !sigma_http_rules.is_empty();
+            let (url_str_opt, url_low_opt, uri_str_opt, uri_low_opt) = if need_url {
+                let url_str = full_http_url(txn);
+                let uri_str = http_uri_with_query(txn);
+                let url_low = url_str.to_ascii_lowercase();
+                let uri_low = uri_str.to_ascii_lowercase();
+                (Some(url_str), Some(url_low), Some(uri_str), Some(uri_low))
+            } else {
+                (None, None, None, None)
+            };
 
-        if let Some(ref h) = host_norm {
-            for (pat, idx) in &ioc_domains {
-                if domain_eq_or_sub(pat, h) {
-                    let e = &rules.entries[*idx];
-                    collector.push(IocMatch {
+            if has_ioc_domains && let Some(ref h) = host_norm {
+                for idx in ioc_domains.match_normalized(h) {
+                    if !collector.claim(
+                        IocMatchKind::IocEntry,
+                        IocMatchTarget::HttpTxn,
+                        MatchRuleRef::Ioc(idx),
+                        "domain",
+                        h,
+                        Some(txn.stream_id),
+                        frame_no,
+                        src_ip_s.as_deref(),
+                        dst_ip_s.as_deref(),
+                        None,
+                    ) {
+                        continue;
+                    }
+                    let e = &rules.entries[idx];
+                    collector.commit(IocMatch {
                         kind: IocMatchKind::IocEntry,
                         target: IocMatchTarget::HttpTxn,
                         rule_id: format!("ioc-{}", idx + 1),
@@ -2411,8 +3010,8 @@ pub fn match_ioc_rules_cancellable(
                         severity: e.severity.unwrap_or(Severity::High),
                         matched_field: "domain".to_string(),
                         matched_value: h.clone(),
-                        src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                        dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
+                        src_ip: src_ip_s.clone(),
+                        dst_ip: dst_ip_s.clone(),
                         stream_id: Some(txn.stream_id),
                         frame_number: frame_no,
                         artifact_sha256: None,
@@ -2425,180 +3024,272 @@ pub fn match_ioc_rules_cancellable(
                     });
                 }
             }
-        }
 
-        for (pat, idx) in &ioc_urls {
-            if url_low.contains(pat) || uri_low.contains(pat) {
-                let e = &rules.entries[*idx];
-                collector.push(IocMatch {
-                    kind: IocMatchKind::IocEntry,
-                    target: IocMatchTarget::HttpTxn,
-                    rule_id: format!("ioc-{}", idx + 1),
-                    title: e
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| format!("IOC URL 命中：{}", clip_str(&uri_str))),
-                    severity: e.severity.unwrap_or(Severity::High),
-                    matched_field: "url".to_string(),
-                    matched_value: clip_str(&url_str),
-                    src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                    dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                    stream_id: Some(txn.stream_id),
-                    frame_number: frame_no,
-                    artifact_sha256: None,
-                    host_process: e.process.clone(),
-                    host_pid: e.pid,
-                    host_ts: e.ts.clone(),
-                    host_source: e.source.clone(),
-                    tags: Vec::new(),
-                    detail: format_ioc_detail(e, "HTTP URL", &uri_str),
-                });
-            }
-        }
-
-        if !rules.sigma_rules.is_empty() {
-            let mut domains = Vec::new();
-            if let Some(ref h) = host_norm {
-                domains.push(h.as_str());
-            }
-            let ctx = SigmaEvalCtx {
-                src_ip,
-                dst_ip,
-                dst_port,
-                domains,
-                dns_qname: None,
-                tls_sni: None,
-                http_host: host_norm.as_deref(),
-                url: Some(&url_str),
-                http_uri: Some(&uri_str),
-                http_method: (!txn.method.is_empty()).then_some(txn.method.as_str()),
-                http_user_agent: ua,
-                ja3: None,
-                sha256: None,
-            };
-            for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                if caps.only_l3_l4 {
-                    continue;
+            if has_ioc_urls
+                && let (Some(url_str), Some(url_low), Some(uri_str), Some(uri_low)) = (
+                    url_str_opt.as_deref(),
+                    url_low_opt.as_deref(),
+                    uri_str_opt.as_deref(),
+                    uri_low_opt.as_deref(),
+                )
+            {
+                let matched_url_value = clip_str(url_str);
+                let mut hit_idxs: Vec<usize> = Vec::new();
+                url_index.collect_hits(url_low, &mut hit_idxs);
+                url_index.collect_hits(uri_low, &mut hit_idxs);
+                if !hit_idxs.is_empty() {
+                    hit_idxs.sort_unstable();
+                    hit_idxs.dedup();
+                    for idx in hit_idxs {
+                        if !collector.claim(
+                            IocMatchKind::IocEntry,
+                            IocMatchTarget::HttpTxn,
+                            MatchRuleRef::Ioc(idx),
+                            "url",
+                            &matched_url_value,
+                            Some(txn.stream_id),
+                            frame_no,
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            None,
+                        ) {
+                            continue;
+                        }
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
+                            kind: IocMatchKind::IocEntry,
+                            target: IocMatchTarget::HttpTxn,
+                            rule_id: format!("ioc-{}", idx + 1),
+                            title: e
+                                .label
+                                .clone()
+                                .unwrap_or_else(|| format!("IOC URL 命中：{}", clip_str(uri_str))),
+                            severity: e.severity.unwrap_or(Severity::High),
+                            matched_field: "url".to_string(),
+                            matched_value: matched_url_value.clone(),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
+                            stream_id: Some(txn.stream_id),
+                            frame_number: frame_no,
+                            artifact_sha256: None,
+                            host_process: e.process.clone(),
+                            host_pid: e.pid,
+                            host_ts: e.ts.clone(),
+                            host_source: e.source.clone(),
+                            tags: Vec::new(),
+                            detail: format_ioc_detail(e, "HTTP URL", uri_str),
+                        });
+                    }
                 }
-                if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                    collector.push(IocMatch {
-                        kind: IocMatchKind::SigmaRule,
-                        target: IocMatchTarget::HttpTxn,
-                        rule_id: rule.id.clone(),
-                        title: rule.title.clone(),
-                        severity: rule.level,
-                        matched_field: field,
-                        matched_value: val,
-                        src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                        dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                        stream_id: Some(txn.stream_id),
-                        frame_number: frame_no,
-                        artifact_sha256: None,
-                        host_process: None,
-                        host_pid: None,
-                        host_ts: None,
-                        host_source: None,
-                        tags: rule.tags.clone(),
-                        detail: format!(
-                            "HTTP {} {} 命中规则 `{}`",
-                            txn.method,
-                            clip_str(&url_str),
-                            rule.title
-                        ),
-                    });
+            }
+
+            if !sigma_http_rules.is_empty() {
+                let mut domains = Vec::new();
+                if let Some(ref h) = host_norm {
+                    domains.push(h.as_str());
+                }
+                let ua_raw = get_http_user_agent(txn);
+                let ua_low = ua_raw.map(|u| u.to_ascii_lowercase());
+                let ua_pair = ua_raw
+                    .zip(ua_low.as_deref())
+                    .map(|(raw, lower)| LoweredStr { raw, lower });
+                let method_low = (!txn.method.is_empty()).then(|| txn.method.to_ascii_lowercase());
+                let method_pair = method_low.as_deref().map(|lower| LoweredStr {
+                    raw: txn.method.as_str(),
+                    lower,
+                });
+                let url_pair = url_str_opt
+                    .as_deref()
+                    .zip(url_low_opt.as_deref())
+                    .map(|(raw, lower)| LoweredStr { raw, lower });
+                let uri_pair = uri_str_opt
+                    .as_deref()
+                    .zip(uri_low_opt.as_deref())
+                    .map(|(raw, lower)| LoweredStr { raw, lower });
+                let ctx = SigmaEvalCtx {
+                    src_ip,
+                    dst_ip,
+                    dst_port,
+                    domains,
+                    http_host: host_norm.as_deref(),
+                    url: url_pair,
+                    http_uri: uri_pair,
+                    http_method: method_pair,
+                    http_user_agent: ua_pair,
+                    ..empty_sigma_ctx()
+                };
+                let url_display = url_str_opt.as_deref().unwrap_or("");
+                for &rule_idx in &sigma_http_rules {
+                    let rule = &rules.sigma_rules[rule_idx];
+                    let compiled = &compiled_sigma[rule_idx];
+                    if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                        && collector.claim(
+                            IocMatchKind::SigmaRule,
+                            IocMatchTarget::HttpTxn,
+                            MatchRuleRef::Rule(&rule.id),
+                            &field,
+                            &val,
+                            Some(txn.stream_id),
+                            frame_no,
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            None,
+                        )
+                    {
+                        collector.commit(IocMatch {
+                            kind: IocMatchKind::SigmaRule,
+                            target: IocMatchTarget::HttpTxn,
+                            rule_id: rule.id.clone(),
+                            title: rule.title.clone(),
+                            severity: rule.level,
+                            matched_field: field,
+                            matched_value: val,
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
+                            stream_id: Some(txn.stream_id),
+                            frame_number: frame_no,
+                            artifact_sha256: None,
+                            host_process: None,
+                            host_pid: None,
+                            host_ts: None,
+                            host_source: None,
+                            tags: rule.tags.clone(),
+                            detail: format!(
+                                "HTTP {} {} 命中规则 `{}`",
+                                txn.method,
+                                clip_str(url_display),
+                                rule.title
+                            ),
+                        });
+                    }
                 }
             }
         }
     }
 
-    // 4. Match TLS JA3/JA3S & SNI against IOC entries and Sigma rules.
-    for entry in tls.ja3_top.iter().chain(tls.ja3s_top.iter()) {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        let hash_low = entry.value.to_ascii_lowercase();
-        let sid = entry.sample_stream_ids.first().copied();
-        let (src_ip, dst_ip, dst_port) = sid
-            .and_then(|s| stream_endpoints.get(&s))
-            .map(|(s, d, p, _)| (Some(*s), Some(*d), Some(*p)))
-            .unwrap_or((None, None, None));
-
-        if let Some(idxs) = ioc_ja3.get(&hash_low) {
-            for &idx in idxs {
-                let e = &rules.entries[idx];
-                collector.push(IocMatch {
-                    kind: IocMatchKind::IocEntry,
-                    target: IocMatchTarget::Tls,
-                    rule_id: format!("ioc-{}", idx + 1),
-                    title: e
-                        .label
-                        .clone()
-                        .unwrap_or_else(|| format!("IOC JA3 命中：{hash_low}")),
-                    severity: e.severity.unwrap_or(Severity::High),
-                    matched_field: "ja3".to_string(),
-                    matched_value: hash_low.clone(),
-                    src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                    dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                    stream_id: sid,
-                    frame_number: Some(entry.first_frame),
-                    artifact_sha256: None,
-                    host_process: e.process.clone(),
-                    host_pid: e.pid,
-                    host_ts: e.ts.clone(),
-                    host_source: e.source.clone(),
-                    tags: Vec::new(),
-                    detail: format_ioc_detail(e, "JA3", &hash_low),
-                });
-            }
-        }
-
-        if !rules.sigma_rules.is_empty() {
-            let sni_norm = entry.sample_sni.as_deref().and_then(normalize_domain_name);
-            let mut domains = Vec::new();
-            if let Some(ref sni) = sni_norm {
-                domains.push(sni.as_str());
-            }
-            let ctx = SigmaEvalCtx {
-                src_ip,
-                dst_ip,
-                dst_port,
-                domains,
-                dns_qname: None,
-                tls_sni: sni_norm.as_deref(),
-                http_host: None,
-                url: None,
-                http_uri: None,
-                http_method: None,
-                http_user_agent: None,
-                ja3: Some(&hash_low),
-                sha256: None,
-            };
-            for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                if caps.only_l3_l4 {
-                    continue;
+    // 4. Match TLS JA3 (client) and JA3S (server) samples; JA3S never matches
+    // as a JA3 IOC or Sigma `ja3` field.
+    if has_ioc_ja3 || !sigma_tls_rules.is_empty() {
+        for (entries, is_ja3s) in [(&tls.ja3_top, false), (&tls.ja3s_top, true)] {
+            for entry in entries {
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
                 }
-                if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                    collector.push(IocMatch {
-                        kind: IocMatchKind::SigmaRule,
-                        target: IocMatchTarget::Tls,
-                        rule_id: rule.id.clone(),
-                        title: rule.title.clone(),
-                        severity: rule.level,
-                        matched_field: field,
-                        matched_value: val,
-                        src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                        dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
-                        stream_id: sid,
-                        frame_number: Some(entry.first_frame),
-                        artifact_sha256: None,
-                        host_process: None,
-                        host_pid: None,
-                        host_ts: None,
-                        host_source: None,
-                        tags: rule.tags.clone(),
-                        detail: format!("TLS 指纹 {hash_low} 命中规则 `{}`", rule.title),
+                let hash_low = entry.value.to_ascii_lowercase();
+                let sid = entry.sample_stream_ids.first().copied();
+                let st = sid.and_then(|s| stream_summary_by_id(index, s));
+                let (src_ip, dst_ip, dst_port) = st
+                    .map(|s| (Some(s.src_ip), Some(s.dst_ip), Some(s.dst_port)))
+                    .unwrap_or((None, None, None));
+                let src_ip_s = src_ip.map(|ip| ip.to_canonical().to_string());
+                let dst_ip_s = dst_ip.map(|ip| ip.to_canonical().to_string());
+
+                if !is_ja3s && let Some(idxs) = ioc_ja3.get(&hash_low) {
+                    for &idx in idxs {
+                        if !collector.claim(
+                            IocMatchKind::IocEntry,
+                            IocMatchTarget::Tls,
+                            MatchRuleRef::Ioc(idx),
+                            "ja3",
+                            &hash_low,
+                            sid,
+                            Some(entry.first_frame),
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            None,
+                        ) {
+                            continue;
+                        }
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
+                            kind: IocMatchKind::IocEntry,
+                            target: IocMatchTarget::Tls,
+                            rule_id: format!("ioc-{}", idx + 1),
+                            title: e
+                                .label
+                                .clone()
+                                .unwrap_or_else(|| format!("IOC JA3 命中：{hash_low}")),
+                            severity: e.severity.unwrap_or(Severity::High),
+                            matched_field: "ja3".to_string(),
+                            matched_value: hash_low.clone(),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
+                            stream_id: sid,
+                            frame_number: Some(entry.first_frame),
+                            artifact_sha256: None,
+                            host_process: e.process.clone(),
+                            host_pid: e.pid,
+                            host_ts: e.ts.clone(),
+                            host_source: e.source.clone(),
+                            tags: Vec::new(),
+                            detail: format_ioc_detail(e, "JA3", &hash_low),
+                        });
+                    }
+                }
+
+                if !sigma_tls_rules.is_empty() {
+                    let sni_norm = entry.sample_sni.as_deref().and_then(normalize_domain_name);
+                    let mut domains = Vec::new();
+                    if let Some(ref sni) = sni_norm {
+                        domains.push(sni.as_str());
+                    }
+                    let ja3_pair = (!is_ja3s).then_some(LoweredStr {
+                        raw: hash_low.as_str(),
+                        lower: hash_low.as_str(),
                     });
+                    let ctx = SigmaEvalCtx {
+                        src_ip,
+                        dst_ip,
+                        dst_port,
+                        domains,
+                        tls_sni: sni_norm.as_deref(),
+                        ja3: ja3_pair,
+                        ..empty_sigma_ctx()
+                    };
+                    for &rule_idx in &sigma_tls_rules {
+                        let rule = &rules.sigma_rules[rule_idx];
+                        let compiled = &compiled_sigma[rule_idx];
+                        if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                            && collector.claim(
+                                IocMatchKind::SigmaRule,
+                                IocMatchTarget::Tls,
+                                MatchRuleRef::Rule(&rule.id),
+                                &field,
+                                &val,
+                                sid,
+                                Some(entry.first_frame),
+                                src_ip_s.as_deref(),
+                                dst_ip_s.as_deref(),
+                                None,
+                            )
+                        {
+                            collector.commit(IocMatch {
+                                kind: IocMatchKind::SigmaRule,
+                                target: IocMatchTarget::Tls,
+                                rule_id: rule.id.clone(),
+                                title: rule.title.clone(),
+                                severity: rule.level,
+                                matched_field: field,
+                                matched_value: val,
+                                src_ip: src_ip_s.clone(),
+                                dst_ip: dst_ip_s.clone(),
+                                stream_id: sid,
+                                frame_number: Some(entry.first_frame),
+                                artifact_sha256: None,
+                                host_process: None,
+                                host_pid: None,
+                                host_ts: None,
+                                host_source: None,
+                                tags: rule.tags.clone(),
+                                detail: format!("TLS 指纹 {hash_low} 命中规则 `{}`", rule.title),
+                            });
+                        }
+                    }
                 }
+            }
+            if cancelled {
+                break;
             }
         }
     }
@@ -2617,25 +3308,41 @@ pub fn match_ioc_rules_cancellable(
         let Some(meta) = index.meta.get(&pkt_idx) else {
             continue;
         };
+        if meta.dns_qname.is_none() && meta.tls_sni.is_none() {
+            continue;
+        }
         let rec = match index.packets.get(pkt_idx as usize) {
             Some(r) => r,
             None => continue,
         };
         let frame_no = pkt_idx.saturating_add(1);
         let sid = (rec.stream_id != u32::MAX).then_some(rec.stream_id);
-        let (src_ip, dst_ip, dst_port) = sid
-            .and_then(|s| stream_endpoints.get(&s))
-            .map(|(s, d, p, _)| (Some(*s), Some(*d), Some(*p)))
+        let st = sid.and_then(|s| stream_summary_by_id(index, s));
+        let (src_ip, dst_ip, dst_port) = st
+            .map(|s| (Some(s.src_ip), Some(s.dst_ip), Some(s.dst_port)))
             .unwrap_or((None, None, None));
+        let src_ip_s = src_ip.map(|ip| ip.to_canonical().to_string());
+        let dst_ip_s = dst_ip.map(|ip| ip.to_canonical().to_string());
 
         if let Some(ref qraw) = meta.dns_qname
             && let Some(qname) = normalize_domain_name(qraw)
         {
             if seen_dns_domains.insert(qname.clone()) {
-                for (pat, idx) in &ioc_domains {
-                    if domain_eq_or_sub(pat, &qname) {
-                        let e = &rules.entries[*idx];
-                        collector.push(IocMatch {
+                for idx in ioc_domains.match_indices(&qname) {
+                    if collector.claim(
+                        IocMatchKind::IocEntry,
+                        IocMatchTarget::Dns,
+                        MatchRuleRef::Ioc(idx),
+                        "domain",
+                        &qname,
+                        sid,
+                        Some(frame_no),
+                        src_ip_s.as_deref(),
+                        dst_ip_s.as_deref(),
+                        None,
+                    ) {
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::IocEntry,
                             target: IocMatchTarget::Dns,
                             rule_id: format!("ioc-{}", idx + 1),
@@ -2646,8 +3353,8 @@ pub fn match_ioc_rules_cancellable(
                             severity: e.severity.unwrap_or(Severity::High),
                             matched_field: "domain".to_string(),
                             matched_value: qname.clone(),
-                            src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                            dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
                             stream_id: sid,
                             frame_number: Some(frame_no),
                             artifact_sha256: None,
@@ -2677,12 +3384,25 @@ pub fn match_ioc_rules_cancellable(
                     ja3: None,
                     sha256: None,
                 };
-                for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                    if caps.only_l3_l4 {
+                for (rule, compiled) in rules.sigma_rules.iter().zip(&compiled_sigma) {
+                    if compiled.caps.only_l3_l4 || compiled.rule_mask & CTX_MASK_DNS == 0 {
                         continue;
                     }
-                    if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                        collector.push(IocMatch {
+                    if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                        && collector.claim(
+                            IocMatchKind::SigmaRule,
+                            IocMatchTarget::Dns,
+                            MatchRuleRef::Rule(&rule.id),
+                            &field,
+                            &val,
+                            sid,
+                            Some(frame_no),
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            None,
+                        )
+                    {
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::SigmaRule,
                             target: IocMatchTarget::Dns,
                             rule_id: rule.id.clone(),
@@ -2690,8 +3410,8 @@ pub fn match_ioc_rules_cancellable(
                             severity: rule.level,
                             matched_field: field,
                             matched_value: val,
-                            src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                            dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
                             stream_id: sid,
                             frame_number: Some(frame_no),
                             artifact_sha256: None,
@@ -2711,10 +3431,21 @@ pub fn match_ioc_rules_cancellable(
             && let Some(sni) = normalize_domain_name(sraw)
         {
             if seen_sni_domains.insert(sni.clone()) {
-                for (pat, idx) in &ioc_domains {
-                    if domain_eq_or_sub(pat, &sni) {
-                        let e = &rules.entries[*idx];
-                        collector.push(IocMatch {
+                for idx in ioc_domains.match_indices(&sni) {
+                    if collector.claim(
+                        IocMatchKind::IocEntry,
+                        IocMatchTarget::Tls,
+                        MatchRuleRef::Ioc(idx),
+                        "domain",
+                        &sni,
+                        sid,
+                        Some(frame_no),
+                        src_ip_s.as_deref(),
+                        dst_ip_s.as_deref(),
+                        None,
+                    ) {
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::IocEntry,
                             target: IocMatchTarget::Tls,
                             rule_id: format!("ioc-{}", idx + 1),
@@ -2725,8 +3456,8 @@ pub fn match_ioc_rules_cancellable(
                             severity: e.severity.unwrap_or(Severity::High),
                             matched_field: "domain".to_string(),
                             matched_value: sni.clone(),
-                            src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                            dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
                             stream_id: sid,
                             frame_number: Some(frame_no),
                             artifact_sha256: None,
@@ -2757,15 +3488,28 @@ pub fn match_ioc_rules_cancellable(
                     http_uri: None,
                     http_method: None,
                     http_user_agent: None,
-                    ja3: ja3_low.as_deref(),
+                    ja3: ja3_low.as_deref().map(|j| LoweredStr { raw: j, lower: j }),
                     sha256: None,
                 };
-                for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                    if caps.only_l3_l4 {
+                for (rule, compiled) in rules.sigma_rules.iter().zip(&compiled_sigma) {
+                    if compiled.caps.only_l3_l4 || compiled.rule_mask & CTX_MASK_SNI == 0 {
                         continue;
                     }
-                    if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                        collector.push(IocMatch {
+                    if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                        && collector.claim(
+                            IocMatchKind::SigmaRule,
+                            IocMatchTarget::Tls,
+                            MatchRuleRef::Rule(&rule.id),
+                            &field,
+                            &val,
+                            sid,
+                            Some(frame_no),
+                            src_ip_s.as_deref(),
+                            dst_ip_s.as_deref(),
+                            None,
+                        )
+                    {
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::SigmaRule,
                             target: IocMatchTarget::Tls,
                             rule_id: rule.id.clone(),
@@ -2773,8 +3517,8 @@ pub fn match_ioc_rules_cancellable(
                             severity: rule.level,
                             matched_field: field,
                             matched_value: val,
-                            src_ip: src_ip.map(|ip| ip.to_canonical().to_string()),
-                            dst_ip: dst_ip.map(|ip| ip.to_canonical().to_string()),
+                            src_ip: src_ip_s.clone(),
+                            dst_ip: dst_ip_s.clone(),
                             stream_id: sid,
                             frame_number: Some(frame_no),
                             artifact_sha256: None,
@@ -2797,10 +3541,21 @@ pub fn match_ioc_rules_cancellable(
             if let Some(d) = normalize_domain_name(&cand.domain)
                 && seen_dns_domains.insert(d.clone())
             {
-                for (pat, idx) in &ioc_domains {
-                    if domain_eq_or_sub(pat, &d) {
-                        let e = &rules.entries[*idx];
-                        collector.push(IocMatch {
+                for idx in ioc_domains.match_indices(&d) {
+                    if collector.claim(
+                        IocMatchKind::IocEntry,
+                        IocMatchTarget::Dns,
+                        MatchRuleRef::Ioc(idx),
+                        "domain",
+                        &d,
+                        None,
+                        Some(cand.first_frame),
+                        None,
+                        None,
+                        None,
+                    ) {
+                        let e = &rules.entries[idx];
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::IocEntry,
                             target: IocMatchTarget::Dns,
                             rule_id: format!("ioc-{}", idx + 1),
@@ -2835,6 +3590,8 @@ pub fn match_ioc_rules_cancellable(
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break;
             }
+            let src_ip_s = st.src_ip.to_canonical().to_string();
+            let dst_ip_s = st.dst_ip.to_canonical().to_string();
             let ctx = SigmaEvalCtx {
                 src_ip: Some(st.src_ip),
                 dst_ip: Some(st.dst_ip),
@@ -2850,12 +3607,27 @@ pub fn match_ioc_rules_cancellable(
                 ja3: None,
                 sha256: None,
             };
-            for (rule, caps) in rules.sigma_rules.iter().zip(&sigma_caps) {
-                if !caps.can_match_l3_l4_only {
+            for (rule, compiled) in rules.sigma_rules.iter().zip(&compiled_sigma) {
+                if !compiled.caps.can_match_l3_l4_only || compiled.rule_mask & CTX_MASK_STREAM == 0
+                {
                     continue;
                 }
-                if let Some((field, val)) = eval_sigma_rule(rule, &ctx) {
-                    collector.push(IocMatch {
+                let frame_no = Some(st.first_pkt.saturating_add(1));
+                if let Some((field, val)) = eval_compiled_sigma_rule(compiled, rule, &ctx)
+                    && collector.claim(
+                        IocMatchKind::SigmaRule,
+                        IocMatchTarget::Stream,
+                        MatchRuleRef::Rule(&rule.id),
+                        &field,
+                        &val,
+                        Some(st.id),
+                        frame_no,
+                        Some(&src_ip_s),
+                        Some(&dst_ip_s),
+                        None,
+                    )
+                {
+                    collector.commit(IocMatch {
                         kind: IocMatchKind::SigmaRule,
                         target: IocMatchTarget::Stream,
                         rule_id: rule.id.clone(),
@@ -2863,10 +3635,10 @@ pub fn match_ioc_rules_cancellable(
                         severity: rule.level,
                         matched_field: field,
                         matched_value: val,
-                        src_ip: Some(st.src_ip.to_canonical().to_string()),
-                        dst_ip: Some(st.dst_ip.to_canonical().to_string()),
+                        src_ip: Some(src_ip_s.clone()),
+                        dst_ip: Some(dst_ip_s.clone()),
                         stream_id: Some(st.id),
-                        frame_number: Some(st.first_pkt.saturating_add(1)),
+                        frame_number: frame_no,
                         artifact_sha256: None,
                         host_process: None,
                         host_pid: None,
@@ -2885,7 +3657,7 @@ pub fn match_ioc_rules_cancellable(
 
     // Suricata EVE cross-correlation against streams, HTTP hosts, TLS SNIs, DNS qnames.
     if !rules.eve_alerts.is_empty() {
-        let mut all_hosts: BTreeSet<String> = BTreeSet::new();
+        let mut all_hosts: HashSet<String> = HashSet::new();
         for txn in txns {
             if let Some(h) = normalize_domain_name(&txn.host) {
                 all_hosts.insert(h);
@@ -2893,6 +3665,23 @@ pub fn match_ioc_rules_cancellable(
         }
         all_hosts.extend(seen_sni_domains.iter().cloned());
         all_hosts.extend(seen_dns_domains.iter().cloned());
+        let mut all_host_suffixes: HashSet<String> =
+            HashSet::with_capacity(all_hosts.len().saturating_mul(2));
+        for host in &all_hosts {
+            all_host_suffixes.insert(host.clone());
+            for (pos, _) in host.match_indices('.') {
+                all_host_suffixes.insert(host[pos + 1..].to_string());
+            }
+        }
+        let mut eve_stream_index: HashMap<(IpAddr, IpAddr), Vec<usize>> = HashMap::new();
+        for (pos, st) in index.streams.iter().enumerate() {
+            let s = st.src_ip.to_canonical();
+            let d = st.dst_ip.to_canonical();
+            eve_stream_index.entry((s, d)).or_default().push(pos);
+            if s != d {
+                eve_stream_index.entry((d, s)).or_default().push(pos);
+            }
+        }
 
         for (eve_idx, eve) in rules.eve_alerts.iter().enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -2911,29 +3700,48 @@ pub fn match_ioc_rules_cancellable(
             let mut matched = false;
 
             // Exact stream tuple match (src, dst, optional dest_port).
-            if let (Some(es), Some(ed)) = (eve_src, eve_dst) {
-                for st in &index.streams {
-                    let s_canon = st.src_ip.to_canonical();
-                    let d_canon = st.dst_ip.to_canonical();
+            if let (Some(es), Some(ed)) = (eve_src, eve_dst)
+                && let Some(candidates) = eve_stream_index.get(&(es, ed))
+            {
+                for &pos in candidates {
+                    let Some(st) = index.streams.get(pos) else {
+                        continue;
+                    };
                     let port_ok = eve
                         .dest_port
                         .is_none_or(|p| p == st.dst_port || p == st.src_port);
-                    let dir_ok =
-                        (s_canon == es && d_canon == ed) || (s_canon == ed && d_canon == es);
-                    if dir_ok && port_ok {
-                        collector.push(IocMatch {
+                    if !port_ok {
+                        continue;
+                    }
+                    let es_s = es.to_string();
+                    let ed_s = ed.to_string();
+                    let flow_value = format!(
+                        "{es} -> {ed}{}",
+                        eve.dest_port.map(|p| format!(":{p}")).unwrap_or_default()
+                    );
+                    matched = true;
+                    if collector.claim(
+                        IocMatchKind::SuricataEve,
+                        IocMatchTarget::Stream,
+                        MatchRuleRef::Eve(eve_idx),
+                        "flow",
+                        &flow_value,
+                        Some(st.id),
+                        Some(st.first_pkt.saturating_add(1)),
+                        Some(&es_s),
+                        Some(&ed_s),
+                        None,
+                    ) {
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::SuricataEve,
                             target: IocMatchTarget::Stream,
                             rule_id: format!("eve-{}", eve_idx + 1),
                             title: eve.signature.clone(),
                             severity: eve.severity,
                             matched_field: "flow".to_string(),
-                            matched_value: format!(
-                                "{es} -> {ed}{}",
-                                eve.dest_port.map(|p| format!(":{p}")).unwrap_or_default()
-                            ),
-                            src_ip: Some(es.to_string()),
-                            dst_ip: Some(ed.to_string()),
+                            matched_value: flow_value,
+                            src_ip: Some(es_s),
+                            dst_ip: Some(ed_s),
                             stream_id: Some(st.id),
                             frame_number: Some(st.first_pkt.saturating_add(1)),
                             artifact_sha256: None,
@@ -2947,9 +3755,8 @@ pub fn match_ioc_rules_cancellable(
                                 eve.signature, st.id
                             ),
                         });
-                        matched = true;
-                        break;
                     }
+                    break;
                 }
             }
 
@@ -2959,16 +3766,37 @@ pub fn match_ioc_rules_cancellable(
                     ("tls.sni", eve.sni.as_deref()),
                     ("dns.rrname", eve.rrname.as_deref()),
                 ] {
-                    if let Some(d) = dom_opt
-                        && all_hosts.iter().any(|h| domain_eq_or_sub(d, h))
-                    {
-                        collector.push(IocMatch {
+                    let Some(d) = dom_opt else {
+                        continue;
+                    };
+                    let Some(nd) = normalize_domain_name(d) else {
+                        continue;
+                    };
+                    let q = nd.strip_prefix('.').unwrap_or(&nd);
+                    if q.is_empty() || !all_host_suffixes.contains(q) {
+                        continue;
+                    }
+                    matched = true;
+                    let target = match dom_field {
+                        "http.hostname" => IocMatchTarget::HttpTxn,
+                        "tls.sni" => IocMatchTarget::Tls,
+                        _ => IocMatchTarget::Dns,
+                    };
+                    if collector.claim(
+                        IocMatchKind::SuricataEve,
+                        target,
+                        MatchRuleRef::Eve(eve_idx),
+                        dom_field,
+                        d,
+                        None,
+                        None,
+                        eve.src_ip.as_deref(),
+                        eve.dest_ip.as_deref(),
+                        None,
+                    ) {
+                        collector.commit(IocMatch {
                             kind: IocMatchKind::SuricataEve,
-                            target: match dom_field {
-                                "http.hostname" => IocMatchTarget::HttpTxn,
-                                "tls.sni" => IocMatchTarget::Tls,
-                                _ => IocMatchTarget::Dns,
-                            },
+                            target,
                             rule_id: format!("eve-{}", eve_idx + 1),
                             title: eve.signature.clone(),
                             severity: eve.severity,
@@ -2989,9 +3817,8 @@ pub fn match_ioc_rules_cancellable(
                                 eve.signature
                             ),
                         });
-                        matched = true;
-                        break;
                     }
+                    break;
                 }
             }
 
@@ -2999,26 +3826,43 @@ pub fn match_ioc_rules_cancellable(
                 for ip_opt in [eve_src, eve_dst].into_iter().flatten() {
                     if let Some((sid, frame)) = ep_first_seen.get(&ip_opt) {
                         let ip_str = ip_opt.to_string();
-                        collector.push(IocMatch {
-                            kind: IocMatchKind::SuricataEve,
-                            target: IocMatchTarget::Endpoint,
-                            rule_id: format!("eve-{}", eve_idx + 1),
-                            title: eve.signature.clone(),
-                            severity: eve.severity,
-                            matched_field: "ip".to_string(),
-                            matched_value: ip_str.clone(),
-                            src_ip: eve.src_ip.clone().or(Some(ip_str.clone())),
-                            dst_ip: eve.dest_ip.clone(),
-                            stream_id: *sid,
-                            frame_number: Some(*frame),
-                            artifact_sha256: None,
-                            host_process: None,
-                            host_pid: None,
-                            host_ts: eve.timestamp.clone(),
-                            host_source: Some("Suricata EVE".to_string()),
-                            tags: Vec::new(),
-                            detail: format!("Suricata 告警 `{}` 命中端点 {ip_str}", eve.signature),
-                        });
+                        let src_for_match = eve.src_ip.clone().or_else(|| Some(ip_str.clone()));
+                        if collector.claim(
+                            IocMatchKind::SuricataEve,
+                            IocMatchTarget::Endpoint,
+                            MatchRuleRef::Eve(eve_idx),
+                            "ip",
+                            &ip_str,
+                            *sid,
+                            Some(*frame),
+                            src_for_match.as_deref(),
+                            eve.dest_ip.as_deref(),
+                            None,
+                        ) {
+                            collector.commit(IocMatch {
+                                kind: IocMatchKind::SuricataEve,
+                                target: IocMatchTarget::Endpoint,
+                                rule_id: format!("eve-{}", eve_idx + 1),
+                                title: eve.signature.clone(),
+                                severity: eve.severity,
+                                matched_field: "ip".to_string(),
+                                matched_value: ip_str.clone(),
+                                src_ip: src_for_match,
+                                dst_ip: eve.dest_ip.clone(),
+                                stream_id: *sid,
+                                frame_number: Some(*frame),
+                                artifact_sha256: None,
+                                host_process: None,
+                                host_pid: None,
+                                host_ts: eve.timestamp.clone(),
+                                host_source: Some("Suricata EVE".to_string()),
+                                tags: Vec::new(),
+                                detail: format!(
+                                    "Suricata 告警 `{}` 命中端点 {ip_str}",
+                                    eve.signature
+                                ),
+                            });
+                        }
                         break;
                     }
                 }
@@ -3313,6 +4157,7 @@ mod tests {
             streams,
             secrets: Vec::new(),
             stats: CaptureStats::default(),
+            capture_identity: None,
         };
         let txns = vec![HttpTransaction {
             stream_id: 0,
@@ -3457,6 +4302,11 @@ detection:
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         extend_storyline_with_ioc(&mut sl, &report);
         assert!(!sl.events.is_empty());
@@ -3715,6 +4565,11 @@ detection:
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         let rep = IocMatchReport {
             matches: vec![IocMatch {

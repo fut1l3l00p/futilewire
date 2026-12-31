@@ -9,7 +9,7 @@ use futilewire_core::{
     MAX_EXTERNAL_TOOLS, MAX_EXTRACTED_ARTIFACTS, MAX_PREVIEW_HEX_PAGE_BYTES,
     MAX_PREVIEW_IMAGE_BYTES, MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_PIXELS,
     MAX_PREVIEW_TEXT_BYTES, MAX_PREVIEW_TEXT_LINES, NoiseDecision, NoiseSafetySignals,
-    NoiseWhitelistConfig, PePreview, WebFinding, WebshellFinding, YaraMatch,
+    NoiseWhitelistConfig, PePreview, TextPreview, WebFinding, WebshellFinding, YaraMatch,
     carve_polyglot_children_with_budget, default_quarantine_dir, inspect_image_metadata,
     is_dangerous_extension, normalize_external_tools, parse_pe_sections, preview_hex_page,
     preview_text, sanitize_terminal_inline, web_audit::Severity, write_quarantined_artifact,
@@ -60,6 +60,9 @@ pub enum WorkbenchAction {
     LoadDefaultClues,
     RescanArtifacts,
     CancelScan,
+    CarvePolyglotChildren {
+        children: Vec<ExtractedArtifact>,
+    },
     QuarantinedFile(PathBuf),
     QuarantineCleaned,
     DecodeImagePreview {
@@ -103,6 +106,62 @@ struct CachedImagePreview {
     loading: bool,
 }
 
+type ArtifactCacheIdentity = (usize, usize, usize, usize, usize);
+
+struct ArtifactSearchMeta {
+    filename_lower: String,
+    detected_mime_lower: String,
+    declared_mime_lower: String,
+    sha256_lower: String,
+    ioc_hit: bool,
+}
+
+struct ArtifactMetaCache {
+    identity: ArtifactCacheIdentity,
+    metas: Vec<ArtifactSearchMeta>,
+}
+
+struct ArtifactFilterCache {
+    identity: ArtifactCacheIdentity,
+    search: String,
+    filter: ArtifactFilter,
+    risk_only: bool,
+    visible: Vec<usize>,
+}
+
+struct HttpTreeCacheKey {
+    path_ptr: usize,
+    path_len: usize,
+    txn_ptr: usize,
+    txn_len: usize,
+    web_ptr: usize,
+    web_len: usize,
+    shell_ptr: usize,
+    shell_len: usize,
+    artifacts_ptr: usize,
+    artifacts_len: usize,
+    streams_ptr: usize,
+    streams_len: usize,
+    hide_404: bool,
+    fold_static: bool,
+    http_search: String,
+    whitelist: NoiseWhitelistConfig,
+}
+
+struct CachedHttpTreeRow {
+    path_idx: usize,
+    decision: NoiseDecision,
+    has_safety_exemption: bool,
+    filter_expr: String,
+}
+
+struct HttpTreeCache {
+    key: HttpTreeCacheKey,
+    rows: Vec<CachedHttpTreeRow>,
+    suppressed_cnt: usize,
+    exempt_cnt: usize,
+}
+
 pub struct WorkbenchState {
     pub sub_tab: WorkbenchSubTab,
     pub artifact_filter: ArtifactFilter,
@@ -112,7 +171,16 @@ pub struct WorkbenchState {
     pub preview_mode: PreviewMode,
     pub preview_hex_offset: usize,
     cached_image: Option<CachedImagePreview>,
+    image_decode_inflight: Option<(usize, String)>,
+    cached_text: Option<((usize, String), TextPreview)>,
+    cached_hex: Option<((usize, String, usize), String)>,
     cached_pe: Option<((usize, String), Option<PePreview>)>,
+    artifact_meta_cache: Option<ArtifactMetaCache>,
+    artifact_filter_cache: Option<ArtifactFilterCache>,
+    http_tree_cache: Option<HttpTreeCache>,
+    selected_artifact_sha: Option<String>,
+    last_artifacts_sig: Option<(usize, usize)>,
+    yara_match_sha: HashMap<usize, String>,
     pub export_preserve_name: bool,
     pub confirm_clean_quarantine: Option<(usize, u64)>, // (managed_file_count, total_bytes)
     pub status_msg: Option<(String, bool)>,             // (message, is_error)
@@ -156,7 +224,16 @@ impl Default for WorkbenchState {
             preview_mode: PreviewMode::Hex,
             preview_hex_offset: 0,
             cached_image: None,
+            image_decode_inflight: None,
+            cached_text: None,
+            cached_hex: None,
             cached_pe: None,
+            artifact_meta_cache: None,
+            artifact_filter_cache: None,
+            http_tree_cache: None,
+            selected_artifact_sha: None,
+            last_artifacts_sig: None,
+            yara_match_sha: HashMap::new(),
             export_preserve_name: false,
             confirm_clean_quarantine: None,
             status_msg: None,
@@ -190,12 +267,21 @@ impl WorkbenchState {
     /// Clear all per-capture selection, preview textures, bookmarks, and YARA state.
     pub fn reset_for_new_capture(&mut self) {
         self.selected_artifact_idx = None;
+        self.selected_artifact_sha = None;
         self.preview_hex_offset = 0;
         self.cached_image = None;
+        self.image_decode_inflight = None;
+        self.cached_text = None;
+        self.cached_hex = None;
         self.cached_pe = None;
+        self.artifact_meta_cache = None;
+        self.artifact_filter_cache = None;
+        self.http_tree_cache = None;
+        self.last_artifacts_sig = None;
         self.confirm_clean_quarantine = None;
         self.status_msg = None;
         self.yara_matches.clear();
+        self.yara_match_sha.clear();
         self.yara_scanning = false;
         self.yara_status = None;
         self.bookmarks.clear();
@@ -212,6 +298,9 @@ impl WorkbenchState {
         key: (usize, String),
         payload: DecodedImagePayload,
     ) {
+        if self.image_decode_inflight.as_ref() == Some(&key) {
+            self.image_decode_inflight = None;
+        }
         if self.cached_image.as_ref().is_none_or(|c| c.key != key) {
             return;
         }
@@ -233,8 +322,185 @@ impl WorkbenchState {
 
     fn clear_preview_cache(&mut self) {
         self.cached_image = None;
+        self.cached_text = None;
+        self.cached_hex = None;
         self.cached_pe = None;
         self.preview_hex_offset = 0;
+    }
+
+    fn reconcile_artifacts(&mut self, artifacts: &[ExtractedArtifact]) {
+        let sig = (artifacts.as_ptr() as usize, artifacts.len());
+        if self.last_artifacts_sig != Some(sig) {
+            let had_previous = self.last_artifacts_sig.is_some();
+            self.last_artifacts_sig = Some(sig);
+            if had_previous {
+                let old_matches = std::mem::take(&mut self.yara_matches);
+                let old_sha = std::mem::take(&mut self.yara_match_sha);
+                let mut remapped_matches = HashMap::new();
+                let mut remapped_sha = HashMap::new();
+                for (old_id, matches) in old_matches {
+                    if let Some(sha) = old_sha.get(&old_id)
+                        && let Some(art) = artifacts.iter().find(|a| &a.sha256 == sha)
+                    {
+                        remapped_matches.entry(art.id).or_insert(matches);
+                        remapped_sha.insert(art.id, sha.clone());
+                    }
+                }
+                self.yara_matches = remapped_matches;
+                self.yara_match_sha = remapped_sha;
+                self.artifact_meta_cache = None;
+                self.artifact_filter_cache = None;
+                self.http_tree_cache = None;
+                self.clear_preview_cache();
+            }
+        }
+
+        let selected_sha = self.selected_artifact_sha.clone();
+        if let Some(idx) = self.selected_artifact_idx {
+            let current_sha = artifacts.get(idx).map(|a| a.sha256.as_str());
+            match (selected_sha.as_deref(), current_sha) {
+                (Some(sha), Some(cur)) if sha == cur => {}
+                (Some(sha), _) => {
+                    if let Some(new_idx) = artifacts.iter().position(|a| a.sha256 == sha) {
+                        self.selected_artifact_idx = Some(new_idx);
+                    } else {
+                        self.selected_artifact_idx = None;
+                        self.selected_artifact_sha = None;
+                    }
+                    self.clear_preview_cache();
+                }
+                (None, Some(cur)) => {
+                    self.selected_artifact_sha = Some(cur.to_string());
+                }
+                (None, None) => {
+                    self.selected_artifact_idx = None;
+                    self.clear_preview_cache();
+                }
+            }
+        } else if self.selected_artifact_sha.take().is_some() {
+            self.clear_preview_cache();
+        }
+
+        if !self.yara_matches.is_empty() {
+            self.yara_match_sha
+                .retain(|id, _| self.yara_matches.contains_key(id));
+            let missing: Vec<usize> = self
+                .yara_matches
+                .keys()
+                .copied()
+                .filter(|id| !self.yara_match_sha.contains_key(id))
+                .collect();
+            for id in missing {
+                if let Some(art) = artifacts.iter().find(|a| a.id == id) {
+                    self.yara_match_sha.insert(id, art.sha256.clone());
+                } else {
+                    self.yara_matches.remove(&id);
+                }
+            }
+        } else if !self.yara_match_sha.is_empty() {
+            self.yara_match_sha.clear();
+        }
+    }
+
+    fn ensure_artifact_caches(
+        &mut self,
+        artifacts: &[ExtractedArtifact],
+        ioc_report: Option<&IocMatchReport>,
+    ) {
+        let (ioc_ptr, matched_ptr, matched_len) = match ioc_report {
+            Some(report) => (
+                report as *const IocMatchReport as usize,
+                report.matched_artifact_sha256s.as_ptr() as usize,
+                report.matched_artifact_sha256s.len(),
+            ),
+            None => (0, 0, 0),
+        };
+        let identity: ArtifactCacheIdentity = (
+            artifacts.as_ptr() as usize,
+            artifacts.len(),
+            ioc_ptr,
+            matched_ptr,
+            matched_len,
+        );
+        if self
+            .artifact_meta_cache
+            .as_ref()
+            .is_none_or(|cache| cache.identity != identity)
+        {
+            let matched: Option<HashSet<String>> = ioc_report.map(|report| {
+                report
+                    .matched_artifact_sha256s
+                    .iter()
+                    .map(|sha| sha.to_ascii_lowercase())
+                    .collect()
+            });
+            let metas = artifacts
+                .iter()
+                .map(|a| {
+                    let sha256_lower = a.sha256.to_ascii_lowercase();
+                    let ioc_hit = !sha256_lower.is_empty()
+                        && matched
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&sha256_lower));
+                    ArtifactSearchMeta {
+                        filename_lower: a.filename.to_ascii_lowercase(),
+                        detected_mime_lower: a.detected_mime.to_ascii_lowercase(),
+                        declared_mime_lower: a.declared_mime.to_ascii_lowercase(),
+                        sha256_lower,
+                        ioc_hit,
+                    }
+                })
+                .collect();
+            self.artifact_meta_cache = Some(ArtifactMetaCache { identity, metas });
+            self.artifact_filter_cache = None;
+        }
+
+        let filter_stale = match &self.artifact_filter_cache {
+            Some(cache) => {
+                cache.identity != identity
+                    || cache.search != self.artifact_search
+                    || cache.filter != self.artifact_filter
+                    || cache.risk_only != self.risk_only
+            }
+            None => true,
+        };
+        if filter_stale {
+            let needle = self.artifact_search.trim().to_ascii_lowercase();
+            let visible = if let Some(meta_cache) = &self.artifact_meta_cache {
+                artifacts
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, a)| {
+                        let meta = meta_cache.metas.get(idx)?;
+                        let src_ok = match self.artifact_filter {
+                            ArtifactFilter::All => true,
+                            ArtifactFilter::HttpResp => a.source == ArtifactSource::HttpResponse,
+                            ArtifactFilter::Upload => a.source == ArtifactSource::HttpUpload,
+                            ArtifactFilter::Ftp => a.source == ArtifactSource::FtpData,
+                            ArtifactFilter::Smtp => a.source == ArtifactSource::SmtpAttachment,
+                            ArtifactFilter::Obex => a.source == ArtifactSource::BluetoothObex,
+                            ArtifactFilter::Carved => a.source == ArtifactSource::CarvedPolyglot,
+                        };
+                        let risk_ok = !self.risk_only || !a.risks.is_empty() || meta.ioc_hit;
+                        let text_ok = needle.is_empty()
+                            || meta.filename_lower.contains(&needle)
+                            || meta.detected_mime_lower.contains(&needle)
+                            || meta.declared_mime_lower.contains(&needle)
+                            || meta.sha256_lower.contains(&needle);
+                        (src_ok && risk_ok && text_ok).then_some(idx)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.artifact_filter_cache = Some(ArtifactFilterCache {
+                identity,
+                search: self.artifact_search.clone(),
+                filter: self.artifact_filter,
+                risk_only: self.risk_only,
+                visible,
+            });
+        }
     }
 }
 
@@ -246,6 +512,52 @@ pub(crate) fn is_quarantine_managed_file(name: &str) -> bool {
         return prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit());
     }
     false
+}
+
+/// Validate the default quarantine directory for cleanup.
+/// Returns `Ok(true)` for an existing real directory, `Ok(false)` when absent.
+fn check_quarantine_dir(qdir: &std::path::Path) -> Result<bool, String> {
+    futilewire_core::fs_safe::validate_ancestors_real_dirs(qdir, "隔离目录")
+        .map_err(|e| format!("隔离目录校验失败：{e}"))?;
+    match std::fs::symlink_metadata(qdir) {
+        Ok(meta) => {
+            if futilewire_core::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir()
+            {
+                Err(format!(
+                    "安全拒绝：隔离目录是符号链接、重解析点或非目录：{}",
+                    sanitize_terminal_inline(&qdir.display().to_string())
+                ))
+            } else {
+                Ok(true)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("读取隔离目录元数据失败：{err}")),
+    }
+}
+
+fn escape_filter_string(input: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0x7f {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub(crate) fn decode_bounded_image(data: &[u8]) -> DecodedImagePayload {
@@ -376,7 +688,7 @@ pub fn show_workbench(
     t: &ThemeTokens,
     cap: &CaptureIndex,
     evidence_capture_path: &std::path::Path,
-    artifacts: &mut Vec<ExtractedArtifact>,
+    artifacts: &[ExtractedArtifact],
     http_paths: &[HttpPathNode],
     http_txns: &[HttpTransaction],
     web_findings: &[WebFinding],
@@ -498,7 +810,7 @@ fn show_artifacts_tab(
     t: &ThemeTokens,
     cap: &CaptureIndex,
     evidence_capture_path: &std::path::Path,
-    artifacts: &mut Vec<ExtractedArtifact>,
+    artifacts: &[ExtractedArtifact],
     external_tools: &mut Vec<ExternalToolConfig>,
     ioc_report: Option<&IocMatchReport>,
     last_handoff_dir: Option<&std::path::Path>,
@@ -507,6 +819,8 @@ fn show_artifacts_tab(
 ) -> Option<WorkbenchAction> {
     let capture_path = evidence_capture_path;
     let mut action = None;
+    let mut image_request_emitted = false;
+    state.reconcile_artifacts(artifacts);
 
     // Filter + export toolbar
     card_frame(t).show(ui, |ui| {
@@ -712,7 +1026,8 @@ fn show_artifacts_tab(
                             }
                             let cand = default_quarantine_dir().join(format!("{sha_low}.bin"));
                             let meta = std::fs::symlink_metadata(&cand).ok()?;
-                            (meta.file_type().is_file() && !meta.file_type().is_symlink())
+                            (meta.file_type().is_file()
+                                && !futilewire_core::fs_safe::is_symlink_or_reparse(&meta))
                                 .then_some(cand)
                         });
                     let target_file = selected_quarantine.or_else(|| {
@@ -876,36 +1191,13 @@ fn show_artifacts_tab(
 
     ui.add_space(8.0);
 
-    let needle = state.artifact_search.trim().to_ascii_lowercase();
-    let visible: Vec<usize> = artifacts
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| {
-            let src_ok = match state.artifact_filter {
-                ArtifactFilter::All => true,
-                ArtifactFilter::HttpResp => a.source == ArtifactSource::HttpResponse,
-                ArtifactFilter::Upload => a.source == ArtifactSource::HttpUpload,
-                ArtifactFilter::Ftp => a.source == ArtifactSource::FtpData,
-                ArtifactFilter::Smtp => a.source == ArtifactSource::SmtpAttachment,
-                ArtifactFilter::Obex => a.source == ArtifactSource::BluetoothObex,
-                ArtifactFilter::Carved => a.source == ArtifactSource::CarvedPolyglot,
-            };
-            let ioc_hit = ioc_report.is_some_and(|r| {
-                let sha = a.sha256.to_ascii_lowercase();
-                !sha.is_empty() && r.matched_artifact_sha256s.contains(&sha)
-            });
-            let risk_ok = !state.risk_only || !a.risks.is_empty() || ioc_hit;
-            let text_ok = needle.is_empty()
-                || a.filename.to_ascii_lowercase().contains(&needle)
-                || a.detected_mime.to_ascii_lowercase().contains(&needle)
-                || a.declared_mime.to_ascii_lowercase().contains(&needle)
-                || a.sha256.to_ascii_lowercase().contains(&needle);
-            src_ok && risk_ok && text_ok
-        })
-        .map(|(i, _)| i)
-        .collect();
+    state.ensure_artifact_caches(artifacts, ioc_report);
+    let visible_len = state
+        .artifact_filter_cache
+        .as_ref()
+        .map_or(0, |cache| cache.visible.len());
 
-    if visible.is_empty() {
+    if visible_len == 0 {
         card_frame(t).show(ui, |ui| {
             ui.label(
                 RichText::new("当前筛选下没有提取到文件（支持自动提取 HTTP 响应/图片/上传、FTP 文件与 SMTP 附件）。")
@@ -951,8 +1243,14 @@ fn show_artifacts_tab(
                 }
             })
             .body(|body| {
-                body.rows(23.0, visible.len(), |mut row| {
-                    let real_idx = visible[row.index()];
+                body.rows(23.0, visible_len, |mut row| {
+                    let Some(&real_idx) = state
+                        .artifact_filter_cache
+                        .as_ref()
+                        .and_then(|cache| cache.visible.get(row.index()))
+                    else {
+                        return;
+                    };
                     let a = &artifacts[real_idx];
                     let selected = state.selected_artifact_idx == Some(real_idx);
                     row.set_selected(selected);
@@ -1072,10 +1370,11 @@ fn show_artifacts_tab(
                             .clicked();
                     });
                     row.col(|ui| {
-                        let ioc_hit = ioc_report.is_some_and(|r| {
-                            let sha = a.sha256.to_ascii_lowercase();
-                            !sha.is_empty() && r.matched_artifact_sha256s.contains(&sha)
-                        });
+                        let ioc_hit = state
+                            .artifact_meta_cache
+                            .as_ref()
+                            .and_then(|cache| cache.metas.get(real_idx))
+                            .is_some_and(|meta| meta.ioc_hit);
                         if a.risks.is_empty() && !ioc_hit {
                             clicked |= ui
                                 .add(
@@ -1139,6 +1438,7 @@ fn show_artifacts_tab(
                     });
                     if clicked && state.selected_artifact_idx != Some(real_idx) {
                         state.selected_artifact_idx = Some(real_idx);
+                        state.selected_artifact_sha = Some(a.sha256.clone());
                         state.clear_preview_cache();
                     }
                 });
@@ -1200,66 +1500,132 @@ fn show_artifacts_tab(
                                 let qdir = default_quarantine_dir();
                                 let mut removed = 0usize;
                                 let mut skipped = 0usize;
-                                if let Ok(entries) = std::fs::read_dir(&qdir) {
-                                    for entry in entries.flatten() {
-                                        let path = entry.path();
-                                        let Ok(link_meta) = std::fs::symlink_metadata(&path) else {
-                                            skipped += 1;
-                                            continue;
-                                        };
-                                        if link_meta.file_type().is_symlink()
-                                            || !link_meta.file_type().is_file()
-                                        {
-                                            skipped += 1;
-                                            continue;
-                                        }
-                                        let managed = path
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .is_some_and(is_quarantine_managed_file);
-                                        if !managed {
-                                            skipped += 1;
-                                            continue;
-                                        }
-                                        #[cfg(unix)]
-                                        {
-                                            use std::os::unix::fs::MetadataExt as _;
-                                            if link_meta.nlink() != 1 {
-                                                skipped += 1;
-                                                continue;
-                                            }
-                                        }
-                                        let mut perms = link_meta.permissions();
-                                        if perms.readonly() {
-                                            #[cfg(unix)]
-                                            {
-                                                use std::os::unix::fs::{
-                                                    MetadataExt as _, PermissionsExt as _,
+                                let mut failed = 0usize;
+                                let mut first_error: Option<String> = None;
+                                let mut dir_error: Option<String> = None;
+                                match check_quarantine_dir(&qdir) {
+                                    Err(err) => dir_error = Some(err),
+                                    Ok(false) => {}
+                                    Ok(true) => match std::fs::read_dir(&qdir) {
+                                        Ok(entries) => {
+                                            for entry in entries {
+                                                let entry = match entry {
+                                                    Ok(entry) => entry,
+                                                    Err(err) => {
+                                                        failed += 1;
+                                                        if first_error.is_none() {
+                                                            first_error = Some(format!(
+                                                                "遍历隔离目录失败：{err}"
+                                                            ));
+                                                        }
+                                                        continue;
+                                                    }
                                                 };
-                                                if let Ok(f) = std::fs::File::open(&path)
-                                                    && let Ok(open_meta) = f.metadata()
-                                                    && open_meta.dev() == link_meta.dev()
-                                                    && open_meta.ino() == link_meta.ino()
-                                                    && open_meta.nlink() == 1
+                                                let path = entry.path();
+                                                let link_meta = match std::fs::symlink_metadata(&path)
                                                 {
-                                                    perms.set_mode(0o600);
-                                                    let _ = f.set_permissions(perms);
-                                                } else {
+                                                    Ok(meta) => meta,
+                                                    Err(err) => {
+                                                        failed += 1;
+                                                        if first_error.is_none() {
+                                                            first_error = Some(format!(
+                                                                "读取条目元数据失败：{err}"
+                                                            ));
+                                                        }
+                                                        continue;
+                                                    }
+                                                };
+                                                if futilewire_core::fs_safe::is_symlink_or_reparse(
+                                                    &link_meta,
+                                                ) || !link_meta.file_type().is_file()
+                                                {
                                                     skipped += 1;
                                                     continue;
                                                 }
-                                            }
-                                            #[cfg(not(unix))]
-                                            {
-                                                #[allow(clippy::permissions_set_readonly_false)]
-                                                perms.set_readonly(false);
-                                                let _ = std::fs::set_permissions(&path, perms);
+                                                let managed = path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .is_some_and(is_quarantine_managed_file);
+                                                if !managed {
+                                                    skipped += 1;
+                                                    continue;
+                                                }
+                                                #[cfg(unix)]
+                                                {
+                                                    use std::os::unix::fs::MetadataExt as _;
+                                                    if link_meta.nlink() != 1 {
+                                                        skipped += 1;
+                                                        continue;
+                                                    }
+                                                }
+                                                let mut perms = link_meta.permissions();
+                                                if perms.readonly() {
+                                                    #[cfg(unix)]
+                                                    {
+                                                        use std::os::unix::fs::{
+                                                            MetadataExt as _,
+                                                            PermissionsExt as _,
+                                                        };
+                                                        if let Ok(f) = std::fs::File::open(&path)
+                                                            && let Ok(open_meta) = f.metadata()
+                                                            && open_meta.dev() == link_meta.dev()
+                                                            && open_meta.ino() == link_meta.ino()
+                                                            && open_meta.nlink() == 1
+                                                        {
+                                                            perms.set_mode(0o600);
+                                                            if let Err(err) = f.set_permissions(perms)
+                                                            {
+                                                                failed += 1;
+                                                                if first_error.is_none() {
+                                                                    first_error = Some(format!(
+                                                                        "移除只读属性失败：{err}"
+                                                                    ));
+                                                                }
+                                                                continue;
+                                                            }
+                                                        } else {
+                                                            skipped += 1;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    #[cfg(not(unix))]
+                                                    {
+                                                        #[allow(
+                                                            clippy::permissions_set_readonly_false
+                                                        )]
+                                                        perms.set_readonly(false);
+                                                        if let Err(err) =
+                                                            std::fs::set_permissions(&path, perms)
+                                                        {
+                                                            failed += 1;
+                                                            if first_error.is_none() {
+                                                                first_error = Some(format!(
+                                                                    "移除只读属性失败：{err}"
+                                                                ));
+                                                            }
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                                match std::fs::remove_file(&path) {
+                                                    Ok(()) => removed += 1,
+                                                    Err(err) => {
+                                                        failed += 1;
+                                                        if first_error.is_none() {
+                                                            first_error = Some(format!(
+                                                                "删除文件失败：{err}"
+                                                            ));
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
-                                        if std::fs::remove_file(&path).is_ok() {
-                                            removed += 1;
+                                        Err(err)
+                                            if err.kind() == std::io::ErrorKind::NotFound => {}
+                                        Err(err) => {
+                                            dir_error = Some(format!("读取隔离目录失败：{err}"));
                                         }
-                                    }
+                                    },
                                 }
                                 state.confirm_clean_quarantine = None;
                                 if removed > 0 {
@@ -1270,13 +1636,28 @@ fn show_artifacts_tab(
                                 } else {
                                     String::new()
                                 };
-                                state.status_msg = Some((
-                                    format!(
-                                        "已清理隔离区 {removed} 个文件{skip_note}（{}）",
-                                        qdir.display()
-                                    ),
-                                    false,
-                                ));
+                                if let Some(err) = dir_error {
+                                    state.status_msg =
+                                        Some((format!("清理隔离区失败：{err}"), true));
+                                } else if failed > 0 {
+                                    let detail = first_error
+                                        .map(|e| format!("（首个错误：{e}）"))
+                                        .unwrap_or_default();
+                                    state.status_msg = Some((
+                                        format!(
+                                            "清理隔离区部分失败：已删除 {removed} 个，失败 {failed} 个{skip_note}{detail}"
+                                        ),
+                                        true,
+                                    ));
+                                } else {
+                                    state.status_msg = Some((
+                                        format!(
+                                            "已清理隔离区 {removed} 个文件{skip_note}（{}）",
+                                            sanitize_terminal_inline(&qdir.display().to_string())
+                                        ),
+                                        false,
+                                    ));
+                                }
                             }
                             if ui.small_button("取消").clicked() {
                                 state.confirm_clean_quarantine = None;
@@ -1401,74 +1782,91 @@ fn show_artifacts_tab(
                                             .color(t.text_muted),
                                     );
                                 } else {
-                                    let pv = preview_text(
-                                        &art.data,
-                                        MAX_PREVIEW_TEXT_BYTES,
-                                        MAX_PREVIEW_TEXT_LINES,
-                                    );
-                                    if pv.truncated || pv.lossy_utf8 {
-                                        let mut tags = Vec::new();
-                                        if pv.truncated {
-                                            tags.push(format!(
-                                                "已截断（展示 {}/{} B，上限 {} 行）",
-                                                pv.byte_len, pv.total_bytes, MAX_PREVIEW_TEXT_LINES
-                                            ));
-                                        }
-                                        if pv.lossy_utf8 {
-                                            tags.push("含非 UTF-8 字节（已替换展示）".to_string());
-                                        }
-                                        ui.label(
-                                            RichText::new(tags.join(" · "))
-                                                .size(10.8)
-                                                .color(t.warn),
+                                    let key = (art.id, art.sha256.clone());
+                                    if state.cached_text.as_ref().is_none_or(|(k, _)| *k != key) {
+                                        let pv = preview_text(
+                                            &art.data,
+                                            MAX_PREVIEW_TEXT_BYTES,
+                                            MAX_PREVIEW_TEXT_LINES,
                                         );
+                                        state.cached_text = Some((key, pv));
                                     }
-                                    ScrollArea::both()
-                                        .id_salt("artifact_text_preview")
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&pv.text)
-                                                        .monospace()
-                                                        .size(11.3)
-                                                        .color(t.text_primary),
-                                                )
-                                                .selectable(true)
-                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                    if let Some((_, pv)) = state.cached_text.as_ref() {
+                                        if pv.truncated || pv.lossy_utf8 {
+                                            let mut tags = Vec::new();
+                                            if pv.truncated {
+                                                tags.push(format!(
+                                                    "已截断（展示 {}/{} B，上限 {} 行）",
+                                                    pv.byte_len,
+                                                    pv.total_bytes,
+                                                    MAX_PREVIEW_TEXT_LINES
+                                                ));
+                                            }
+                                            if pv.lossy_utf8 {
+                                                tags.push(
+                                                    "含非 UTF-8 字节（已替换展示）".to_string(),
+                                                );
+                                            }
+                                            ui.label(
+                                                RichText::new(tags.join(" · "))
+                                                    .size(10.8)
+                                                    .color(t.warn),
                                             );
-                                        });
+                                        }
+                                        ScrollArea::both()
+                                            .id_salt("artifact_text_preview")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&pv.text)
+                                                            .monospace()
+                                                            .size(11.3)
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .selectable(true)
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            });
+                                    }
                                 }
                             }
                             PreviewMode::Hex => {
-                                let page = preview_hex_page(
-                                    &art.data,
-                                    state.preview_hex_offset,
-                                    MAX_PREVIEW_HEX_PAGE_BYTES,
-                                );
-                                if page.lines.is_empty() {
-                                    ui.label(
-                                        RichText::new("该位置无原始字节载荷")
-                                            .color(t.text_muted)
-                                            .small(),
+                                let key =
+                                    (art.id, art.sha256.clone(), state.preview_hex_offset);
+                                if state.cached_hex.as_ref().is_none_or(|(k, _)| *k != key) {
+                                    let page = preview_hex_page(
+                                        &art.data,
+                                        state.preview_hex_offset,
+                                        MAX_PREVIEW_HEX_PAGE_BYTES,
                                     );
-                                } else {
                                     let dumped = page.lines.join("\n");
-                                    ScrollArea::both()
-                                        .id_salt("artifact_hex_preview")
-                                        .auto_shrink([false, false])
-                                        .show(ui, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&dumped)
-                                                        .monospace()
-                                                        .size(11.3)
-                                                        .color(t.text_primary),
-                                                )
-                                                .selectable(true)
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        });
+                                    state.cached_hex = Some((key, dumped));
+                                }
+                                if let Some((_, dumped)) = state.cached_hex.as_ref() {
+                                    if dumped.is_empty() {
+                                        ui.label(
+                                            RichText::new("该位置无原始字节载荷")
+                                                .color(t.text_muted)
+                                                .small(),
+                                        );
+                                    } else {
+                                        ScrollArea::both()
+                                            .id_salt("artifact_hex_preview")
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(dumped)
+                                                            .monospace()
+                                                            .size(11.3)
+                                                            .color(t.text_primary),
+                                                    )
+                                                    .selectable(true)
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            });
+                                    }
                                 }
                             }
                             PreviewMode::Image => {
@@ -1478,13 +1876,22 @@ fn show_artifacts_tab(
                                 if needs_request {
                                     if !art.content_retained || art.data.is_empty() {
                                         state.cached_image = Some(CachedImagePreview {
-                                            key,
+                                            key: key.clone(),
                                             texture: None,
                                             meta_line: String::new(),
                                             error: Some("无可用内容字节可供图片预览".to_string()),
                                             loading: false,
                                         });
-                                    } else {
+                                    } else if state.image_decode_inflight.as_ref() == Some(&key) {
+                                        state.cached_image = Some(CachedImagePreview {
+                                            key: key.clone(),
+                                            texture: None,
+                                            meta_line: String::new(),
+                                            error: None,
+                                            loading: true,
+                                        });
+                                    } else if state.image_decode_inflight.is_none() {
+                                        state.image_decode_inflight = Some(key.clone());
                                         state.cached_image = Some(CachedImagePreview {
                                             key: key.clone(),
                                             texture: None,
@@ -1497,38 +1904,56 @@ fn show_artifacts_tab(
                                             artifact_id: art.id,
                                             sha256: art.sha256.clone(),
                                         });
+                                        image_request_emitted = true;
                                     }
                                 }
-                                if let Some(ref cached) = state.cached_image {
-                                    if !cached.meta_line.is_empty() {
-                                        ui.label(
-                                            RichText::new(&cached.meta_line)
-                                                .size(11.0)
-                                                .color(t.text_secondary),
-                                        );
-                                    }
-                                    if cached.loading {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
+                                if state
+                                    .cached_image
+                                    .as_ref()
+                                    .is_some_and(|cached| cached.key == key)
+                                {
+                                    if let Some(ref cached) = state.cached_image {
+                                        if !cached.meta_line.is_empty() {
                                             ui.label(
-                                                RichText::new("后台安全解码图片中...")
-                                                    .size(11.2)
-                                                    .color(t.text_muted),
+                                                RichText::new(&cached.meta_line)
+                                                    .size(11.0)
+                                                    .color(t.text_secondary),
                                             );
-                                        });
-                                    } else if let Some(ref err) = cached.error {
-                                        ui.label(RichText::new(err).size(11.2).color(t.warn));
-                                    } else if let Some(ref tex) = cached.texture {
-                                        ScrollArea::both()
-                                            .id_salt("artifact_image_preview")
-                                            .auto_shrink([false, false])
-                                            .show(ui, |ui| {
-                                                let sz = tex.resolution_vec2();
-                                                let max_w = ui.available_width().max(120.0);
-                                                let scale = (max_w / sz.x.max(1.0)).min(1.0);
-                                                ui.image((tex.id(), sz * scale));
+                                        }
+                                        if cached.loading {
+                                            ui.horizontal(|ui| {
+                                                ui.spinner();
+                                                ui.label(
+                                                    RichText::new("后台安全解码图片中...")
+                                                        .size(11.2)
+                                                        .color(t.text_muted),
+                                                );
                                             });
+                                        } else if let Some(ref err) = cached.error {
+                                            ui.label(
+                                                RichText::new(err).size(11.2).color(t.warn),
+                                            );
+                                        } else if let Some(ref tex) = cached.texture {
+                                            ScrollArea::both()
+                                                .id_salt("artifact_image_preview")
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    let sz = tex.resolution_vec2();
+                                                    let max_w = ui.available_width().max(120.0);
+                                                    let scale = (max_w / sz.x.max(1.0)).min(1.0);
+                                                    ui.image((tex.id(), sz * scale));
+                                                });
+                                        }
                                     }
+                                } else if state.image_decode_inflight.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new("等待上一张图片解码完成...")
+                                                .size(11.2)
+                                                .color(t.text_muted),
+                                        );
+                                    });
                                 }
                             }
                             PreviewMode::PeSections => {
@@ -1711,23 +2136,44 @@ fn show_artifacts_tab(
             let qdir = default_quarantine_dir();
             let mut count = 0usize;
             let mut bytes = 0u64;
-            if let Ok(entries) = std::fs::read_dir(&qdir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if let Ok(link_meta) = std::fs::symlink_metadata(&path)
-                        && !link_meta.file_type().is_symlink()
-                        && link_meta.file_type().is_file()
-                        && path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(is_quarantine_managed_file)
-                    {
-                        count += 1;
-                        bytes += link_meta.len();
+            let mut scan_error: Option<String> = None;
+            match check_quarantine_dir(&qdir) {
+                Err(err) => scan_error = Some(err),
+                Ok(false) => {}
+                Ok(true) => match std::fs::read_dir(&qdir) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(err) => {
+                                    scan_error = Some(format!("遍历隔离目录失败：{err}"));
+                                    break;
+                                }
+                            };
+                            let path = entry.path();
+                            if let Ok(link_meta) = std::fs::symlink_metadata(&path)
+                                && !futilewire_core::fs_safe::is_symlink_or_reparse(&link_meta)
+                                && link_meta.file_type().is_file()
+                                && path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(is_quarantine_managed_file)
+                            {
+                                count += 1;
+                                bytes += link_meta.len();
+                            }
+                        }
                     }
-                }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        scan_error = Some(format!("读取隔离目录失败：{err}"));
+                    }
+                },
             }
-            if count == 0 {
+            if let Some(err) = scan_error {
+                state.confirm_clean_quarantine = None;
+                state.status_msg = Some((format!("读取隔离区失败：{err}"), true));
+            } else if count == 0 {
                 state.confirm_clean_quarantine = None;
                 state.status_msg = Some(("隔离区当前没有可清理的受管文件".to_string(), false));
             } else {
@@ -1753,14 +2199,14 @@ fn show_artifacts_tab(
                 &mut rem_bytes,
                 &mut rem_slots,
             );
-            let mut added = 0usize;
+            let mut children = Vec::new();
             for mut child in carved {
                 if existing_hashes.insert(child.sha256.clone()) {
-                    child.id = next_base + added;
-                    artifacts.push(child);
-                    added += 1;
+                    child.id = next_base + children.len();
+                    children.push(child);
                 }
             }
+            let added = children.len();
             state.status_msg = Some((
                 if added > 0 {
                     format!("已从 {parent_name} 剥离出 {added} 个子工件（见「夹带剥离」筛选）")
@@ -1769,7 +2215,15 @@ fn show_artifacts_tab(
                 },
                 false,
             ));
+            if added > 0 {
+                action = Some(WorkbenchAction::CarvePolyglotChildren { children });
+            }
         }
+    }
+
+    if image_request_emitted && !matches!(action, Some(WorkbenchAction::DecodeImagePreview { .. }))
+    {
+        state.image_decode_inflight = None;
     }
 
     action
@@ -1897,171 +2351,238 @@ fn show_http_tree_tab(
 
     ui.add_space(6.0);
 
-    // Index safety signals (suspicious methods, anomalous responses, alerts, polyglots) & IPs.
-    #[derive(Default)]
-    struct PathAggSignals {
-        suspicious_method: Option<String>,
-        anomalous_response: Option<String>,
-        high_alert: Option<String>,
-        polyglot_or_trailing: bool,
-        spoof_reason: Option<String>,
-        ips: Vec<std::net::IpAddr>,
-    }
-
-    let mut path_signals: HashMap<(&str, &str), PathAggSignals> = HashMap::new();
-    for tx in http_txns {
-        let entry = path_signals
-            .entry((tx.host.as_str(), tx.path.as_str()))
-            .or_default();
-        let tx_sig = NoiseSafetySignals::from_http_txn(tx, None);
-        if entry.suspicious_method.is_none() {
-            entry.suspicious_method = tx_sig.suspicious_method;
-        }
-        if entry.anomalous_response.is_none() {
-            entry.anomalous_response = tx_sig.anomalous_response;
-        }
-        if entry.ips.len() < 8
-            && let Some(s) = cap.streams.get(tx.stream_id as usize)
-        {
-            if !entry.ips.contains(&s.src_ip) {
-                entry.ips.push(s.src_ip);
-            }
-            if !entry.ips.contains(&s.dst_ip) {
-                entry.ips.push(s.dst_ip);
-            }
-        }
-    }
-
-    let mut stream_high_alert: HashMap<(u32, &str), String> = HashMap::new();
-    for f in web_findings {
-        if matches!(f.severity, Severity::High | Severity::Critical) {
-            stream_high_alert
-                .entry((f.stream_id, f.path.as_str()))
-                .or_insert_with(|| format!("{}: {}", f.category.label(), f.rule));
-        }
-    }
-    for f in webshell_findings {
-        stream_high_alert
-            .entry((f.stream_id, f.path.as_str()))
-            .or_insert_with(|| format!("Webshell ({})", f.family.label()));
-    }
-
-    let mut polyglot_streams: HashSet<u32> = HashSet::new();
-    let mut spoof_streams: HashSet<u32> = HashSet::new();
-    for a in artifacts {
-        if a.risks
-            .iter()
-            .any(|r| matches!(r, ArtifactRisk::PolyglotTail | ArtifactRisk::EmbeddedMagic))
-        {
-            polyglot_streams.insert(a.stream_id);
-        }
-        if a.risks
-            .iter()
-            .any(|r| matches!(r, ArtifactRisk::ExtMismatch))
-        {
-            spoof_streams.insert(a.stream_id);
-        }
-    }
-
-    for n in http_paths {
-        let entry = path_signals
-            .entry((n.host.as_str(), n.path.as_str()))
-            .or_default();
-        for &sid in &n.stream_ids {
-            if entry.high_alert.is_none()
-                && let Some(a) = stream_high_alert.get(&(sid, n.path.as_str()))
-            {
-                entry.high_alert = Some(a.clone());
-            }
-            if polyglot_streams.contains(&sid) {
-                entry.polyglot_or_trailing = true;
-            }
-            if entry.spoof_reason.is_none() && spoof_streams.contains(&sid) {
-                entry.spoof_reason = Some("提取产物存在魔数/扩展名不匹配".to_string());
-            }
-        }
-    }
-
-    let needle = state.http_search.trim().to_ascii_lowercase();
-    let mut suppressed_cnt = 0usize;
-    let mut exempt_cnt = 0usize;
-    let mut rows: Vec<(&HttpPathNode, NoiseDecision, bool)> = Vec::new();
-    for n in http_paths {
-        let mut sig = NoiseSafetySignals::from_http_path_node(n);
-        let ips = if let Some(agg) = path_signals.get(&(n.host.as_str(), n.path.as_str())) {
-            if sig.suspicious_method.is_none() {
-                sig.suspicious_method = agg.suspicious_method.clone();
-            }
-            if sig.anomalous_response.is_none() {
-                sig.anomalous_response = agg.anomalous_response.clone();
-            }
-            if sig.high_severity_alert.is_none() {
-                sig.high_severity_alert = agg.high_alert.clone();
-            }
-            if agg.polyglot_or_trailing {
-                sig.polyglot_or_trailing = true;
-            }
-            if !sig.spoof_exempt && agg.spoof_reason.is_some() {
-                sig.spoof_exempt = true;
-                sig.spoof_reason = agg.spoof_reason.clone();
-            }
-            agg.ips.as_slice()
-        } else {
-            &[]
-        };
-        let has_safety_exemption = sig.exemption_reason().is_some();
-        if state.hide_404 && n.all_404 && !has_safety_exemption {
-            continue;
-        }
-        if state.fold_static && n.is_static && !has_safety_exemption {
-            continue;
-        }
-        let decision = noise_whitelist.evaluate(
-            (!n.host.is_empty()).then_some(n.host.as_str()),
-            ips,
-            (!n.path.is_empty()).then_some(n.path.as_str()),
-            None,
-            &sig,
-        );
-        match &decision {
-            NoiseDecision::Suppress { .. } => {
-                suppressed_cnt += 1;
-                continue;
-            }
-            NoiseDecision::Exempt { .. } => {
-                exempt_cnt += 1;
-            }
-            NoiseDecision::Keep => {}
-        }
-        if !needle.is_empty()
-            && !n.host.to_ascii_lowercase().contains(&needle)
-            && !n.path.to_ascii_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        rows.push((n, decision, has_safety_exemption));
-    }
-    // Always float spoofed, safety-flagged, and whitelist-exempt anomalies to the top.
-    rows.sort_by_key(|(n, d, has_sig)| {
-        (
-            !(n.spoof_exempt || d.is_exempt() || *has_sig),
-            std::cmp::Reverse(n.count),
-        )
+    let cache_fresh = state.http_tree_cache.as_ref().is_some_and(|cache| {
+        let key = &cache.key;
+        key.path_ptr == http_paths.as_ptr() as usize
+            && key.path_len == http_paths.len()
+            && key.txn_ptr == http_txns.as_ptr() as usize
+            && key.txn_len == http_txns.len()
+            && key.web_ptr == web_findings.as_ptr() as usize
+            && key.web_len == web_findings.len()
+            && key.shell_ptr == webshell_findings.as_ptr() as usize
+            && key.shell_len == webshell_findings.len()
+            && key.artifacts_ptr == artifacts.as_ptr() as usize
+            && key.artifacts_len == artifacts.len()
+            && key.streams_ptr == cap.streams.as_ptr() as usize
+            && key.streams_len == cap.streams.len()
+            && key.hide_404 == state.hide_404
+            && key.fold_static == state.fold_static
+            && key.http_search == state.http_search
+            && key.whitelist == *noise_whitelist
     });
 
-    if suppressed_cnt > 0 || exempt_cnt > 0 {
+    if !cache_fresh {
+        let hide_404 = state.hide_404;
+        let fold_static = state.fold_static;
+        let http_search = state.http_search.clone();
+
+        // Index safety signals (suspicious methods, anomalous responses, alerts, polyglots) & IPs.
+        #[derive(Default)]
+        struct PathAggSignals {
+            suspicious_method: Option<String>,
+            anomalous_response: Option<String>,
+            high_alert: Option<String>,
+            polyglot_or_trailing: bool,
+            spoof_reason: Option<String>,
+            ips: Vec<std::net::IpAddr>,
+        }
+
+        let mut path_signals: HashMap<(&str, &str), PathAggSignals> = HashMap::new();
+        for tx in http_txns {
+            let entry = path_signals
+                .entry((tx.host.as_str(), tx.path.as_str()))
+                .or_default();
+            let tx_sig = NoiseSafetySignals::from_http_txn(tx, None);
+            if entry.suspicious_method.is_none() {
+                entry.suspicious_method = tx_sig.suspicious_method;
+            }
+            if entry.anomalous_response.is_none() {
+                entry.anomalous_response = tx_sig.anomalous_response;
+            }
+            if entry.ips.len() < 8
+                && let Some(s) = cap.streams.get(tx.stream_id as usize)
+            {
+                if !entry.ips.contains(&s.src_ip) {
+                    entry.ips.push(s.src_ip);
+                }
+                if !entry.ips.contains(&s.dst_ip) {
+                    entry.ips.push(s.dst_ip);
+                }
+            }
+        }
+
+        let mut stream_high_alert: HashMap<(u32, &str), String> = HashMap::new();
+        for f in web_findings {
+            if matches!(f.severity, Severity::High | Severity::Critical) {
+                stream_high_alert
+                    .entry((f.stream_id, f.path.as_str()))
+                    .or_insert_with(|| format!("{}: {}", f.category.label(), f.rule));
+            }
+        }
+        for f in webshell_findings {
+            stream_high_alert
+                .entry((f.stream_id, f.path.as_str()))
+                .or_insert_with(|| format!("Webshell ({})", f.family.label()));
+        }
+
+        let mut polyglot_streams: HashSet<u32> = HashSet::new();
+        let mut spoof_streams: HashSet<u32> = HashSet::new();
+        for a in artifacts {
+            if a.risks
+                .iter()
+                .any(|r| matches!(r, ArtifactRisk::PolyglotTail | ArtifactRisk::EmbeddedMagic))
+            {
+                polyglot_streams.insert(a.stream_id);
+            }
+            if a.risks
+                .iter()
+                .any(|r| matches!(r, ArtifactRisk::ExtMismatch))
+            {
+                spoof_streams.insert(a.stream_id);
+            }
+        }
+
+        for n in http_paths {
+            let entry = path_signals
+                .entry((n.host.as_str(), n.path.as_str()))
+                .or_default();
+            for &sid in &n.stream_ids {
+                if entry.high_alert.is_none()
+                    && let Some(a) = stream_high_alert.get(&(sid, n.path.as_str()))
+                {
+                    entry.high_alert = Some(a.clone());
+                }
+                if polyglot_streams.contains(&sid) {
+                    entry.polyglot_or_trailing = true;
+                }
+                if entry.spoof_reason.is_none() && spoof_streams.contains(&sid) {
+                    entry.spoof_reason = Some("提取产物存在魔数/扩展名不匹配".to_string());
+                }
+            }
+        }
+
+        let needle = http_search.trim().to_ascii_lowercase();
+        let mut suppressed_cnt = 0usize;
+        let mut exempt_cnt = 0usize;
+        let mut rows: Vec<CachedHttpTreeRow> = Vec::new();
+        for (path_idx, n) in http_paths.iter().enumerate() {
+            let mut sig = NoiseSafetySignals::from_http_path_node(n);
+            let ips = if let Some(agg) = path_signals.get(&(n.host.as_str(), n.path.as_str())) {
+                if sig.suspicious_method.is_none() {
+                    sig.suspicious_method = agg.suspicious_method.clone();
+                }
+                if sig.anomalous_response.is_none() {
+                    sig.anomalous_response = agg.anomalous_response.clone();
+                }
+                if sig.high_severity_alert.is_none() {
+                    sig.high_severity_alert = agg.high_alert.clone();
+                }
+                if agg.polyglot_or_trailing {
+                    sig.polyglot_or_trailing = true;
+                }
+                if !sig.spoof_exempt && agg.spoof_reason.is_some() {
+                    sig.spoof_exempt = true;
+                    sig.spoof_reason = agg.spoof_reason.clone();
+                }
+                agg.ips.as_slice()
+            } else {
+                &[]
+            };
+            let has_safety_exemption = sig.exemption_reason().is_some();
+            if hide_404 && n.all_404 && !has_safety_exemption {
+                continue;
+            }
+            if fold_static && n.is_static && !has_safety_exemption {
+                continue;
+            }
+            let decision = noise_whitelist.evaluate(
+                (!n.host.is_empty()).then_some(n.host.as_str()),
+                ips,
+                (!n.path.is_empty()).then_some(n.path.as_str()),
+                None,
+                &sig,
+            );
+            match &decision {
+                NoiseDecision::Suppress { .. } => {
+                    suppressed_cnt += 1;
+                    continue;
+                }
+                NoiseDecision::Exempt { .. } => {
+                    exempt_cnt += 1;
+                }
+                NoiseDecision::Keep => {}
+            }
+            if !needle.is_empty()
+                && !n.host.to_ascii_lowercase().contains(&needle)
+                && !n.path.to_ascii_lowercase().contains(&needle)
+            {
+                continue;
+            }
+            rows.push(CachedHttpTreeRow {
+                path_idx,
+                decision,
+                has_safety_exemption,
+                filter_expr: format!(
+                    "http.request.uri contains \"{}\"",
+                    escape_filter_string(&n.path)
+                ),
+            });
+        }
+        // Always float spoofed, safety-flagged, and whitelist-exempt anomalies to the top.
+        rows.sort_by_key(|row| {
+            let n = &http_paths[row.path_idx];
+            (
+                !(n.spoof_exempt || row.decision.is_exempt() || row.has_safety_exemption),
+                std::cmp::Reverse(n.count),
+            )
+        });
+
+        state.http_tree_cache = Some(HttpTreeCache {
+            key: HttpTreeCacheKey {
+                path_ptr: http_paths.as_ptr() as usize,
+                path_len: http_paths.len(),
+                txn_ptr: http_txns.as_ptr() as usize,
+                txn_len: http_txns.len(),
+                web_ptr: web_findings.as_ptr() as usize,
+                web_len: web_findings.len(),
+                shell_ptr: webshell_findings.as_ptr() as usize,
+                shell_len: webshell_findings.len(),
+                artifacts_ptr: artifacts.as_ptr() as usize,
+                artifacts_len: artifacts.len(),
+                streams_ptr: cap.streams.as_ptr() as usize,
+                streams_len: cap.streams.len(),
+                hide_404,
+                fold_static,
+                http_search,
+                whitelist: noise_whitelist.clone(),
+            },
+            rows,
+            suppressed_cnt,
+            exempt_cnt,
+        });
+    }
+
+    let Some(cache) = state.http_tree_cache.as_ref() else {
+        return action;
+    };
+    if cache.suppressed_cnt > 0 || cache.exempt_cnt > 0 {
         ui.label(
             RichText::new(format!(
-                "降噪统计：已折叠 {suppressed_cnt} 条白名单路径 | 安全豁免置顶 {exempt_cnt} 条"
+                "降噪统计：已折叠 {} 条白名单路径 | 安全豁免置顶 {} 条",
+                cache.suppressed_cnt, cache.exempt_cnt
             ))
             .size(11.0)
-            .color(if exempt_cnt > 0 { t.err } else { t.text_muted }),
+            .color(if cache.exempt_cnt > 0 {
+                t.err
+            } else {
+                t.text_muted
+            }),
         );
         ui.add_space(4.0);
     }
 
     card_frame(t).show(ui, |ui| {
-        if rows.is_empty() {
+        if cache.rows.is_empty() {
             ui.label(RichText::new("当前筛选下没有 HTTP 路径记录。").color(t.text_muted));
             return;
         }
@@ -2084,8 +2605,14 @@ fn show_http_tree_tab(
                 }
             })
             .body(|body| {
-                body.rows(23.0, rows.len(), |mut row| {
-                    let (n, ref decision, _has_sig) = rows[row.index()];
+                body.rows(23.0, cache.rows.len(), |mut row| {
+                    let Some(cached_row) = cache.rows.get(row.index()) else {
+                        return;
+                    };
+                    let Some(n) = http_paths.get(cached_row.path_idx) else {
+                        return;
+                    };
+                    let decision = &cached_row.decision;
                     row.col(|ui| {
                         let (lbl, color, tip) = match decision {
                             NoiseDecision::Exempt {
@@ -2123,10 +2650,8 @@ fn show_http_tree_tab(
                             .on_hover_text("点击在包列表中过滤该路径")
                             .clicked()
                         {
-                            action = Some(WorkbenchAction::ApplyFilter(format!(
-                                "http.request.uri contains \"{}\"",
-                                n.path.replace('"', "")
-                            )));
+                            action =
+                                Some(WorkbenchAction::ApplyFilter(cached_row.filter_expr.clone()));
                         }
                     });
                     row.col(|ui| {
@@ -2341,11 +2866,14 @@ fn show_bookmarks_tab(
 /// Safely open a quarantine directory using an absolute OS executable path
 /// after verifying the target is a real directory (not a symlink).
 pub(crate) fn open_dir_safely(dir: &std::path::Path) -> Result<(), String> {
+    futilewire_core::fs_safe::validate_ancestors_real_dirs(dir, "隔离目录")
+        .map_err(|e| e.to_string())?;
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            if futilewire_core::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir()
+            {
                 return Err(format!(
-                    "安全拒绝：隔离目录是符号链接或非目录：{}",
+                    "安全拒绝：隔离目录是符号链接、重解析点或非目录：{}",
                     dir.display()
                 ));
             }
@@ -2375,10 +2903,9 @@ pub(crate) fn open_dir_safely(dir: &std::path::Path) -> Result<(), String> {
         if !explorer.is_file() {
             return Err(format!("未找到系统文件管理器：{}", explorer.display()));
         }
-        std::process::Command::new(explorer)
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        let mut cmd = std::process::Command::new(explorer);
+        cmd.arg(dir);
+        spawn_detached_process(&mut cmd).map_err(|e| format!("打开隔离目录失败：{e}"))?;
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -2387,10 +2914,9 @@ pub(crate) fn open_dir_safely(dir: &std::path::Path) -> Result<(), String> {
         if !open_bin.is_file() {
             return Err("未找到系统命令 /usr/bin/open".to_string());
         }
-        std::process::Command::new(open_bin)
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        let mut cmd = std::process::Command::new(open_bin);
+        cmd.arg(dir);
+        spawn_detached_process(&mut cmd).map_err(|e| format!("打开隔离目录失败：{e}"))?;
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -2400,10 +2926,29 @@ pub(crate) fn open_dir_safely(dir: &std::path::Path) -> Result<(), String> {
             .map(std::path::Path::new)
             .find(|p| p.is_file())
             .ok_or_else(|| "未找到系统命令 /usr/bin/xdg-open".to_string())?;
-        std::process::Command::new(opener)
-            .arg(dir)
-            .spawn()
-            .map_err(|e| format!("打开隔离目录失败：{e}"))?;
+        let mut cmd = std::process::Command::new(opener);
+        cmd.arg(dir);
+        spawn_detached_process(&mut cmd).map_err(|e| format!("打开隔离目录失败：{e}"))?;
         Ok(())
     }
+}
+
+fn spawn_detached_process(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = cmd.spawn()?;
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        drop(child);
+    }
+    Ok(())
 }

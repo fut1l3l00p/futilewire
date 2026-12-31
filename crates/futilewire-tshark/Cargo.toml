@@ -8,3 +8,6 @@ description = "Optional tshark discovery, dynamic -G fields caching, and fallbac
 
 [dependencies]
 serde.workspace = true
+
+[lints]
+workspace = true

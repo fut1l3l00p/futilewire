@@ -22,7 +22,9 @@ use crate::reassembly::seq_before;
 
 pub const MAX_AUTH_EVENTS: usize = 16_384;
 pub const MAX_AUTH_GROUPS: usize = 4_096;
+pub const MAX_LATERAL_SOURCES: usize = 4_096;
 pub const MAX_LATERAL_TARGETS: usize = 4_096;
+pub const MAX_LATERAL_TARGETS_PER_SOURCE: usize = 256;
 pub const MAX_USERNAME_LEN: usize = 128;
 pub const MAX_CLAIM_STR_LEN: usize = 128;
 pub const MAX_JWT_PART_BYTES: usize = 8 * 1024;
@@ -257,6 +259,8 @@ struct EventCollector {
     events: Vec<AuthEvent>,
     total_events: usize,
     truncated: bool,
+    stream_scan_truncated: bool,
+    cancelled: bool,
 }
 
 impl EventCollector {
@@ -265,24 +269,49 @@ impl EventCollector {
             events: Vec::new(),
             total_events: 0,
             truncated: false,
+            stream_scan_truncated: false,
+            cancelled: false,
         }
+    }
+
+    fn at_cap(&self) -> bool {
+        self.events.len() >= MAX_AUTH_EVENTS
     }
 
     fn push(&mut self, ev: AuthEvent) {
-        self.total_events = self.total_events.saturating_add(1);
-        if self.events.len() < MAX_AUTH_EVENTS {
-            self.events.push(ev);
-        } else {
+        if self.at_cap() {
             self.truncated = true;
+            return;
         }
+        self.total_events = self.total_events.saturating_add(1);
+        self.events.push(ev);
     }
 }
 
-fn scan_http_auth(index: &CaptureIndex, http_txns: &[HttpTransaction], out: &mut EventCollector) {
+fn scan_http_auth(
+    index: &CaptureIndex,
+    http_txns: &[HttpTransaction],
+    out: &mut EventCollector,
+    cancel: Option<&AtomicBool>,
+) {
     for txn in http_txns {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            out.cancelled = true;
+            break;
+        }
+        if out.at_cap() {
+            out.truncated = true;
+            break;
+        }
         let Some(stream) = index.streams.get(txn.stream_id as usize) else {
             continue;
         };
+        if !txn.req_headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("authorization")
+                || name.eq_ignore_ascii_case("proxy-authorization")
+        }) {
+            continue;
+        }
         let frame_1b = txn
             .request_frame
             .map(|f| f.saturating_add(1))
@@ -369,6 +398,10 @@ fn scan_http_auth(index: &CaptureIndex, http_txns: &[HttpTransaction], out: &mut
                     timestamp_us: ts_us,
                 });
             }
+            if out.at_cap() {
+                out.truncated = true;
+                return;
+            }
         }
     }
 }
@@ -428,21 +461,33 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-fn extract_lines_bounded(buf: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
-    let mut lines = Vec::new();
+/// Feed complete lines from `chunk` (bounded to `MAX_LINE_BYTES`) into `visit`
+/// without allocating a `Vec<String>` or a `String` per valid UTF-8 line.
+/// `visit` returns `false` to stop extracting early.
+fn for_each_line_bounded<F>(buf: &mut Vec<u8>, chunk: &[u8], mut visit: F)
+where
+    F: FnMut(&str) -> bool,
+{
     for &b in chunk {
         if b == b'\n' {
-            let mut s = String::from_utf8_lossy(buf).into_owned();
-            if s.ends_with('\r') {
-                s.pop();
-            }
+            let keep_going = if let Ok(s) = std::str::from_utf8(buf) {
+                let s = s.strip_suffix('\r').unwrap_or(s);
+                visit(s)
+            } else {
+                let mut s = String::from_utf8_lossy(buf).into_owned();
+                if s.ends_with('\r') {
+                    s.pop();
+                }
+                visit(&s)
+            };
             buf.clear();
-            lines.push(s);
+            if !keep_going {
+                return;
+            }
         } else if buf.len() < MAX_LINE_BYTES {
             buf.push(b);
         }
     }
-    lines
 }
 
 fn parse_imap_login_username(rest: &str) -> String {
@@ -450,20 +495,45 @@ fn parse_imap_login_username(rest: &str) -> String {
     if let Some(after_quote) = trimmed.strip_prefix('"') {
         let mut user = String::new();
         let mut escaped = false;
-        for ch in after_quote.chars() {
+        let mut closed = false;
+        let mut chars = after_quote.chars();
+        for ch in chars.by_ref() {
             if escaped {
                 user.push(ch);
                 escaped = false;
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == '"' {
+                closed = true;
                 break;
             } else {
                 user.push(ch);
             }
             if user.chars().count() >= MAX_USERNAME_LEN {
+                // Keep scanning for closing quote without appending so unclosed quotes
+                // cannot leak the trailing password into `username`.
+                for rem in chars.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if rem == '\\' {
+                        escaped = true;
+                    } else if rem == '"' {
+                        closed = true;
+                        break;
+                    }
+                }
                 break;
             }
+        }
+        // Require a properly closed quote followed by whitespace or end-of-line;
+        // otherwise discard to prevent leaking the password into `username`.
+        if !closed {
+            return String::new();
+        }
+        if let Some(next_ch) = chars.next()
+            && !next_ch.is_whitespace()
+        {
+            return String::new();
         }
         sanitize_capped(&user, MAX_USERNAME_LEN)
     } else {
@@ -484,7 +554,9 @@ fn split_inline_args_quotes(s: &str, max_args: usize) -> Vec<String> {
         };
         let mut arg = String::new();
         if first == '"' || first == '\'' {
-            let quote = chars.next().unwrap();
+            let Some(quote) = chars.next() else {
+                break;
+            };
             let mut escaped = false;
             for ch in chars.by_ref() {
                 if escaped {
@@ -558,6 +630,96 @@ fn parse_redis_resp_auth_username(payload: &[u8]) -> Option<(bool, String)> {
         Some((true, user))
     } else {
         Some((true, String::new()))
+    }
+}
+
+/// Parse and consume one complete Redis command (RESP array or inline line) from
+/// the front of `buf`. Returns `Some((consumed_bytes, Some(username)))` for AUTH,
+/// `Some((consumed_bytes, None))` for any complete non-AUTH command, or `None` if
+/// the leading command is still incomplete.
+fn consume_redis_command(buf: &[u8]) -> Option<(usize, Option<String>)> {
+    if buf.is_empty() {
+        return None;
+    }
+    if buf[0] == b'*' {
+        let first_nl = buf.iter().position(|&b| b == b'\n')?;
+        let head = buf[..first_nl]
+            .strip_suffix(b"\r")
+            .unwrap_or(&buf[..first_nl]);
+        let count: usize = match std::str::from_utf8(&head[1..])
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(c) if c <= 64 => c,
+            _ => return Some((first_nl + 1, None)),
+        };
+        let mut pos = first_nl + 1;
+        let mut args: Vec<&[u8]> = Vec::with_capacity(count.min(4));
+        for idx in 0..count {
+            if pos >= buf.len() {
+                return None;
+            }
+            if buf[pos] != b'$' {
+                // Malformed RESP array element: discard up to next newline.
+                let nl = buf[pos..].iter().position(|&b| b == b'\n')?;
+                return Some((pos + nl + 1, None));
+            }
+            let len_nl = buf[pos..].iter().position(|&b| b == b'\n')?;
+            let len_line = buf[pos + 1..pos + len_nl]
+                .strip_suffix(b"\r")
+                .unwrap_or(&buf[pos + 1..pos + len_nl]);
+            let blen: isize = std::str::from_utf8(len_line).ok()?.trim().parse().ok()?;
+            pos += len_nl + 1;
+            if blen < 0 {
+                if idx < 2 {
+                    args.push(&[]);
+                }
+                continue;
+            }
+            let ulen = blen as usize;
+            if ulen > MAX_LINE_BYTES {
+                return Some((buf.len(), None));
+            }
+            // Require `<ulen>` bytes plus `\r\n` or `\n`.
+            let after_data = pos.checked_add(ulen)?;
+            if after_data >= buf.len() {
+                return None;
+            }
+            let term_len = if buf.get(after_data..after_data + 2) == Some(b"\r\n") {
+                2
+            } else if buf.get(after_data) == Some(&b'\n') {
+                1
+            } else {
+                return None;
+            };
+            if idx < 2 {
+                args.push(&buf[pos..after_data]);
+            }
+            pos = after_data + term_len;
+        }
+        let auth_user = if count >= 2
+            && args
+                .first()
+                .is_some_and(|cmd| cmd.eq_ignore_ascii_case(b"AUTH"))
+        {
+            if count >= 3 {
+                let u = args.get(1).copied().unwrap_or(&[]);
+                Some(sanitize_capped(
+                    &String::from_utf8_lossy(u),
+                    MAX_USERNAME_LEN,
+                ))
+            } else {
+                Some(String::new())
+            }
+        } else {
+            None
+        };
+        Some((pos, auth_user))
+    } else {
+        let nl = buf.iter().position(|&b| b == b'\n')?;
+        let line = buf[..nl].strip_suffix(b"\r").unwrap_or(&buf[..nl]);
+        let auth_user = parse_redis_resp_auth_username(line).map(|(_, u)| u);
+        Some((nl + 1, auth_user))
     }
 }
 
@@ -688,6 +850,7 @@ fn reorder_direction_segments(mut segs: Vec<RawAuthSeg>, is_c2s: bool) -> Vec<Or
 fn scan_auth_tcp_stream(
     index: &CaptureIndex,
     file: &mut File,
+    scratch: &mut Vec<u8>,
     sid: u32,
     service_port: u16,
     client_is_a: bool,
@@ -695,6 +858,10 @@ fn scan_auth_tcp_stream(
     read_errors: &mut u64,
     cancel: Option<&AtomicBool>,
 ) {
+    if out.at_cap() {
+        out.truncated = true;
+        return;
+    }
     let Some(stream) = index.streams.get(sid as usize) else {
         return;
     };
@@ -721,23 +888,25 @@ fn scan_auth_tcp_stream(
     let pkt_list = index.packets_for_stream(sid);
     for (i, &pkt_idx_u32) in pkt_list.iter().enumerate() {
         if (i & 0x3f) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            out.cancelled = true;
             return;
         }
         if c2s_raw.len().saturating_add(s2c_raw.len()) >= MAX_OOO_STREAM_SEGMENTS {
+            out.stream_scan_truncated = true;
             break;
         }
         let pkt_idx = pkt_idx_u32 as usize;
         let Some(rec) = index.packets.get(pkt_idx) else {
             continue;
         };
-        let raw = match index.read_packet_bytes_from(file, pkt_idx) {
-            Ok(b) => b,
-            Err(_) => {
-                *read_errors = read_errors.saturating_add(1);
-                continue;
-            }
-        };
-        let normalized = index.normalize_btsnoop_bytes(pkt_idx, rec, &raw);
+        if index
+            .read_packet_bytes_into(file, pkt_idx, scratch)
+            .is_err()
+        {
+            *read_errors = read_errors.saturating_add(1);
+            continue;
+        }
+        let normalized = index.normalize_btsnoop_bytes(pkt_idx, rec, scratch.as_slice());
         let mut parsed = protocols::parse_packet(normalized.as_ref(), rec.link_type);
         if let Some((proto_num, full)) = index.reassembled_frags.get(&pkt_idx_u32) {
             protocols::reparse_reassembled(&mut parsed, *proto_num, full);
@@ -757,6 +926,7 @@ fn scan_auth_tcp_stream(
         }
         total_bytes = total_bytes.saturating_add(payload.len());
         if total_bytes > MAX_STREAM_SCAN_BYTES {
+            out.stream_scan_truncated = true;
             break;
         }
 
@@ -777,6 +947,13 @@ fn scan_auth_tcp_stream(
         } else {
             s2c_raw.push(seg);
         }
+    }
+
+    if out.cancelled || out.at_cap() {
+        if out.at_cap() {
+            out.truncated = true;
+        }
+        return;
     }
 
     let c2s_ord = reorder_direction_segments(c2s_raw, true);
@@ -807,6 +984,13 @@ fn scan_auth_tcp_stream(
     let mut mysql_emitted = false;
 
     for seg in merged {
+        if out.at_cap() {
+            out.truncated = true;
+            return;
+        }
+        if out.cancelled {
+            return;
+        }
         let is_c2s = seg.is_c2s;
         let frame_1b = seg.frame_1b;
         let ts_us = seg.ts_us;
@@ -815,7 +999,10 @@ fn scan_auth_tcp_stream(
         match service_port {
             21 => {
                 if is_c2s {
-                    for line in extract_lines_bounded(&mut c2s_buf, payload) {
+                    for_each_line_bounded(&mut c2s_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if let Some(after_user) = strip_prefix_ascii_ci(t, "USER ") {
                             if let Some((u, sch, f, ts)) = pending_user.take() {
@@ -841,9 +1028,13 @@ fn scan_auth_tcp_stream(
                             ));
                         }
                         // PASS line is intentionally discarded without storing!
-                    }
+                        true
+                    });
                 } else {
-                    for line in extract_lines_bounded(&mut s2c_buf, payload) {
+                    for_each_line_bounded(&mut s2c_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if t.starts_with("230 ") || t == "230" {
                             let (u, f, ts) = pending_user
@@ -882,12 +1073,16 @@ fn scan_auth_tcp_stream(
                                 timestamp_us: ts,
                             });
                         }
-                    }
+                        true
+                    });
                 }
             }
             25 | 465 | 587 => {
                 if is_c2s {
-                    for line in extract_lines_bounded(&mut c2s_buf, payload) {
+                    for_each_line_bounded(&mut c2s_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if let Some(after_auth) = strip_prefix_ascii_ci(t, "AUTH ") {
                             let mech = after_auth.split_whitespace().next().unwrap_or("AUTH");
@@ -912,9 +1107,13 @@ fn scan_auth_tcp_stream(
                             }
                         }
                         // Never decode or retain SMTP AUTH PLAIN/LOGIN base64 payloads!
-                    }
+                        true
+                    });
                 } else {
-                    for line in extract_lines_bounded(&mut s2c_buf, payload) {
+                    for_each_line_bounded(&mut s2c_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if t.starts_with("235 ") || t == "235" {
                             let (sch, f, ts) = smtp_scheme
@@ -951,12 +1150,16 @@ fn scan_auth_tcp_stream(
                                 timestamp_us: ts,
                             });
                         }
-                    }
+                        true
+                    });
                 }
             }
             110 => {
                 if is_c2s {
-                    for line in extract_lines_bounded(&mut c2s_buf, payload) {
+                    for_each_line_bounded(&mut c2s_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if let Some(after_user) = strip_prefix_ascii_ci(t, "USER ") {
                             pending_user = Some((
@@ -972,9 +1175,13 @@ fn scan_auth_tcp_stream(
                             // Discard password immediately; only record that PASS was attempted.
                             pop3_saw_pass = true;
                         }
-                    }
+                        true
+                    });
                 } else {
-                    for line in extract_lines_bounded(&mut s2c_buf, payload) {
+                    for_each_line_bounded(&mut s2c_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         if pop3_saw_pass && t.starts_with("+OK") {
                             pop3_saw_pass = false;
@@ -1016,15 +1223,19 @@ fn scan_auth_tcp_stream(
                                 timestamp_us: ts,
                             });
                         }
-                    }
+                        true
+                    });
                 }
             }
             143 => {
                 if is_c2s {
-                    for line in extract_lines_bounded(&mut c2s_buf, payload) {
+                    for_each_line_bounded(&mut c2s_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         let Some((tag, rest)) = t.split_once(char::is_whitespace) else {
-                            continue;
+                            return true;
                         };
                         let rest = rest.trim_start();
                         if let Some(after_login) = strip_prefix_ascii_ci(rest, "LOGIN ") {
@@ -1035,16 +1246,20 @@ fn scan_auth_tcp_stream(
                             }
                             // Remainder (password) is dropped immediately!
                         }
-                    }
+                        true
+                    });
                 } else {
-                    for line in extract_lines_bounded(&mut s2c_buf, payload) {
+                    for_each_line_bounded(&mut s2c_buf, payload, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         let t = line.trim();
                         let Some((tag, rest)) = t.split_once(char::is_whitespace) else {
-                            continue;
+                            return true;
                         };
                         let clean_tag = sanitize_capped(tag, 32);
                         let Some((user, f, ts)) = imap_pending.remove(&clean_tag) else {
-                            continue;
+                            return true;
                         };
                         let status = rest.split_whitespace().next().unwrap_or("");
                         let outcome = if status.eq_ignore_ascii_case("OK") {
@@ -1069,7 +1284,8 @@ fn scan_auth_tcp_stream(
                             stream_id: Some(sid),
                             timestamp_us: ts,
                         });
-                    }
+                        true
+                    });
                 }
             }
             23 => {
@@ -1137,10 +1353,13 @@ fn scan_auth_tcp_stream(
                         c2s_buf.clear();
                     }
                 } else {
-                    for line in extract_lines_bounded(&mut c2s_buf, &stripped) {
+                    for_each_line_bounded(&mut c2s_buf, &stripped, |line| {
+                        if out.at_cap() {
+                            return false;
+                        }
                         match telnet_state {
                             TelnetState::ExpectUser => {
-                                let u = sanitize_capped(&line, MAX_USERNAME_LEN);
+                                let u = sanitize_capped(line, MAX_USERNAME_LEN);
                                 if !u.is_empty() {
                                     telnet_user = u;
                                     telnet_frame = frame_1b;
@@ -1154,17 +1373,49 @@ fn scan_auth_tcp_stream(
                             }
                             _ => {}
                         }
-                    }
+                        true
+                    });
                 }
             }
             3306 => {
-                // MySQL packet: 3-byte LE length + 1-byte seq_id + payload
-                if payload.len() >= 5 {
-                    let pkt_len = (payload[0] as usize)
-                        | ((payload[1] as usize) << 8)
-                        | ((payload[2] as usize) << 16);
-                    let seq_id = payload[3];
-                    let body = &payload[4..];
+                // Accumulate MySQL packets across TCP segments in bounded buffers (<= 8 KiB).
+                const MAX_BIN_AUTH_BUF: usize = 8192;
+                let buf = if is_c2s { &mut c2s_buf } else { &mut s2c_buf };
+                if buf.len() < MAX_BIN_AUTH_BUF {
+                    let take = payload.len().min(MAX_BIN_AUTH_BUF - buf.len());
+                    buf.extend_from_slice(&payload[..take]);
+                }
+                while buf.len() >= 4 {
+                    let pkt_len =
+                        (buf[0] as usize) | ((buf[1] as usize) << 8) | ((buf[2] as usize) << 16);
+                    let seq_id = buf[3];
+                    let total = 4usize.saturating_add(pkt_len);
+                    if total > MAX_BIN_AUTH_BUF {
+                        // Even when a HandshakeResponse41 carries large connection attributes
+                        // exceeding 8 KiB, still extract the username from the accumulated prefix.
+                        let prefix_body = &buf[4..];
+                        if is_c2s
+                            && !mysql_emitted
+                            && mysql_user.is_none()
+                            && seq_id == 1
+                            && prefix_body.len() >= 33
+                            && pkt_len >= 33
+                            && prefix_body[9..32].iter().all(|&b| b == 0)
+                            && let Some(end) = prefix_body[32..].iter().position(|&b| b == 0)
+                        {
+                            let user = sanitize_capped(
+                                &String::from_utf8_lossy(&prefix_body[32..32 + end]),
+                                MAX_USERNAME_LEN,
+                            );
+                            mysql_user = Some((user, frame_1b, ts_us));
+                        }
+                        buf.clear();
+                        break;
+                    }
+                    if buf.len() < total {
+                        break;
+                    }
+                    let body = &buf[4..total];
                     if is_c2s
                         && !mysql_emitted
                         && mysql_user.is_none()
@@ -1175,15 +1426,14 @@ fn scan_auth_tcp_stream(
                     {
                         // Handshake Response v4.1: skip cap(4) + max_pkt(4) + charset(1) + reserved(23) = 32
                         let rest = &body[32..];
-                        let Some(end) = rest.iter().position(|&b| b == 0) else {
-                            continue;
-                        };
-                        let user = sanitize_capped(
-                            &String::from_utf8_lossy(&rest[..end]),
-                            MAX_USERNAME_LEN,
-                        );
-                        mysql_user = Some((user, frame_1b, ts_us));
-                        // All auth-response bytes after NUL are discarded!
+                        if let Some(end) = rest.iter().position(|&b| b == 0) {
+                            let user = sanitize_capped(
+                                &String::from_utf8_lossy(&rest[..end]),
+                                MAX_USERNAME_LEN,
+                            );
+                            mysql_user = Some((user, frame_1b, ts_us));
+                            // All auth-response bytes after NUL are discarded!
+                        }
                     } else if !is_c2s
                         && seq_id == 2
                         && !body.is_empty()
@@ -1210,32 +1460,47 @@ fn scan_auth_tcp_stream(
                         });
                         mysql_emitted = true;
                     }
+                    buf.drain(..total);
                 }
             }
             6379 => {
+                const MAX_REDIS_AUTH_BUF: usize = 8192;
                 if is_c2s {
-                    if let Some((true, user)) = parse_redis_resp_auth_username(payload)
-                        && let Some((prev_u, f, ts)) =
-                            redis_pending.replace((user, frame_1b, ts_us))
-                    {
-                        out.push(AuthEvent {
-                            protocol: protocol.to_string(),
-                            auth_scheme: "AUTH".to_string(),
-                            username: prev_u,
-                            outcome: AuthOutcome::Attempt,
-                            jwt_claims: None,
-                            src_ip: src_ip.clone(),
-                            dst_ip: dst_ip.clone(),
-                            dst_port: service_port,
-                            frame_number: f,
-                            stream_id: Some(sid),
-                            timestamp_us: ts,
-                        });
+                    if c2s_buf.len() < MAX_REDIS_AUTH_BUF {
+                        let take = payload.len().min(MAX_REDIS_AUTH_BUF - c2s_buf.len());
+                        c2s_buf.extend_from_slice(&payload[..take]);
+                    }
+                    while let Some((consumed, auth_user)) = consume_redis_command(&c2s_buf) {
+                        if consumed == 0 {
+                            break;
+                        }
+                        c2s_buf.drain(..consumed.min(c2s_buf.len()));
+                        if let Some(user) = auth_user
+                            && let Some((prev_u, f, ts)) =
+                                redis_pending.replace((user, frame_1b, ts_us))
+                        {
+                            out.push(AuthEvent {
+                                protocol: protocol.to_string(),
+                                auth_scheme: "AUTH".to_string(),
+                                username: prev_u,
+                                outcome: AuthOutcome::Attempt,
+                                jwt_claims: None,
+                                src_ip: src_ip.clone(),
+                                dst_ip: dst_ip.clone(),
+                                dst_port: service_port,
+                                frame_number: f,
+                                stream_id: Some(sid),
+                                timestamp_us: ts,
+                            });
+                        }
+                    }
+                    if c2s_buf.len() >= MAX_REDIS_AUTH_BUF {
+                        c2s_buf.clear();
                     }
                 } else {
-                    for line in extract_lines_bounded(&mut s2c_buf, payload) {
-                        if redis_pending.is_none() {
-                            break;
+                    for_each_line_bounded(&mut s2c_buf, payload, |line| {
+                        if out.at_cap() || redis_pending.is_none() {
+                            return false;
                         }
                         let t = line.trim();
                         if t == "+OK" {
@@ -1273,13 +1538,18 @@ fn scan_auth_tcp_stream(
                                 timestamp_us: ts,
                             });
                         }
-                    }
+                        true
+                    });
                 }
             }
             _ => {}
         }
     }
 
+    if out.at_cap() {
+        out.truncated = true;
+        return;
+    }
     // Flush unresolved attempts cleanly so brute-force without replies still aggregates.
     if let Some((u, sch, f, ts)) = pending_user.take() {
         out.push(AuthEvent {
@@ -1461,15 +1731,23 @@ fn detect_lateral_movement(index: &CaptureIndex) -> (Vec<LateralMovementHint>, b
         if s.src_ip == s.dst_ip {
             continue;
         }
-        if !LATERAL_PORTS.contains(&s.dst_port)
-            || !is_private_internal_ip(s.src_ip)
-            || !is_private_internal_ip(s.dst_ip)
-        {
+        if !is_private_internal_ip(s.src_ip) || !is_private_internal_ip(s.dst_ip) {
             continue;
         }
+        let (client_ip, target_ip, svc_port) = if LATERAL_PORTS.contains(&s.dst_port) {
+            (s.src_ip, s.dst_ip, s.dst_port)
+        } else if LATERAL_PORTS.contains(&s.src_port) {
+            (s.dst_ip, s.src_ip, s.src_port)
+        } else {
+            continue;
+        };
         let f_start = s.first_pkt.saturating_add(1);
         let f_end = s.last_pkt.saturating_add(1);
-        let entry = map.entry(s.src_ip).or_insert_with(|| SrcAccum {
+        if !map.contains_key(&client_ip) && map.len() >= MAX_LATERAL_SOURCES {
+            truncated = true;
+            continue;
+        }
+        let entry = map.entry(client_ip).or_insert_with(|| SrcAccum {
             targets: BTreeSet::new(),
             ports: BTreeSet::new(),
             first_frame: f_start,
@@ -1482,17 +1760,21 @@ fn detect_lateral_movement(index: &CaptureIndex) -> (Vec<LateralMovementHint>, b
         if f_end > entry.last_frame {
             entry.last_frame = f_end;
         }
-        if !entry.targets.contains(&s.dst_ip) {
-            if total_target_pairs < MAX_LATERAL_TARGETS {
-                entry.targets.insert(s.dst_ip);
-                total_target_pairs += 1;
-            } else {
+        if !entry.targets.contains(&target_ip) {
+            if entry.targets.len() >= MAX_LATERAL_TARGETS_PER_SOURCE
+                || total_target_pairs >= MAX_LATERAL_TARGETS
+            {
+                // Per-source or global cap reached: mark truncation without
+                // letting a single source monopolize the global target budget.
                 entry.targets_truncated = true;
                 truncated = true;
+            } else {
+                entry.targets.insert(target_ip);
+                total_target_pairs += 1;
             }
         }
         if entry.ports.len() < MAX_LATERAL_PORTS_PER_HINT {
-            entry.ports.insert(s.dst_port);
+            entry.ports.insert(svc_port);
         }
     }
 
@@ -1538,47 +1820,63 @@ pub fn analyze_auth_lateral(
     let mut notes = Vec::new();
 
     // 1. HTTP Basic / Bearer / JWT auth headers
-    scan_http_auth(index, http_txns, &mut collector);
+    scan_http_auth(index, http_txns, &mut collector, cancel);
 
     // 2. Non-HTTP plaintext/binary TCP auth streams via a single read-only file handle
-    let auth_streams: Vec<(u32, u16, bool)> = index
-        .streams
-        .iter()
-        .filter(|s| s.proto == TransportProto::Tcp)
-        .filter_map(|s| {
-            if is_auth_tcp_port(s.dst_port) {
-                Some((s.id, s.dst_port, true))
-            } else if is_auth_tcp_port(s.src_port) {
-                Some((s.id, s.src_port, false))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if !auth_streams.is_empty() && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        match File::open(&index.path) {
-            Ok(mut file) => {
-                for (sid, svc_port, client_is_a) in auth_streams {
-                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        notes.push("分析已取消，返回部分结果。".to_string());
-                        break;
+    // and a reusable packet scratch buffer.
+    let has_auth_stream = index.streams.iter().any(|s| {
+        s.proto == TransportProto::Tcp
+            && (is_auth_tcp_port(s.dst_port) || is_auth_tcp_port(s.src_port))
+    });
+    if has_auth_stream && !collector.at_cap() && !collector.cancelled {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            collector.cancelled = true;
+        } else {
+            match index.open_verified_capture_file() {
+                Ok(mut file) => {
+                    let mut scratch = Vec::new();
+                    for s in &index.streams {
+                        if collector.at_cap() {
+                            collector.truncated = true;
+                            break;
+                        }
+                        if collector.cancelled {
+                            break;
+                        }
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            collector.cancelled = true;
+                            break;
+                        }
+                        if s.proto != TransportProto::Tcp {
+                            continue;
+                        }
+                        let (svc_port, client_is_a) = if is_auth_tcp_port(s.dst_port) {
+                            (s.dst_port, true)
+                        } else if is_auth_tcp_port(s.src_port) {
+                            (s.src_port, false)
+                        } else {
+                            continue;
+                        };
+                        scan_auth_tcp_stream(
+                            index,
+                            &mut file,
+                            &mut scratch,
+                            s.id,
+                            svc_port,
+                            client_is_a,
+                            &mut collector,
+                            &mut read_errors,
+                            cancel,
+                        );
+                        if collector.cancelled {
+                            break;
+                        }
                     }
-                    scan_auth_tcp_stream(
-                        index,
-                        &mut file,
-                        sid,
-                        svc_port,
-                        client_is_a,
-                        &mut collector,
-                        &mut read_errors,
-                        cancel,
-                    );
                 }
-            }
-            Err(_) => {
-                read_errors = read_errors.saturating_add(1);
-                notes.push("无法只读打开抓包文件以扫描 TCP 认证流。".to_string());
+                Err(_) => {
+                    read_errors = read_errors.saturating_add(1);
+                    notes.push("无法只读打开抓包文件以扫描 TCP 认证流。".to_string());
+                }
             }
         }
     }
@@ -1589,11 +1887,21 @@ pub fn analyze_auth_lateral(
     let (groups, total_groups, groups_truncated) = aggregate_auth_groups(&collector.events);
     let (lateral_hints, lateral_truncated) = detect_lateral_movement(index);
 
+    if collector.cancelled && !notes.iter().any(|n| n.contains("分析已取消")) {
+        notes.push("分析已取消，返回部分结果。".to_string());
+    }
     if collector.truncated {
         notes.push(format!(
             "认证事件达到上限 {MAX_AUTH_EVENTS}，部分后续事件未保留明细。"
         ));
     }
+    if collector.stream_scan_truncated {
+        notes.push(format!(
+            "部分 TCP 认证流达到扫描段数/字节上限（{MAX_OOO_STREAM_SEGMENTS} 段 / {MAX_STREAM_SCAN_BYTES} B），已截断。"
+        ));
+    }
+    let any_events_truncated =
+        collector.truncated || collector.stream_scan_truncated || collector.cancelled;
     if groups_truncated {
         notes.push(format!(
             "认证聚合组达到上限 {MAX_AUTH_GROUPS}，部分新组已截断。"
@@ -1601,7 +1909,7 @@ pub fn analyze_auth_lateral(
     }
     if lateral_truncated {
         notes.push(format!(
-            "横向移动目标对达到上限 {MAX_LATERAL_TARGETS}，部分目标未计入。"
+            "横向移动源达到上限 {MAX_LATERAL_SOURCES} 或目标对达到上限 {MAX_LATERAL_TARGETS}（每源上限 {MAX_LATERAL_TARGETS_PER_SOURCE}），部分源或目标未计入。"
         ));
     }
     if read_errors > 0 {
@@ -1616,7 +1924,7 @@ pub fn analyze_auth_lateral(
         lateral_hints,
         total_events: collector.total_events,
         total_groups,
-        events_truncated: collector.truncated,
+        events_truncated: any_events_truncated,
         groups_truncated,
         lateral_truncated,
         read_errors,
@@ -1729,6 +2037,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 16 * 1024 * 1024,
+            capture_identity: None,
             packets,
             meta: HashMap::new(),
             streams,
@@ -2288,7 +2597,7 @@ mod tests {
         assert!(report.events_truncated);
         assert_eq!(report.groups.len(), MAX_AUTH_GROUPS);
         assert!(report.groups_truncated);
-        assert!(report.total_events > MAX_AUTH_EVENTS);
+        assert_eq!(report.total_events, MAX_AUTH_EVENTS);
         assert!(report.total_groups > MAX_AUTH_GROUPS);
     }
 
@@ -2402,5 +2711,12 @@ mod tests {
         ];
         let ordered = reorder_direction_segments(segs, true);
         assert_eq!(ordered.len(), 3);
+    }
+
+    #[test]
+    fn imap_unclosed_quote_never_leaks_password() {
+        assert_eq!(parse_imap_login_username("\"alice\" SecretPass"), "alice");
+        assert_eq!(parse_imap_login_username("\"alice SecretPass"), "");
+        assert_eq!(parse_imap_login_username("\"alice\"extra SecretPass"), "");
     }
 }

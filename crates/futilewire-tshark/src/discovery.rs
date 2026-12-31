@@ -130,6 +130,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
     exceeded: Arc<AtomicBool>,
     max_lines: Option<usize>,
     line_limit_hit: Arc<AtomicBool>,
+    truncate_on_limit: bool,
 ) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -146,13 +147,22 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                     if let Some(target_lines) = max_lines {
                         let mut cut = None;
                         for (idx, &b) in chunk[..n].iter().enumerate() {
+                            if non_empty_lines >= target_lines {
+                                // Only mark truncated when an extra non-whitespace byte appears
+                                // after the exact `target_lines` lines.
+                                if !matches!(b, b'\r' | b'\n' | b' ' | b'\t') {
+                                    line_limit_hit.store(true, Ordering::Relaxed);
+                                    stop.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                                continue;
+                            }
                             if b == b'\n' {
                                 if cur_line_non_empty {
                                     non_empty_lines += 1;
                                     cur_line_non_empty = false;
                                     if non_empty_lines >= target_lines {
                                         cut = Some(idx + 1);
-                                        break;
                                     }
                                 }
                             } else if !matches!(b, b'\r' | b' ' | b'\t') {
@@ -160,14 +170,36 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
                             }
                         }
                         if let Some(end) = cut {
-                            let keep = end.min(limit.saturating_sub(buf.len()));
+                            let room = limit.saturating_sub(buf.len());
+                            let keep = end.min(room);
                             buf.extend_from_slice(&chunk[..keep]);
+                            if keep < end {
+                                exceeded.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                        if non_empty_lines >= target_lines {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                    if buf.len().saturating_add(n) > limit {
+                        if truncate_on_limit {
+                            let room = limit.saturating_sub(buf.len());
+                            if room > 0 {
+                                buf.extend_from_slice(&chunk[..room.min(n)]);
+                            }
                             line_limit_hit.store(true, Ordering::Relaxed);
                             stop.store(true, Ordering::Relaxed);
                             break;
                         }
-                    }
-                    if buf.len().saturating_add(n) > limit {
                         exceeded.store(true, Ordering::Relaxed);
                         stop.store(true, Ordering::Relaxed);
                         break;
@@ -189,7 +221,17 @@ pub(crate) fn run_command_with_timeout(
     timeout: Option<Duration>,
     label: &str,
 ) -> Result<CommandOutput, TsharkError> {
-    run_command_with_limits(command, timeout, label, MAX_STDOUT_BYTES, MAX_STDERR_BYTES)
+    run_command_with_timeout_and_stdout_limit(command, timeout, label, MAX_STDOUT_BYTES)
+}
+
+/// Variant of [`run_command_with_timeout`] with a caller-supplied stdout byte cap.
+pub(crate) fn run_command_with_timeout_and_stdout_limit(
+    command: &mut Command,
+    timeout: Option<Duration>,
+    label: &str,
+    max_stdout_bytes: usize,
+) -> Result<CommandOutput, TsharkError> {
+    run_command_with_limits(command, timeout, label, max_stdout_bytes, MAX_STDERR_BYTES)
 }
 
 /// Bounded variant of [`run_command_with_timeout`]: streams stdout/stderr and
@@ -214,6 +256,46 @@ pub(crate) fn run_command_with_line_limit(
     max_lines: Option<usize>,
     stdout_limit: usize,
     stderr_limit: usize,
+) -> Result<(CommandOutput, bool), TsharkError> {
+    run_command_with_line_limit_mode(
+        command,
+        timeout,
+        label,
+        max_lines,
+        stdout_limit,
+        stderr_limit,
+        false,
+    )
+}
+
+/// Streaming variant that stops reading and terminates the child tree once stdout
+/// exceeds `max_stdout_bytes`, returning the retained prefix with `truncated = true`.
+pub(crate) fn run_command_with_truncating_stdout(
+    command: &mut Command,
+    timeout: Option<Duration>,
+    label: &str,
+    max_stdout_bytes: usize,
+) -> Result<(CommandOutput, bool), TsharkError> {
+    run_command_with_line_limit_mode(
+        command,
+        timeout,
+        label,
+        None,
+        max_stdout_bytes,
+        MAX_STDERR_BYTES,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_command_with_line_limit_mode(
+    command: &mut Command,
+    timeout: Option<Duration>,
+    label: &str,
+    max_lines: Option<usize>,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    truncate_stdout: bool,
 ) -> Result<(CommandOutput, bool), TsharkError> {
     let mut child = command
         .stdin(Stdio::null())
@@ -240,6 +322,7 @@ pub(crate) fn run_command_with_line_limit(
         Arc::clone(&exceeded),
         max_lines,
         Arc::clone(&line_limit_hit),
+        truncate_stdout,
     );
     let stderr_reader = spawn_bounded_reader(
         stderr_pipe,
@@ -248,6 +331,7 @@ pub(crate) fn run_command_with_line_limit(
         Arc::clone(&exceeded),
         None,
         Arc::new(AtomicBool::new(false)),
+        false,
     );
 
     let start = Instant::now();
@@ -279,7 +363,12 @@ pub(crate) fn run_command_with_line_limit(
         }
     };
 
-    stop.store(true, Ordering::Relaxed);
+    // FW-07: on a normal child exit, let the stdout/stderr reader threads drain to
+    // EOF naturally instead of setting `stop` early (which could silently discard
+    // the tail of buffered output). Only abnormal/terminated paths stop readers.
+    if !matches!(exit_status, Ok(Some(_))) {
+        stop.store(true, Ordering::Relaxed);
+    }
     let join_deadline = Instant::now() + Duration::from_secs(2);
 
     if line_limit_hit.load(Ordering::Relaxed) && !exceeded.load(Ordering::Relaxed) && !timed_out {
@@ -333,14 +422,266 @@ pub(crate) fn run_command_with_line_limit(
         )));
     }
 
+    let truncated = line_limit_hit.load(Ordering::Relaxed);
     Ok((
         CommandOutput {
             status,
             stdout,
             stderr,
         },
-        false,
+        truncated,
     ))
+}
+
+/// Stream stdout line-by-line to `on_line` while enforcing timeout and byte limits.
+/// Avoids buffering an entire multi-megabyte output before parsing (e.g. frame lists).
+pub(crate) fn run_command_with_streaming_stdout<F>(
+    command: &mut Command,
+    timeout: Option<Duration>,
+    label: &str,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    mut on_line: F,
+) -> Result<CommandOutput, TsharkError>
+where
+    F: FnMut(&[u8]) -> Result<(), TsharkError>,
+{
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| TsharkError::ExecutionFailed(format!("无法捕获 {label} 的 stdout 管道")))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| TsharkError::ExecutionFailed(format!("无法捕获 {label} 的 stderr 管道")))?;
+
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stderr_exceeded = Arc::new(AtomicBool::new(false));
+    let stderr_stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+    let stdout_reader =
+        spawn_line_streamer(stdout_pipe, stdout_limit, Arc::clone(&stdout_exceeded), tx);
+    let stderr_reader = spawn_bounded_reader(
+        stderr_pipe,
+        stderr_limit,
+        Arc::clone(&stderr_stop),
+        Arc::clone(&stderr_exceeded),
+        None,
+        Arc::new(AtomicBool::new(false)),
+        false,
+    );
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut callback_error: Option<TsharkError> = None;
+    let mut exit_status: Option<ExitStatus> = None;
+    let mut normal_exit = false;
+    let mut channel_open = true;
+    loop {
+        if channel_open {
+            match rx.recv_timeout(POLL_INTERVAL) {
+                Ok(line) => {
+                    if let Err(err) = on_line(&line) {
+                        callback_error = Some(err);
+                    } else {
+                        while let Ok(line) = rx.try_recv() {
+                            if let Err(err) = on_line(&line) {
+                                callback_error = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    channel_open = false;
+                }
+            }
+        } else {
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        if callback_error.is_some() {
+            break;
+        }
+        if stdout_exceeded.load(Ordering::Relaxed) || stderr_exceeded.load(Ordering::Relaxed) {
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                normal_exit = true;
+                break;
+            }
+            Ok(None) => {
+                if let Some(limit) = timeout
+                    && start.elapsed() >= limit
+                {
+                    timed_out = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                callback_error = Some(err.into());
+                break;
+            }
+        }
+    }
+
+    if !normal_exit {
+        stderr_stop.store(true, Ordering::Relaxed);
+        kill_process_tree(&mut child);
+        drop(rx);
+        drop(stdout_reader);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let _ = join_reader_bounded(stderr_reader, deadline, "stderr", label);
+        if let Some(err) = callback_error {
+            return Err(err);
+        }
+        if stdout_exceeded.load(Ordering::Relaxed) || stderr_exceeded.load(Ordering::Relaxed) {
+            return Err(TsharkError::ExecutionFailed(format!(
+                "{label} 输出超过上限（stdout 上限 {stdout_limit} 字节，stderr 上限 {stderr_limit} 字节）"
+            )));
+        }
+        if timed_out {
+            let secs = timeout.map_or(0, |d| d.as_secs());
+            return Err(TsharkError::ExecutionFailed(format!(
+                "{label} 执行超时（{secs} 秒；可通过 FUTILEWIRE_TSHARK_TIMEOUT_SECS 调整，范围 1..=600 秒）"
+            )));
+        }
+        return Err(TsharkError::ExecutionFailed(format!(
+            "{label} 执行失败且未获得退出状态"
+        )));
+    }
+
+    // Child exited normally: drain remaining buffered lines and wait for the reader
+    // to reach EOF, bounded so a lingering descendant cannot hang the caller.
+    let join_deadline = Instant::now() + Duration::from_secs(2);
+    let mut reader_finished = false;
+    while Instant::now() < join_deadline {
+        while let Ok(line) = rx.try_recv() {
+            if let Err(err) = on_line(&line) {
+                callback_error = Some(err);
+                break;
+            }
+        }
+        if callback_error.is_some() {
+            break;
+        }
+        if stdout_reader.is_finished() {
+            reader_finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    while callback_error.is_none() {
+        match rx.try_recv() {
+            Ok(line) => {
+                if let Err(err) = on_line(&line) {
+                    callback_error = Some(err);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if callback_error.is_some() || !reader_finished {
+        drop(rx);
+        let wait_deadline = Instant::now() + Duration::from_millis(200);
+        while !stdout_reader.is_finished() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if stdout_reader.is_finished() {
+            let _ = stdout_reader.join();
+        } else {
+            // Detach rather than hang on a pipe still held by a lingering descendant.
+            drop(stdout_reader);
+        }
+    } else {
+        let join_res = stdout_reader.join();
+        if join_res.is_err() {
+            stderr_stop.store(true, Ordering::Relaxed);
+            drop(rx);
+            let _ = join_reader_bounded(stderr_reader, join_deadline, "stderr", label);
+            return Err(TsharkError::ExecutionFailed(format!(
+                "{label} 的 stdout 读取线程异常终止"
+            )));
+        }
+    }
+    if let Some(err) = callback_error {
+        stderr_stop.store(true, Ordering::Relaxed);
+        let _ = join_reader_bounded(stderr_reader, join_deadline, "stderr", label);
+        return Err(err);
+    }
+    if !reader_finished {
+        stderr_stop.store(true, Ordering::Relaxed);
+        let _ = join_reader_bounded(stderr_reader, join_deadline, "stderr", label);
+        return Err(TsharkError::ExecutionFailed(format!(
+            "{label} 退出后 stdout 管道未在 2 秒内关闭（疑似孙进程持有句柄）"
+        )));
+    }
+    if stdout_exceeded.load(Ordering::Relaxed) || stderr_exceeded.load(Ordering::Relaxed) {
+        stderr_stop.store(true, Ordering::Relaxed);
+        let _ = join_reader_bounded(stderr_reader, join_deadline, "stderr", label);
+        return Err(TsharkError::ExecutionFailed(format!(
+            "{label} 输出超过上限（stdout 上限 {stdout_limit} 字节，stderr 上限 {stderr_limit} 字节）"
+        )));
+    }
+    let stderr = join_reader_bounded(stderr_reader, join_deadline, "stderr", label)?;
+    Ok(CommandOutput {
+        status: exit_status
+            .ok_or_else(|| TsharkError::ExecutionFailed(format!("{label} 缺少退出状态")))?,
+        stdout: Vec::new(),
+        stderr,
+    })
+}
+
+fn spawn_line_streamer<R: Read + Send + 'static>(
+    mut pipe: R,
+    limit: usize,
+    exceeded: Arc<AtomicBool>,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; STREAM_READ_CHUNK_BYTES];
+        let mut pending = Vec::new();
+        let mut total = 0usize;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if total > limit {
+                        exceeded.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let mut start = 0usize;
+                    for (idx, &byte) in chunk[..n].iter().enumerate() {
+                        if byte == b'\n' {
+                            pending.extend_from_slice(&chunk[start..idx]);
+                            let line = std::mem::take(&mut pending);
+                            if tx.send(line).is_err() {
+                                return;
+                            }
+                            start = idx + 1;
+                        }
+                    }
+                    if start < n {
+                        pending.extend_from_slice(&chunk[start..n]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !pending.is_empty() {
+            let _ = tx.send(pending);
+        }
+    })
 }
 
 fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
@@ -362,6 +703,9 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
 
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
+            if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                continue;
+            }
             push(dir.join(executable_name));
         }
     }
@@ -370,7 +714,10 @@ fn candidate_paths(custom: Option<&Path>) -> Vec<PathBuf> {
     {
         for env_key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
             if let Some(base) = std::env::var_os(env_key) {
-                push(PathBuf::from(base).join("Wireshark").join("tshark.exe"));
+                let base = PathBuf::from(base);
+                if !base.as_os_str().is_empty() && base.is_absolute() {
+                    push(base.join("Wireshark").join("tshark.exe"));
+                }
             }
         }
         push(PathBuf::from(r"C:\Program Files\Wireshark\tshark.exe"));
@@ -454,26 +801,16 @@ pub(crate) fn detect_tshark_with_fields(
                         fields::FieldMap::default(),
                     )
                 } else {
-                    match fields::load_field_map(path, &version, fields_timeout) {
-                        Ok(field_map) => {
-                            let field_count = field_map.len();
-                            (
-                                TsharkStatus::Available(TsharkInfo {
-                                    path: path.to_path_buf(),
-                                    version,
-                                    field_count,
-                                }),
-                                field_map,
-                            )
-                        }
-                        Err(reason) => (
-                            TsharkStatus::Error(format!(
-                                "{} 加载字段表（-G fields）失败：{reason}",
-                                path.display()
-                            )),
-                            fields::FieldMap::default(),
-                        ),
-                    }
+                    let field_count = fields::cached_field_count(path, &version).unwrap_or(0);
+                    let field_map = fields::lazy_field_map(path, &version, fields_timeout);
+                    (
+                        TsharkStatus::Available(TsharkInfo {
+                            path: path.to_path_buf(),
+                            version,
+                            field_count,
+                        }),
+                        field_map,
+                    )
                 }
             }
             Err(err) => (
@@ -499,25 +836,16 @@ pub(crate) fn detect_tshark_with_fields(
                     }
                     continue;
                 }
-                match fields::load_field_map(&path, &version, fields_timeout) {
-                    Ok(field_map) => {
-                        let field_count = field_map.len();
-                        return (
-                            TsharkStatus::Available(TsharkInfo {
-                                path,
-                                version,
-                                field_count,
-                            }),
-                            field_map,
-                        );
-                    }
-                    Err(reason) => {
-                        last_error = Some(format!(
-                            "{} 加载字段表（-G fields）失败：{reason}",
-                            path.display()
-                        ));
-                    }
-                }
+                let field_count = fields::cached_field_count(&path, &version).unwrap_or(0);
+                let field_map = fields::lazy_field_map(&path, &version, fields_timeout);
+                return (
+                    TsharkStatus::Available(TsharkInfo {
+                        path,
+                        version,
+                        field_count,
+                    }),
+                    field_map,
+                );
             }
             Err(err) => {
                 last_error = Some(format!("{}：{err}", path.display()));

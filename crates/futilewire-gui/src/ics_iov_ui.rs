@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Shape,
-    Stroke, Ui, pos2, vec2,
+    Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, ScrollArea, Stroke,
+    Ui, pos2, vec2,
 };
 use egui_extras::{Column, TableBuilder};
+#[cfg(test)]
+use futilewire_core::DbcSignalPoint;
 use futilewire_core::{
-    CanIdSummary, DbcSignalPoint, DbcSignalSeries, IcsAnomaly, IcsDevice, IcsEvent, IcsProtocol,
-    IcsReport, IovAnomaly, IovEvent, IovProtocol, IovReport, Severity,
+    CanIdSummary, DbcSignalSeries, IcsAnomaly, IcsDevice, IcsEvent, IcsProtocol, IcsReport,
+    IovAnomaly, IovEvent, IovProtocol, IovReport, Severity,
 };
 
 use crate::theme::ThemeTokens;
@@ -102,6 +104,7 @@ pub(crate) struct IovFilterCache {
     fingerprint: u64,
     anomalies: Vec<usize>,
     can_ids: Vec<usize>,
+    dbc_series: Vec<usize>,
     events: Vec<usize>,
 }
 
@@ -113,6 +116,7 @@ impl IovFilterCache {
         self.fingerprint = 0;
         self.anomalies.clear();
         self.can_ids.clear();
+        self.dbc_series.clear();
         self.events.clear();
     }
 
@@ -144,6 +148,15 @@ impl IovFilterCache {
                 .filter(|(_, c)| iov_can_id_visible(c, &needle))
                 .map(|(idx, _)| idx),
         );
+        self.dbc_series.clear();
+        self.dbc_series.extend(
+            report
+                .dbc_series
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| iov_dbc_series_visible(s, &needle))
+                .map(|(idx, _)| idx),
+        );
         self.events.clear();
         self.events.extend(
             report
@@ -161,6 +174,186 @@ impl IovFilterCache {
     }
 }
 
+struct DbcSeriesLabel {
+    list_text: String,
+    title: String,
+    unit_clean: String,
+    trunc_note: Option<String>,
+}
+
+struct WavePoint {
+    nx: f32,
+    ny: f32,
+    t_sec: f32,
+    value: f64,
+    frame_number: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct DbcWaveformCache {
+    labels_valid: bool,
+    labels_fingerprint: u64,
+    labels: Vec<DbcSeriesLabel>,
+
+    geom_valid: bool,
+    geom_key: u64,
+    points: Vec<WavePoint>,
+    t_min: f32,
+    t_max: f32,
+    raw_min: f64,
+    raw_max: f64,
+    scale: f64,
+    vmin: f64,
+    vspan: f64,
+}
+
+impl DbcWaveformCache {
+    pub(crate) fn clear(&mut self) {
+        self.labels_valid = false;
+        self.labels_fingerprint = 0;
+        self.labels.clear();
+        self.geom_valid = false;
+        self.geom_key = 0;
+        self.points.clear();
+        self.t_min = 0.0;
+        self.t_max = 0.0;
+        self.raw_min = 0.0;
+        self.raw_max = 0.0;
+        self.scale = 1.0;
+        self.vmin = 0.0;
+        self.vspan = 1.0;
+    }
+
+    fn ensure_labels(&mut self, report: &IovReport, fingerprint: u64) {
+        if self.labels_valid && self.labels_fingerprint == fingerprint {
+            return;
+        }
+        self.labels.clear();
+        self.labels.reserve(report.dbc_series.len());
+        for s in &report.dbc_series {
+            let unit_clean = clean(s.unit.trim());
+            let unit_suffix = if unit_clean.is_empty() {
+                String::new()
+            } else {
+                format!(" [{unit_clean}]")
+            };
+            let trunc_tag = if s.truncated {
+                format!(" [前 {}/共 {}]", s.points.len(), s.sample_count)
+            } else {
+                String::new()
+            };
+            let message_name = clean(&s.message_name);
+            let signal_name = clean(&s.signal_name);
+            let list_text = format!(
+                "0x{:X} · {}.{}{}{}\nmin {} / max {} / last {}",
+                s.can_id,
+                message_name,
+                signal_name,
+                unit_suffix,
+                trunc_tag,
+                fmt_signal_val(s.min_value),
+                fmt_signal_val(s.max_value),
+                fmt_signal_val(s.last_value)
+            );
+            let title = format!(
+                "0x{:X} · {}.{}{}",
+                s.can_id, message_name, signal_name, unit_suffix
+            );
+            let trunc_note = s.truncated.then(|| {
+                format!(
+                    "波形仅保留前 {} / 共 {} 个采样，后续采样已截断",
+                    s.points.len(),
+                    s.sample_count
+                )
+            });
+            self.labels.push(DbcSeriesLabel {
+                list_text,
+                title,
+                unit_clean,
+                trunc_note,
+            });
+        }
+        self.labels_fingerprint = fingerprint;
+        self.labels_valid = true;
+    }
+
+    fn ensure_geometry(&mut self, selected_idx: usize, series: &DbcSignalSeries) {
+        let key = dbc_series_geometry_key(selected_idx, series);
+        if self.geom_valid && self.geom_key == key {
+            return;
+        }
+        self.points.clear();
+        let mut t_min = f32::INFINITY;
+        let mut t_max = f32::NEG_INFINITY;
+        let mut fallback_min = f64::INFINITY;
+        let mut fallback_max = f64::NEG_INFINITY;
+        for p in &series.points {
+            if p.value.is_finite() && p.t_sec.is_finite() {
+                t_min = t_min.min(p.t_sec);
+                t_max = t_max.max(p.t_sec);
+                fallback_min = fallback_min.min(p.value);
+                fallback_max = fallback_max.max(p.value);
+            }
+        }
+        if !t_min.is_finite() || !t_max.is_finite() {
+            self.t_min = 0.0;
+            self.t_max = 0.0;
+        } else {
+            self.t_min = t_min;
+            self.t_max = t_max;
+        }
+        let (raw_min, raw_max) = if series.min_value.is_finite() && series.max_value.is_finite() {
+            let (a, b) = (series.min_value, series.max_value);
+            (a.min(b), a.max(b))
+        } else {
+            let a = if fallback_min.is_finite() {
+                fallback_min
+            } else {
+                0.0
+            };
+            let b = if fallback_max.is_finite() {
+                fallback_max
+            } else {
+                0.0
+            };
+            (a.min(b), a.max(b))
+        };
+        self.raw_min = raw_min;
+        self.raw_max = raw_max;
+        let (scale, vmin, vspan) = normalize_value_bounds(raw_min, raw_max);
+        self.scale = scale;
+        self.vmin = vmin;
+        self.vspan = vspan;
+        let t0 = self.t_min;
+        let t1 = self.t_max;
+        self.points.reserve(series.points.len());
+        for p in &series.points {
+            if !p.value.is_finite() || !p.t_sec.is_finite() {
+                continue;
+            }
+            let nx = map_time_normalized(p.t_sec, t0, t1);
+            let ny = map_value_normalized_scaled(p.value, scale, vmin, vspan);
+            self.points.push(WavePoint {
+                nx: if nx.is_finite() {
+                    nx.clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
+                ny: if ny.is_finite() {
+                    ny.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
+                t_sec: p.t_sec,
+                value: p.value,
+                frame_number: p.frame_number,
+            });
+        }
+        self.geom_key = key;
+        self.geom_valid = true;
+    }
+}
+
 pub struct IcsIovUiState {
     pub sub_tab: IcsIovSubTab,
     pub ics_search: String,
@@ -173,6 +366,7 @@ pub struct IcsIovUiState {
     pub status_msg: Option<(String, bool)>,
     pub(crate) ics_cache: IcsFilterCache,
     pub(crate) iov_cache: IovFilterCache,
+    pub(crate) dbc_wave_cache: DbcWaveformCache,
 }
 
 impl Default for IcsIovUiState {
@@ -189,6 +383,7 @@ impl Default for IcsIovUiState {
             status_msg: None,
             ics_cache: IcsFilterCache::default(),
             iov_cache: IovFilterCache::default(),
+            dbc_wave_cache: DbcWaveformCache::default(),
         }
     }
 }
@@ -205,6 +400,7 @@ impl IcsIovUiState {
         self.status_msg = None;
         self.ics_cache.clear();
         self.iov_cache.clear();
+        self.dbc_wave_cache.clear();
         self.sub_tab = if has_iov && !has_ics {
             IcsIovSubTab::Iov
         } else {
@@ -273,6 +469,24 @@ fn clean(text: &str) -> String {
     futilewire_core::sanitize_terminal_inline(text)
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn number_matches(value: &str, needle_lower: &str) -> bool {
+    contains_ascii_ci(value, needle_lower)
+}
+
 fn ics_anomaly_visible(a: &IcsAnomaly, needle: &str, proto: Option<IcsProtocol>) -> bool {
     if let Some(pf) = proto
         && a.protocol != pf
@@ -282,13 +496,17 @@ fn ics_anomaly_visible(a: &IcsAnomaly, needle: &str, proto: Option<IcsProtocol>)
     if needle.is_empty() {
         return true;
     }
-    a.title.to_ascii_lowercase().contains(needle)
-        || a.rule_id.to_ascii_lowercase().contains(needle)
-        || a.detail.to_ascii_lowercase().contains(needle)
-        || a.src_ip.to_ascii_lowercase().contains(needle)
-        || a.dst_ip.to_ascii_lowercase().contains(needle)
-        || a.attack_technique.to_ascii_lowercase().contains(needle)
-        || a.protocol.label().to_ascii_lowercase().contains(needle)
+    contains_ascii_ci(&a.title, needle)
+        || contains_ascii_ci(&a.rule_id, needle)
+        || contains_ascii_ci(&a.detail, needle)
+        || contains_ascii_ci(&a.src_ip, needle)
+        || contains_ascii_ci(&a.dst_ip, needle)
+        || contains_ascii_ci(&a.attack_tactic, needle)
+        || contains_ascii_ci(&a.attack_technique, needle)
+        || contains_ascii_ci(a.protocol.label(), needle)
+        || contains_ascii_ci(a.severity.label(), needle)
+        || number_matches(&a.dst_port.to_string(), needle)
+        || number_matches(&a.frame_number.to_string(), needle)
 }
 
 fn iov_anomaly_visible(a: &IovAnomaly, needle: &str, proto: Option<IovProtocol>) -> bool {
@@ -300,13 +518,16 @@ fn iov_anomaly_visible(a: &IovAnomaly, needle: &str, proto: Option<IovProtocol>)
     if needle.is_empty() {
         return true;
     }
-    a.title.to_ascii_lowercase().contains(needle)
-        || a.rule_id.to_ascii_lowercase().contains(needle)
-        || a.detail.to_ascii_lowercase().contains(needle)
-        || a.source.to_ascii_lowercase().contains(needle)
-        || a.target.to_ascii_lowercase().contains(needle)
-        || a.attack_technique.to_ascii_lowercase().contains(needle)
-        || a.protocol.label().to_ascii_lowercase().contains(needle)
+    contains_ascii_ci(&a.title, needle)
+        || contains_ascii_ci(&a.rule_id, needle)
+        || contains_ascii_ci(&a.detail, needle)
+        || contains_ascii_ci(&a.source, needle)
+        || contains_ascii_ci(&a.target, needle)
+        || contains_ascii_ci(&a.attack_tactic, needle)
+        || contains_ascii_ci(&a.attack_technique, needle)
+        || contains_ascii_ci(a.protocol.label(), needle)
+        || contains_ascii_ci(a.severity.label(), needle)
+        || number_matches(&a.frame_number.to_string(), needle)
 }
 
 fn ics_device_visible(d: &IcsDevice, needle: &str, proto: Option<IcsProtocol>) -> bool {
@@ -318,12 +539,14 @@ fn ics_device_visible(d: &IcsDevice, needle: &str, proto: Option<IcsProtocol>) -
     if needle.is_empty() {
         return true;
     }
-    d.ip.to_ascii_lowercase().contains(needle)
-        || d.role.to_ascii_lowercase().contains(needle)
+    contains_ascii_ci(&d.ip, needle)
+        || contains_ascii_ci(&d.role, needle)
         || d.protocols.iter().any(|p| {
-            p.label().to_ascii_lowercase().contains(needle) || p.short_name().contains(needle)
+            contains_ascii_ci(p.label(), needle) || contains_ascii_ci(p.short_name(), needle)
         })
-        || d.ports.iter().any(|p| p.to_string().contains(needle))
+        || d.ports
+            .iter()
+            .any(|p| contains_ascii_ci(&p.to_string(), needle))
 }
 
 fn ics_event_visible(e: &IcsEvent, needle: &str, proto: Option<IcsProtocol>) -> bool {
@@ -335,28 +558,47 @@ fn ics_event_visible(e: &IcsEvent, needle: &str, proto: Option<IcsProtocol>) -> 
     if needle.is_empty() {
         return true;
     }
-    e.src_ip.to_ascii_lowercase().contains(needle)
-        || e.dst_ip.to_ascii_lowercase().contains(needle)
-        || e.operation.to_ascii_lowercase().contains(needle)
-        || e.detail.to_ascii_lowercase().contains(needle)
+    contains_ascii_ci(&e.src_ip, needle)
+        || contains_ascii_ci(&e.dst_ip, needle)
+        || contains_ascii_ci(&e.operation, needle)
+        || contains_ascii_ci(&e.detail, needle)
         || e.unit_or_addr
             .as_deref()
-            .is_some_and(|u| u.to_ascii_lowercase().contains(needle))
-        || e.protocol.label().to_ascii_lowercase().contains(needle)
+            .is_some_and(|u| contains_ascii_ci(u, needle))
+        || contains_ascii_ci(e.protocol.label(), needle)
+        || e.function_code.is_some_and(|fc| {
+            contains_ascii_ci(&format!("0x{fc:02x}"), needle)
+                || contains_ascii_ci(&fc.to_string(), needle)
+        })
+        || number_matches(&e.src_port.to_string(), needle)
+        || number_matches(&e.dst_port.to_string(), needle)
+        || number_matches(&e.frame_number.to_string(), needle)
+        || (e.is_control_or_write && contains_ascii_ci("写/控", needle))
 }
 
 fn iov_can_id_visible(c: &CanIdSummary, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    let hex = format!("0x{:x}", c.can_id);
-    hex.contains(needle)
-        || c.can_id.to_string().contains(needle)
+    contains_ascii_ci(&format!("0x{:x}", c.can_id), needle)
+        || contains_ascii_ci(&c.can_id.to_string(), needle)
         || c.dbc_message
             .as_deref()
-            .is_some_and(|m| m.to_ascii_lowercase().contains(needle))
-        || (c.is_fd && "fd".contains(needle))
-        || (c.is_extended && ("扩展".contains(needle) || "ext".contains(needle)))
+            .is_some_and(|m| contains_ascii_ci(m, needle))
+        || (c.is_fd && contains_ascii_ci("fd", needle))
+        || (c.is_extended
+            && (contains_ascii_ci("扩展", needle) || contains_ascii_ci("ext", needle)))
+}
+
+fn iov_dbc_series_visible(s: &DbcSignalSeries, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    contains_ascii_ci(&format!("0x{:x}", s.can_id), needle)
+        || contains_ascii_ci(&s.can_id.to_string(), needle)
+        || contains_ascii_ci(&s.message_name, needle)
+        || contains_ascii_ci(&s.signal_name, needle)
+        || contains_ascii_ci(&s.unit, needle)
 }
 
 fn iov_event_visible(e: &IovEvent, needle: &str, proto: Option<IovProtocol>) -> bool {
@@ -368,13 +610,46 @@ fn iov_event_visible(e: &IovEvent, needle: &str, proto: Option<IovProtocol>) -> 
     if needle.is_empty() {
         return true;
     }
-    e.protocol.label().to_ascii_lowercase().contains(needle)
-        || e.source.to_ascii_lowercase().contains(needle)
-        || e.target.to_ascii_lowercase().contains(needle)
-        || e.operation.to_ascii_lowercase().contains(needle)
-        || e.detail.to_ascii_lowercase().contains(needle)
-        || e.service_or_pgn
-            .is_some_and(|v| format!("{v:x}").contains(needle) || v.to_string().contains(needle))
+    contains_ascii_ci(e.protocol.label(), needle)
+        || contains_ascii_ci(&e.source, needle)
+        || contains_ascii_ci(&e.target, needle)
+        || contains_ascii_ci(&e.operation, needle)
+        || contains_ascii_ci(&e.detail, needle)
+        || e.service_or_pgn.is_some_and(|v| {
+            contains_ascii_ci(&format!("0x{v:x}"), needle)
+                || contains_ascii_ci(&format!("{v:x}"), needle)
+                || contains_ascii_ci(&v.to_string(), needle)
+        })
+        || number_matches(&e.frame_number.to_string(), needle)
+        || (e.is_sensitive && contains_ascii_ci("敏感", needle))
+}
+
+fn dbc_series_geometry_key(selected_idx: usize, series: &DbcSignalSeries) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for value in [
+        selected_idx as u64,
+        std::ptr::from_ref(series) as usize as u64,
+        series.points.len() as u64,
+        series.sample_count,
+        u64::from(series.can_id),
+        u64::from(series.truncated),
+        series.min_value.to_bits(),
+        series.max_value.to_bits(),
+        series.last_value.to_bits(),
+    ] {
+        mix_fingerprint(&mut h, value);
+    }
+    if let Some(first) = series.points.first() {
+        mix_fingerprint(&mut h, u64::from(first.t_sec.to_bits()));
+        mix_fingerprint(&mut h, first.value.to_bits());
+        mix_fingerprint(&mut h, u64::from(first.frame_number));
+    }
+    if let Some(last) = series.points.last() {
+        mix_fingerprint(&mut h, u64::from(last.t_sec.to_bits()));
+        mix_fingerprint(&mut h, last.value.to_bits());
+        mix_fingerprint(&mut h, u64::from(last.frame_number));
+    }
+    h
 }
 
 fn mix_fingerprint(hash: &mut u64, value: u64) {
@@ -385,6 +660,7 @@ fn mix_fingerprint(hash: &mut u64, value: u64) {
 fn ics_report_fingerprint(report: &IcsReport) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for value in [
+        std::ptr::from_ref(report) as usize as u64,
         report.total_events,
         report.total_anomalies,
         u64::from(report.events_truncated),
@@ -402,16 +678,10 @@ fn ics_report_fingerprint(report: &IcsReport) -> u64 {
     h
 }
 
-fn mix_fingerprint_bytes(hash: &mut u64, bytes: &[u8]) {
-    mix_fingerprint(hash, bytes.len() as u64);
-    for &b in bytes {
-        mix_fingerprint(hash, u64::from(b));
-    }
-}
-
 fn iov_report_fingerprint(report: &IovReport) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for value in [
+        std::ptr::from_ref(report) as usize as u64,
         report.total_can_frames,
         report.total_can_fd_frames,
         report.total_events,
@@ -432,30 +702,6 @@ fn iov_report_fingerprint(report: &IovReport) -> u64 {
         report.notes.len() as u64,
     ] {
         mix_fingerprint(&mut h, value);
-    }
-    for c in &report.can_ids {
-        mix_fingerprint(&mut h, u64::from(c.can_id));
-        mix_fingerprint(&mut h, c.frame_count);
-        if let Some(name) = c.dbc_message.as_deref() {
-            mix_fingerprint_bytes(&mut h, name.as_bytes());
-        }
-    }
-    for s in &report.dbc_series {
-        mix_fingerprint(&mut h, u64::from(s.can_id));
-        mix_fingerprint_bytes(&mut h, s.message_name.as_bytes());
-        mix_fingerprint_bytes(&mut h, s.signal_name.as_bytes());
-        mix_fingerprint_bytes(&mut h, s.unit.as_bytes());
-        mix_fingerprint(&mut h, s.points.len() as u64);
-    }
-    for e in &report.events {
-        mix_fingerprint(&mut h, u64::from(e.frame_number));
-        mix_fingerprint_bytes(&mut h, e.operation.as_bytes());
-        mix_fingerprint_bytes(&mut h, e.detail.as_bytes());
-    }
-    for a in &report.anomalies {
-        mix_fingerprint(&mut h, u64::from(a.frame_number));
-        mix_fingerprint_bytes(&mut h, a.rule_id.as_bytes());
-        mix_fingerprint_bytes(&mut h, a.title.as_bytes());
     }
     h
 }
@@ -548,6 +794,13 @@ fn show_ics_subtab(
     state: &mut IcsIovUiState,
 ) -> Option<IcsIovAction> {
     let mut action = None;
+
+    // 报告切换后，若旧协议筛选不在新摘要中则自动清空，避免筛出空白结果。
+    if let Some(pf) = state.ics_proto_filter
+        && !report.protocol_summaries.iter().any(|s| s.protocol == pf)
+    {
+        state.ics_proto_filter = None;
+    }
 
     ScrollArea::vertical()
         .id_salt("ics_iov_ics_scroll")
@@ -1201,9 +1454,25 @@ fn show_iov_subtab(
                 }
             });
 
+            let iov_search = &state.iov_search;
+            let iov_proto = state.iov_proto_filter;
+            let iov_cache = &mut state.iov_cache;
+            iov_cache.ensure(iov_search, iov_proto, report);
+            let anomaly_indices = &iov_cache.anomalies;
+            let can_id_indices = &iov_cache.can_ids;
+            let dbc_series_indices = &iov_cache.dbc_series;
+            let event_indices = &iov_cache.events;
+
             if !report.dbc_series.is_empty() {
                 ui.add_space(8.0);
-                if let Some(a) = show_dbc_waveform_card(ui, t, report, state) {
+                if let Some(a) = show_dbc_waveform_card(
+                    ui,
+                    t,
+                    report,
+                    dbc_series_indices,
+                    &mut state.selected_dbc_series,
+                    &mut state.dbc_wave_cache,
+                ) {
                     action = Some(a);
                 }
             } else if !report.dbc_loaded
@@ -1227,14 +1496,6 @@ fn show_iov_subtab(
                     );
                 });
             }
-
-            let iov_search = &state.iov_search;
-            let iov_proto = state.iov_proto_filter;
-            let iov_cache = &mut state.iov_cache;
-            iov_cache.ensure(iov_search, iov_proto, report);
-            let anomaly_indices = &iov_cache.anomalies;
-            let can_id_indices = &iov_cache.can_ids;
-            let event_indices = &iov_cache.events;
 
             if report.total_anomalies > 0 || !report.anomalies.is_empty() {
                 ui.add_space(8.0);
@@ -1565,26 +1826,49 @@ fn show_dbc_waveform_card(
     ui: &mut Ui,
     t: &ThemeTokens,
     report: &IovReport,
-    state: &mut IcsIovUiState,
+    series_indices: &[usize],
+    selected_dbc_series: &mut Option<usize>,
+    cache: &mut DbcWaveformCache,
 ) -> Option<IcsIovAction> {
     let mut action = None;
     let series = &report.dbc_series;
     if series.is_empty() {
         return None;
     }
-    if state
-        .selected_dbc_series
-        .is_none_or(|idx| idx >= series.len())
-    {
-        state.selected_dbc_series = Some(0);
+    cache.ensure_labels(report, iov_report_fingerprint(report));
+
+    if series_indices.is_empty() {
+        card_frame(t).show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("离线 DBC 信号波形（共 {} 路信号）", series.len()))
+                    .size(13.5)
+                    .strong(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("当前筛选条件下无匹配 DBC 信号。")
+                    .size(12.0)
+                    .color(t.text_muted),
+            );
+        });
+        return None;
     }
-    let selected_idx = state.selected_dbc_series.unwrap_or(0);
+
+    let selected_idx = match *selected_dbc_series {
+        Some(idx) if series_indices.binary_search(&idx).is_ok() => idx,
+        _ => {
+            let first = series_indices[0];
+            *selected_dbc_series = Some(first);
+            first
+        }
+    };
 
     card_frame(t).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(format!(
-                    "离线 DBC 信号波形（{} 路信号{}）",
+                    "离线 DBC 信号波形（展示 {} / 共 {} 路信号{}）",
+                    series_indices.len(),
                     series.len(),
                     if report.dbc_series_truncated {
                         "，已达上限截断"
@@ -1608,39 +1892,24 @@ fn show_dbc_waveform_card(
                 vec2(list_w, 212.0),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    const ROW_H: f32 = 34.0;
                     ScrollArea::vertical()
                         .id_salt("dbc_series_list_scroll")
                         .max_height(204.0)
-                        .show(ui, |ui| {
-                            for (idx, s) in series.iter().enumerate() {
+                        .show_rows(ui, ROW_H, series_indices.len(), |ui, row_range| {
+                            for row in row_range {
+                                let idx = series_indices[row];
                                 let selected = idx == selected_idx;
-                                let unit_clean = clean(s.unit.trim());
-                                let unit = if unit_clean.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" [{unit_clean}]")
-                                };
-                                let trunc_tag = if s.truncated {
-                                    format!(" [前 {}/共 {}]", s.points.len(), s.sample_count)
-                                } else {
-                                    String::new()
-                                };
-                                let label = format!(
-                                    "0x{:X} · {}.{}{}{}\nmin {} / max {} / last {}",
-                                    s.can_id,
-                                    clean(&s.message_name),
-                                    clean(&s.signal_name),
-                                    unit,
-                                    trunc_tag,
-                                    fmt_signal_val(s.min_value),
-                                    fmt_signal_val(s.max_value),
-                                    fmt_signal_val(s.last_value)
-                                );
+                                let label = cache
+                                    .labels
+                                    .get(idx)
+                                    .map(|l| l.list_text.as_str())
+                                    .unwrap_or("");
                                 if ui
                                     .selectable_label(selected, RichText::new(label).size(10.8))
                                     .clicked()
                                 {
-                                    state.selected_dbc_series = Some(idx);
+                                    *selected_dbc_series = Some(idx);
                                 }
                             }
                         });
@@ -1649,38 +1918,34 @@ fn show_dbc_waveform_card(
             ui.separator();
             ui.vertical(|ui| {
                 let cur = &series[selected_idx];
-                let unit_clean = clean(cur.unit.trim());
-                let unit = if unit_clean.is_empty() {
-                    String::new()
+                if let Some(label) = cache.labels.get(selected_idx) {
+                    ui.label(
+                        RichText::new(&label.title)
+                            .size(11.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    if let Some(note) = &label.trunc_note {
+                        ui.label(RichText::new(note).size(11.0).color(t.warn));
+                    }
                 } else {
-                    format!(" [{unit_clean}]")
-                };
-                ui.label(
-                    RichText::new(format!(
-                        "0x{:X} · {}.{}{}",
-                        cur.can_id,
-                        clean(&cur.message_name),
-                        clean(&cur.signal_name),
-                        unit
-                    ))
-                    .size(11.5)
-                    .strong()
-                    .color(t.text_primary),
-                );
-                if cur.truncated {
                     ui.label(
                         RichText::new(format!(
-                            "波形仅保留前 {} / 共 {} 个采样，后续采样已截断",
-                            cur.points.len(),
-                            cur.sample_count
+                            "0x{:X} · {}.{}",
+                            cur.can_id,
+                            clean(&cur.message_name),
+                            clean(&cur.signal_name)
                         ))
-                        .size(11.0)
-                        .color(t.warn),
+                        .size(11.5)
+                        .strong()
+                        .color(t.text_primary),
                     );
                 }
                 ui.add_space(2.0);
                 let canvas_w = ui.available_width().max(240.0);
-                if let Some(a) = paint_dbc_waveform(ui, t, cur, canvas_w, 190.0) {
+                if let Some(a) =
+                    paint_dbc_waveform(ui, t, cur, selected_idx, &mut *cache, canvas_w, 190.0)
+                {
                     action = Some(a);
                 }
             });
@@ -1690,6 +1955,7 @@ fn show_dbc_waveform_card(
     action
 }
 
+#[cfg(test)]
 fn dbc_time_bounds(points: &[&DbcSignalPoint]) -> (f32, f32) {
     let mut t_min = f32::INFINITY;
     let mut t_max = f32::NEG_INFINITY;
@@ -1766,6 +2032,8 @@ fn paint_dbc_waveform(
     ui: &mut Ui,
     t: &ThemeTokens,
     series: &DbcSignalSeries,
+    selected_idx: usize,
+    cache: &mut DbcWaveformCache,
     width: f32,
     height: f32,
 ) -> Option<IcsIovAction> {
@@ -1781,11 +2049,8 @@ fn paint_dbc_waveform(
         egui::StrokeKind::Inside,
     );
 
-    let points: Vec<&DbcSignalPoint> = series
-        .points
-        .iter()
-        .filter(|p| p.value.is_finite() && p.t_sec.is_finite())
-        .collect();
+    cache.ensure_geometry(selected_idx, series);
+    let points = &cache.points;
     if points.is_empty() {
         painter.text(
             rect.center(),
@@ -1809,23 +2074,11 @@ fn paint_dbc_waveform(
         ),
     );
 
-    let (raw_min, raw_max) = {
-        let (a, b) = if series.min_value.is_finite() && series.max_value.is_finite() {
-            (series.min_value, series.max_value)
-        } else {
-            let lo = points.iter().map(|p| p.value).fold(f64::INFINITY, f64::min);
-            let hi = points
-                .iter()
-                .map(|p| p.value)
-                .fold(f64::NEG_INFINITY, f64::max);
-            (lo, hi)
-        };
-        let a = if a.is_finite() { a } else { 0.0 };
-        let b = if b.is_finite() { b } else { 0.0 };
-        (a.min(b), a.max(b))
-    };
-    let (scale, vmin, vspan) = normalize_value_bounds(raw_min, raw_max);
-    let (t_min, t_max) = dbc_time_bounds(&points);
+    let raw_min = cache.raw_min;
+    let raw_max = cache.raw_max;
+    let t_min = cache.t_min;
+    let t_max = cache.t_max;
+    let degenerate_t = (t_max as f64 - t_min as f64).abs() < 1e-6;
 
     // 4 faint horizontal grid lines.
     let grid_color = Color32::from_rgba_unmultiplied(t.border.r(), t.border.g(), t.border.b(), 150);
@@ -1875,58 +2128,56 @@ fn paint_dbc_waveform(
         t.text_muted,
     );
 
-    let map_pt = |p: &DbcSignalPoint| -> Pos2 {
-        let nx = map_time_normalized(p.t_sec, t_min, t_max);
-        let nx = if nx.is_finite() {
-            nx.clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let ny = map_value_normalized_scaled(p.value, scale, vmin, vspan);
-        let ny = if ny.is_finite() {
-            ny.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        let x = if (t_max as f64 - t_min as f64).abs() < 1e-6 {
+    let map_pt = |p: &WavePoint| -> Pos2 {
+        let x = if degenerate_t {
             plot.center().x
         } else {
-            plot.left() + nx * plot.width()
+            plot.left() + p.nx.clamp(0.0, 1.0) * plot.width()
         };
-        pos2(x, plot.bottom() - ny * plot.height())
+        pos2(x, plot.bottom() - p.ny.clamp(0.0, 1.0) * plot.height())
     };
-    let screen_pts: Vec<Pos2> = points.iter().map(|p| map_pt(p)).collect();
 
-    if screen_pts.len() >= 2 {
-        painter.add(Shape::line(screen_pts.clone(), Stroke::new(2.0, t.primary)));
+    if points.len() >= 2 {
+        let mut prev: Option<Pos2> = None;
+        for p in points {
+            let sp = map_pt(p);
+            if let Some(prev) = prev {
+                painter.line_segment([prev, sp], Stroke::new(2.0, t.primary));
+            }
+            prev = Some(sp);
+        }
     }
-    for sp in &screen_pts {
-        painter.circle_filled(*sp, 2.4, t.primary);
+    for p in points {
+        painter.circle_filled(map_pt(p), 2.4, t.primary);
     }
 
     let hover_pos = response.hover_pos();
-    let mut nearest: Option<(usize, f32)> = None;
+    let mut nearest: Option<(usize, f32, Pos2)> = None;
     if let Some(pos) = hover_pos
         && plot.expand(6.0).contains(pos)
     {
-        for (idx, sp) in screen_pts.iter().enumerate() {
-            let dist = (*sp - pos).length();
-            if nearest.is_none_or(|(_, best)| dist < best) {
-                nearest = Some((idx, dist));
+        for (idx, p) in points.iter().enumerate() {
+            let sp = map_pt(p);
+            let dist = (sp - pos).length();
+            if nearest.is_none_or(|(_, best, _)| dist < best) {
+                nearest = Some((idx, dist, sp));
             }
         }
     }
 
-    if let Some((idx, _)) = nearest {
-        let pt = points[idx];
-        let sp = screen_pts[idx];
+    if let Some((idx, _, sp)) = nearest {
+        let pt = &points[idx];
         painter.line_segment(
             [pos2(sp.x, plot.top()), pos2(sp.x, plot.bottom())],
             Stroke::new(1.0, t.primary.linear_multiply(0.75)),
         );
         painter.circle_filled(sp, 4.6, t.warn);
 
-        let unit = clean(series.unit.trim());
+        let unit = cache
+            .labels
+            .get(selected_idx)
+            .map(|l| l.unit_clean.as_str())
+            .unwrap_or("");
         let line1 = format!("t = {:.3}s", pt.t_sec);
         let line2 = if unit.is_empty() {
             fmt_signal_val(pt.value)
@@ -1974,10 +2225,10 @@ fn paint_dbc_waveform(
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos().or(hover_pos)
     {
-        let clicked = screen_pts
+        let clicked = points
             .iter()
             .enumerate()
-            .map(|(idx, sp)| (idx, (*sp - pos).length()))
+            .map(|(idx, p)| (idx, (map_pt(p) - pos).length()))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((idx, dist)) = clicked
             && dist <= 36.0
@@ -2198,5 +2449,68 @@ mod tests {
         cache.clear();
         assert!(!cache.valid);
         assert!(cache.can_ids.is_empty());
+    }
+
+    #[test]
+    fn iov_search_matches_displayed_hex_formats_and_caches_waveform_points() {
+        let mut report = IovReport::default();
+        report.events.push(IovEvent {
+            frame_number: 3,
+            stream_id: None,
+            ts_rel_us: 0,
+            protocol: IovProtocol::Uds,
+            source: "0x7e0".to_string(),
+            target: "0x7e8".to_string(),
+            operation: "uds-read".to_string(),
+            service_or_pgn: Some(0x29),
+            detail: String::new(),
+            is_sensitive: false,
+        });
+        report.dbc_series.push(DbcSignalSeries {
+            can_id: 0x7df,
+            is_extended: false,
+            message_name: "EngineData".to_string(),
+            signal_name: "RPM".to_string(),
+            unit: "rpm".to_string(),
+            min_value: 0.0,
+            max_value: 100.0,
+            last_value: 50.0,
+            sample_count: 2,
+            truncated: false,
+            points: vec![
+                DbcSignalPoint {
+                    t_sec: 0.0,
+                    value: 10.0,
+                    frame_number: 1,
+                },
+                DbcSignalPoint {
+                    t_sec: 2.0,
+                    value: 90.0,
+                    frame_number: 2,
+                },
+            ],
+        });
+        let mut cache = IovFilterCache::default();
+        cache.ensure("0x29", None, &report);
+        assert_eq!(cache.events, vec![0]);
+        cache.ensure("0x7df", None, &report);
+        assert_eq!(cache.dbc_series, vec![0]);
+        cache.ensure("rpm", None, &report);
+        assert_eq!(cache.dbc_series, vec![0]);
+        cache.ensure("no-such-value", None, &report);
+        assert!(cache.dbc_series.is_empty());
+
+        let mut wave_cache = DbcWaveformCache::default();
+        let series = &report.dbc_series[0];
+        wave_cache.ensure_geometry(0, series);
+        assert_eq!(wave_cache.points.len(), 2);
+        assert!((wave_cache.points[0].nx - 0.0).abs() < 1e-6);
+        assert!((wave_cache.points[1].nx - 1.0).abs() < 1e-6);
+        let key = wave_cache.geom_key;
+        wave_cache.ensure_geometry(0, series);
+        assert_eq!(wave_cache.geom_key, key);
+        wave_cache.clear();
+        assert!(!wave_cache.geom_valid);
+        assert!(wave_cache.points.is_empty());
     }
 }

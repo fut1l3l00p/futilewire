@@ -124,10 +124,8 @@ pub fn configure_fonts(ctx: &egui::Context) -> LoadedFonts {
 }
 
 fn read_font(path_str: &str) -> Option<Vec<u8>> {
+    // Cap system font reads at 64 MiB and reject symlinks/reparse points.
+    const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
     let path = Path::new(path_str);
-    if path.is_file() {
-        std::fs::read(path).ok()
-    } else {
-        None
-    }
+    futilewire_core::fs_safe::read_bounded_regular_file(path, MAX_FONT_BYTES, "系统字体").ok()
 }

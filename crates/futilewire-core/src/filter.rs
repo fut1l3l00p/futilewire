@@ -1,5 +1,6 @@
 //! Recursive-descent Wireshark-style display filter parser and evaluator.
 
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -16,6 +17,7 @@ use crate::protocols::{self, ParsedPacket};
 const MAX_RAW_CAPLEN: usize = 16 * 1024 * 1024;
 const MAX_FILTER_EXPR_LEN: usize = 4096;
 const MAX_FILTER_DEPTH: usize = 64;
+const MAX_FILTER_NODES: usize = 256;
 const MAX_FILTER_REGEX_SIZE: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,35 +495,59 @@ enum CmpOp {
 }
 
 #[derive(Clone, Debug)]
+struct Lit {
+    raw: String,
+    #[allow(dead_code)]
+    lower: String,
+    num: Option<i128>,
+    float: Option<f64>,
+    ip: Option<IpAddr>,
+    cidr: Option<(IpAddr, u8)>,
+}
+
+impl Lit {
+    fn compile(raw: String) -> Self {
+        let lower = raw.to_ascii_lowercase();
+        let trimmed = raw.trim();
+        let num = parse_num_literal(trimmed);
+        let float = trimmed.parse::<f64>().ok();
+        let ip = trimmed.parse::<IpAddr>().ok();
+        let cidr = trimmed.split_once('/').and_then(|(net_str, prefix_str)| {
+            let net = net_str.trim().parse::<IpAddr>().ok()?;
+            let prefix = prefix_str.trim().parse::<u8>().ok()?;
+            if (net.is_ipv4() && prefix > 32) || (net.is_ipv6() && prefix > 128) {
+                return None;
+            }
+            Some((net, prefix))
+        });
+        Self {
+            raw,
+            lower,
+            num,
+            float,
+            ip,
+            cidr,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum Expr {
     Or(Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
     Has(FieldId),
-    Compare {
-        field: FieldId,
-        op: CmpOp,
-        literal: String,
-        quoted: bool,
-    },
-    Contains {
-        field: FieldId,
-        needle: String,
-    },
-    Matches {
-        field: FieldId,
-        regex: Regex,
-    },
-    In {
-        field: FieldId,
-        literals: Vec<(String, bool)>,
-    },
+    Compare { field: FieldId, op: CmpOp, lit: Lit },
+    Contains { field: FieldId, needle: String },
+    Matches { field: FieldId, regex: Regex },
+    In { field: FieldId, literals: Vec<Lit> },
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     depth: usize,
+    nodes: usize,
 }
 
 impl Parser {
@@ -537,11 +563,22 @@ impl Parser {
         tok
     }
 
+    fn bump_node(&mut self) -> Result<(), FilterError> {
+        if self.nodes >= MAX_FILTER_NODES {
+            return Err(FilterError::Syntax(format!(
+                "过滤表达式节点数超过上限 {MAX_FILTER_NODES}"
+            )));
+        }
+        self.nodes += 1;
+        Ok(())
+    }
+
     fn parse_or(&mut self) -> Result<Expr, FilterError> {
         let mut left = self.parse_and()?;
         while matches!(self.peek(), Some(Token::Or)) {
             self.pos += 1;
             let right = self.parse_and()?;
+            self.bump_node()?;
             left = Expr::Or(Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -552,6 +589,7 @@ impl Parser {
         while matches!(self.peek(), Some(Token::And)) {
             self.pos += 1;
             let right = self.parse_not()?;
+            self.bump_node()?;
             left = Expr::And(Box::new(left), Box::new(right));
         }
         Ok(left)
@@ -573,7 +611,9 @@ impl Parser {
             self.enter_depth()?;
             let inner = self.parse_not();
             self.depth -= 1;
-            return Ok(Expr::Not(Box::new(inner?)));
+            let inner = inner?;
+            self.bump_node()?;
+            return Ok(Expr::Not(Box::new(inner)));
         }
         self.parse_primary()
     }
@@ -590,7 +630,11 @@ impl Parser {
                     _ => Err(FilterError::Syntax("缺少右括号 ')'".to_string())),
                 }
             }
-            Some(Token::Word(name)) => self.parse_predicate(name),
+            Some(Token::Word(name)) => {
+                let expr = self.parse_predicate(name)?;
+                self.bump_node()?;
+                Ok(expr)
+            }
             Some(other) => Err(FilterError::Syntax(format!("意外的标记：{other:?}"))),
             None => Err(FilterError::Syntax("表达式不完整".to_string())),
         }
@@ -627,12 +671,11 @@ impl Parser {
         };
         if let Some(op) = op {
             self.pos += 1;
-            let (literal, quoted) = self.parse_literal()?;
+            let (literal, _) = self.parse_literal()?;
             return Ok(Expr::Compare {
                 field,
                 op,
-                literal,
-                quoted,
+                lit: Lit::compile(literal),
             });
         }
         match self.peek() {
@@ -670,8 +713,8 @@ impl Parser {
                         }
                         None => return Err(FilterError::Syntax("缺少 '}'".to_string())),
                         _ => {
-                            let lit = self.parse_literal()?;
-                            literals.push(lit);
+                            let (raw, _) = self.parse_literal()?;
+                            literals.push(Lit::compile(raw));
                             match self.peek() {
                                 Some(Token::Comma) => {
                                     self.pos += 1;
@@ -710,6 +753,7 @@ fn parse_filter(expr: &str) -> Result<Expr, FilterError> {
         tokens,
         pos: 0,
         depth: 0,
+        nodes: 0,
     };
     let ast = parser.parse_or()?;
     if parser.pos != parser.tokens.len() {
@@ -722,20 +766,82 @@ fn parse_filter(expr: &str) -> Result<Expr, FilterError> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Scalar {
+enum Scalar<'a> {
     Num(i128),
     Float(f64),
-    Str(String),
+    Str(Cow<'a, str>),
+    Ip(IpAddr),
 }
 
-impl Scalar {
-    fn as_string(&self) -> String {
+impl Scalar<'_> {
+    fn display_string(&self) -> Cow<'_, str> {
         match self {
-            Self::Num(n) => n.to_string(),
-            Self::Float(v) => format!("{v:.6}"),
-            Self::Str(s) => s.clone(),
+            Self::Num(n) => Cow::Owned(n.to_string()),
+            Self::Float(v) => Cow::Owned(format!("{v:.6}")),
+            Self::Str(s) => Cow::Borrowed(s.as_ref()),
+            Self::Ip(ip) => Cow::Owned(ip.to_string()),
         }
     }
+}
+
+struct FieldValues<'a> {
+    first: Option<Scalar<'a>>,
+    second: Option<Scalar<'a>>,
+}
+
+impl<'a> FieldValues<'a> {
+    fn none() -> Self {
+        Self {
+            first: None,
+            second: None,
+        }
+    }
+
+    fn one(value: Scalar<'a>) -> Self {
+        Self {
+            first: Some(value),
+            second: None,
+        }
+    }
+
+    fn two(first: Scalar<'a>, second: Scalar<'a>) -> Self {
+        Self {
+            first: Some(first),
+            second: Some(second),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Scalar<'a>> {
+        self.first.iter().chain(self.second.iter())
+    }
+
+    fn first(&self) -> Option<&Scalar<'a>> {
+        self.first.as_ref()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+}
+
+fn presence<'a>(matched: bool) -> FieldValues<'a> {
+    if matched {
+        FieldValues::one(Scalar::Num(1))
+    } else {
+        FieldValues::none()
+    }
+}
+
+fn num_value<'a>(value: Option<i128>) -> FieldValues<'a> {
+    value
+        .map(|v| FieldValues::one(Scalar::Num(v)))
+        .unwrap_or_else(FieldValues::none)
+}
+
+fn str_value<'a>(value: Option<&'a str>) -> FieldValues<'a> {
+    value
+        .map(|v| FieldValues::one(Scalar::Str(Cow::Borrowed(v))))
+        .unwrap_or_else(FieldValues::none)
 }
 
 struct RawPacket {
@@ -763,14 +869,20 @@ impl<'a> LazyPacket<'a> {
         }
         let mut file_slot = self.file.borrow_mut();
         if file_slot.is_none() {
-            *file_slot = Some(self.index.open_verified_capture_file().map_err(|err| {
+            let opened = self.index.open_verified_capture_file().map_err(|err| {
                 FilterError::Io(format!(
                     "无法打开抓包文件 {}：{err}",
                     self.index.path.display()
                 ))
-            })?);
+            })?;
+            *file_slot = Some(opened);
         }
-        let file = file_slot.as_mut().expect("capture file opened above");
+        let Some(file) = file_slot.as_mut() else {
+            return Err(FilterError::Io(format!(
+                "无法打开抓包文件 {}",
+                self.index.path.display()
+            )));
+        };
         if filter_cancelled(self.cancel) {
             return Err(FilterError::Io("过滤已取消".to_string()));
         }
@@ -873,7 +985,18 @@ impl<'a> PacketCtx<'a> {
         if let Some(ep) = self.endpoints {
             return Some(ep);
         }
-        let parsed = self.parsed_if_loaded()?;
+        if self.record.caplen == 0
+            && !self
+                .packet
+                .index
+                .reassembled_frags
+                .contains_key(&(self.index as u32))
+        {
+            return None;
+        }
+        // Non-stream or one-way packets may have no indexed stream endpoints;
+        // load and parse on demand instead of silently missing IP filters.
+        let parsed = self.parsed()?;
         Some((parsed.src_ip?, parsed.dst_ip?))
     }
 
@@ -893,7 +1016,16 @@ impl<'a> PacketCtx<'a> {
                 stream.src_port
             })
         } else {
-            self.parsed_if_loaded().and_then(|p| p.src_port)
+            if self.record.caplen == 0
+                && !self
+                    .packet
+                    .index
+                    .reassembled_frags
+                    .contains_key(&(self.index as u32))
+            {
+                return None;
+            }
+            self.parsed().and_then(|p| p.src_port)
         }
     }
 
@@ -905,15 +1037,24 @@ impl<'a> PacketCtx<'a> {
                 stream.dst_port
             })
         } else {
-            self.parsed_if_loaded().and_then(|p| p.dst_port)
+            if self.record.caplen == 0
+                && !self
+                    .packet
+                    .index
+                    .reassembled_frags
+                    .contains_key(&(self.index as u32))
+            {
+                return None;
+            }
+            self.parsed().and_then(|p| p.dst_port)
         }
     }
 
-    fn meta_or_loaded(
-        &self,
-        meta: impl Fn(&PacketMeta) -> Option<String>,
-        parsed: impl Fn(&ParsedPacket) -> Option<String>,
-    ) -> Option<String> {
+    fn meta_or_loaded<'b>(
+        &'b self,
+        meta: impl Fn(&'b PacketMeta) -> Option<&'b str>,
+        parsed: impl Fn(&'b ParsedPacket) -> Option<&'b str>,
+    ) -> Option<&'b str> {
         if let Some(value) = self.parsed_if_loaded().and_then(&parsed) {
             return Some(value);
         }
@@ -926,29 +1067,29 @@ impl<'a> PacketCtx<'a> {
         None
     }
 
-    fn http_method(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.http_method.clone(), |p| p.http_method.clone())
+    fn http_method(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.http_method.as_deref(), |p| p.http_method.as_deref())
     }
 
-    fn http_uri(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.http_uri.clone(), |p| p.http_uri.clone())
+    fn http_uri(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.http_uri.as_deref(), |p| p.http_uri.as_deref())
     }
 
-    fn http_host(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.http_host.clone(), |p| p.http_host.clone())
+    fn http_host(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.http_host.as_deref(), |p| p.http_host.as_deref())
     }
 
-    fn http_full_uri(&self) -> Option<String> {
+    fn http_full_uri(&self) -> Option<Cow<'_, str>> {
         let uri = self.http_uri()?;
         if uri.starts_with("http://") || uri.starts_with("https://") {
-            return Some(uri);
+            return Some(Cow::Borrowed(uri));
         }
         match self.http_host() {
             Some(host) if !host.is_empty() => {
                 let sep = if uri.starts_with('/') { "" } else { "/" };
-                Some(format!("http://{host}{sep}{uri}"))
+                Some(Cow::Owned(format!("http://{host}{sep}{uri}")))
             }
-            _ => Some(uri),
+            _ => Some(Cow::Borrowed(uri)),
         }
     }
 
@@ -965,24 +1106,24 @@ impl<'a> PacketCtx<'a> {
         None
     }
 
-    fn dns_qname(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.dns_qname.clone(), |p| p.dns_qname.clone())
+    fn dns_qname(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.dns_qname.as_deref(), |p| p.dns_qname.as_deref())
     }
 
-    fn tls_sni(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.tls_sni.clone(), |p| p.tls_sni.clone())
+    fn tls_sni(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.tls_sni.as_deref(), |p| p.tls_sni.as_deref())
     }
 
-    fn tls_alpn(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.tls_alpn.clone(), |p| p.tls_alpn.clone())
+    fn tls_alpn(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.tls_alpn.as_deref(), |p| p.tls_alpn.as_deref())
     }
 
-    fn tls_ja3(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.tls_ja3.clone(), |p| p.tls_ja3.clone())
+    fn tls_ja3(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.tls_ja3.as_deref(), |p| p.tls_ja3.as_deref())
     }
 
-    fn tls_ja3s(&self) -> Option<String> {
-        self.meta_or_loaded(|m| m.tls_ja3s.clone(), |p| p.tls_ja3s.clone())
+    fn tls_ja3s(&self) -> Option<&str> {
+        self.meta_or_loaded(|m| m.tls_ja3s.as_deref(), |p| p.tls_ja3s.as_deref())
     }
 
     fn tcp_flags(&self) -> Option<u8> {
@@ -990,6 +1131,7 @@ impl<'a> PacketCtx<'a> {
             self.tcp_flags_fast
                 .or_else(|| self.parsed_if_loaded().map(|p| p.tcp_flags))
                 .or_else(|| self.meta.map(|m| m.tcp_flags))
+                .or_else(|| self.parsed().map(|p| p.tcp_flags))
         } else {
             None
         }
@@ -1033,45 +1175,35 @@ impl<'a> PacketCtx<'a> {
     }
 }
 
-fn ics_presence(ctx: &PacketCtx<'_>, protocol: crate::ics::IcsProtocol) -> Vec<Scalar> {
-    if ctx.ics_match().is_some_and(|m| m.protocol == protocol) {
-        vec![Scalar::Num(1)]
-    } else {
-        Vec::new()
-    }
+fn ics_presence<'a>(ctx: &'a PacketCtx<'_>, protocol: crate::ics::IcsProtocol) -> FieldValues<'a> {
+    presence(ctx.ics_match().is_some_and(|m| m.protocol == protocol))
 }
 
-fn ics_number(
-    ctx: &PacketCtx<'_>,
+fn ics_number<'a>(
+    ctx: &'a PacketCtx<'_>,
     protocol: crate::ics::IcsProtocol,
     pick: impl FnOnce(&crate::ics::PacketIcsMatch) -> Option<u16>,
-) -> Vec<Scalar> {
-    ctx.ics_match()
-        .filter(|m| m.protocol == protocol)
-        .and_then(pick)
-        .map(|v| vec![Scalar::Num(v as i128)])
-        .unwrap_or_default()
+) -> FieldValues<'a> {
+    num_value(
+        ctx.ics_match()
+            .filter(|m| m.protocol == protocol)
+            .and_then(pick)
+            .map(|v| v as i128),
+    )
 }
 
-fn iov_presence(
-    ctx: &PacketCtx<'_>,
+fn iov_presence<'a>(
+    ctx: &'a PacketCtx<'_>,
     predicate: impl FnOnce(&crate::iov::PacketIovMatch) -> bool,
-) -> Vec<Scalar> {
-    if ctx.iov_match().is_some_and(predicate) {
-        vec![Scalar::Num(1)]
-    } else {
-        Vec::new()
-    }
+) -> FieldValues<'a> {
+    presence(ctx.iov_match().is_some_and(predicate))
 }
 
-fn iov_number(
-    ctx: &PacketCtx<'_>,
+fn iov_number<'a>(
+    ctx: &'a PacketCtx<'_>,
     pick: impl FnOnce(&crate::iov::PacketIovMatch) -> Option<u32>,
-) -> Vec<Scalar> {
-    ctx.iov_match()
-        .and_then(pick)
-        .map(|v| vec![Scalar::Num(v as i128)])
-        .unwrap_or_default()
+) -> FieldValues<'a> {
+    num_value(ctx.iov_match().and_then(pick).map(|v| v as i128))
 }
 
 fn layer_field_number(
@@ -1085,124 +1217,99 @@ fn layer_field_number(
     value.trim().parse::<u32>().ok()
 }
 
-fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
+fn flag_bit_value<'a>(ctx: &PacketCtx<'_>, mask: u8) -> FieldValues<'a> {
+    num_value(ctx.tcp_flags().map(|f| (f & mask != 0) as i128))
+}
+
+fn field_values<'b>(field: FieldId, ctx: &'b PacketCtx<'_>) -> FieldValues<'b> {
     let flags = ctx.flags();
     match field {
-        FieldId::Frame => vec![Scalar::Num(1)],
-        FieldId::FrameNumber => vec![Scalar::Num(ctx.index as i128 + 1)],
-        FieldId::FrameLen => vec![Scalar::Num(ctx.record.origlen as i128)],
-        FieldId::FrameCapLen => vec![Scalar::Num(ctx.record.caplen as i128)],
+        FieldId::Frame => FieldValues::one(Scalar::Num(1)),
+        FieldId::FrameNumber => FieldValues::one(Scalar::Num(ctx.index as i128 + 1)),
+        FieldId::FrameLen => FieldValues::one(Scalar::Num(ctx.record.origlen as i128)),
+        FieldId::FrameCapLen => FieldValues::one(Scalar::Num(ctx.record.caplen as i128)),
         FieldId::FrameTimeRelative => {
             if ctx.has_ts {
-                vec![Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0)]
+                FieldValues::one(Scalar::Float(ctx.record.ts_rel_us as f64 / 1_000_000.0))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
-        FieldId::Ip => {
-            if flags & (proto::IPV4 | proto::IPV6) != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Ipv6 => {
-            if flags & proto::IPV6 != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::IpAddr => {
-            let mut out = Vec::new();
-            if let (Some(IpAddr::V4(s)), Some(IpAddr::V4(d))) = (ctx.src_ip(), ctx.dst_ip()) {
-                out.push(Scalar::Str(s.to_string()));
-                if d != s {
-                    out.push(Scalar::Str(d.to_string()));
+        FieldId::Ip => presence(flags & proto::IPV4 != 0),
+        FieldId::Ipv6 => presence(flags & proto::IPV6 != 0),
+        FieldId::IpAddr => match (ctx.src_ip(), ctx.dst_ip()) {
+            (Some(IpAddr::V4(s)), Some(IpAddr::V4(d))) => {
+                let src = IpAddr::V4(s);
+                if s == d {
+                    FieldValues::one(Scalar::Ip(src))
+                } else {
+                    FieldValues::two(Scalar::Ip(src), Scalar::Ip(IpAddr::V4(d)))
                 }
-            } else if let Some(IpAddr::V4(s)) = ctx.src_ip() {
-                out.push(Scalar::Str(s.to_string()));
             }
-            out
-        }
+            (Some(IpAddr::V4(s)), _) => FieldValues::one(Scalar::Ip(IpAddr::V4(s))),
+            _ => FieldValues::none(),
+        },
         FieldId::IpSrc => match ctx.src_ip() {
-            Some(IpAddr::V4(s)) => vec![Scalar::Str(s.to_string())],
-            _ => Vec::new(),
+            Some(IpAddr::V4(s)) => FieldValues::one(Scalar::Ip(IpAddr::V4(s))),
+            _ => FieldValues::none(),
         },
         FieldId::IpDst => match ctx.dst_ip() {
-            Some(IpAddr::V4(d)) => vec![Scalar::Str(d.to_string())],
-            _ => Vec::new(),
+            Some(IpAddr::V4(d)) => FieldValues::one(Scalar::Ip(IpAddr::V4(d))),
+            _ => FieldValues::none(),
         },
-        FieldId::Ipv6Addr => {
-            let mut out = Vec::new();
-            if let (Some(IpAddr::V6(s)), Some(IpAddr::V6(d))) = (ctx.src_ip(), ctx.dst_ip()) {
-                out.push(Scalar::Str(s.to_string()));
-                if d != s {
-                    out.push(Scalar::Str(d.to_string()));
+        FieldId::Ipv6Addr => match (ctx.src_ip(), ctx.dst_ip()) {
+            (Some(IpAddr::V6(s)), Some(IpAddr::V6(d))) => {
+                let src = IpAddr::V6(s);
+                if s == d {
+                    FieldValues::one(Scalar::Ip(src))
+                } else {
+                    FieldValues::two(Scalar::Ip(src), Scalar::Ip(IpAddr::V6(d)))
                 }
             }
-            out
-        }
+            (Some(IpAddr::V6(s)), _) => FieldValues::one(Scalar::Ip(IpAddr::V6(s))),
+            (_, Some(IpAddr::V6(d))) => FieldValues::one(Scalar::Ip(IpAddr::V6(d))),
+            _ => FieldValues::none(),
+        },
         FieldId::Ipv6Src => match ctx.src_ip() {
-            Some(IpAddr::V6(s)) => vec![Scalar::Str(s.to_string())],
-            _ => Vec::new(),
+            Some(IpAddr::V6(s)) => FieldValues::one(Scalar::Ip(IpAddr::V6(s))),
+            _ => FieldValues::none(),
         },
         FieldId::Ipv6Dst => match ctx.dst_ip() {
-            Some(IpAddr::V6(d)) => vec![Scalar::Str(d.to_string())],
-            _ => Vec::new(),
+            Some(IpAddr::V6(d)) => FieldValues::one(Scalar::Ip(IpAddr::V6(d))),
+            _ => FieldValues::none(),
         },
-        FieldId::IpLen => ctx
-            .layer_number("IPv4", "ip.len")
-            .map(|v| vec![Scalar::Num(v as i128)])
-            .unwrap_or_default(),
-        FieldId::IpProto => ctx
-            .layer_number("IPv4", "ip.proto")
-            .map(|v| vec![Scalar::Num(v as i128)])
-            .unwrap_or_default(),
-        FieldId::IpTtl => ctx
-            .layer_number("IPv4", "ip.ttl")
-            .map(|v| vec![Scalar::Num(v as i128)])
-            .unwrap_or_default(),
-        FieldId::Tcp => {
-            if flags & proto::TCP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
+        FieldId::IpLen => num_value(ctx.layer_number("IPv4", "ip.len").map(|v| v as i128)),
+        FieldId::IpProto => num_value(ctx.layer_number("IPv4", "ip.proto").map(|v| v as i128)),
+        FieldId::IpTtl => num_value(ctx.layer_number("IPv4", "ip.ttl").map(|v| v as i128)),
+        FieldId::Tcp => presence(flags & proto::TCP != 0),
         FieldId::TcpPort => {
             if flags & proto::TCP != 0 {
-                let mut out = Vec::new();
                 let src_port = ctx.src_port();
-                if let Some(p) = src_port {
-                    out.push(Scalar::Num(p as i128));
+                let dst_port = ctx.dst_port();
+                match (src_port, dst_port) {
+                    (Some(s), Some(d)) if s != d => {
+                        FieldValues::two(Scalar::Num(s as i128), Scalar::Num(d as i128))
+                    }
+                    (Some(s), _) => FieldValues::one(Scalar::Num(s as i128)),
+                    (None, Some(d)) => FieldValues::one(Scalar::Num(d as i128)),
+                    _ => FieldValues::none(),
                 }
-                if let Some(p) = ctx.dst_port()
-                    && src_port != Some(p)
-                {
-                    out.push(Scalar::Num(p as i128));
-                }
-                out
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::TcpSrcPort => {
             if flags & proto::TCP != 0 {
-                ctx.src_port()
-                    .map(|p| vec![Scalar::Num(p as i128)])
-                    .unwrap_or_default()
+                num_value(ctx.src_port().map(|p| p as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::TcpDstPort => {
             if flags & proto::TCP != 0 {
-                ctx.dst_port()
-                    .map(|p| vec![Scalar::Num(p as i128)])
-                    .unwrap_or_default()
+                num_value(ctx.dst_port().map(|p| p as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::TcpStream => {
@@ -1212,94 +1319,56 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
                     .get(&ctx.record.stream_id)
                     .copied()
                     .unwrap_or(ctx.record.stream_id);
-                vec![Scalar::Num(id as i128)]
+                FieldValues::one(Scalar::Num(id as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::TcpLen => {
             if flags & proto::TCP != 0 {
-                vec![Scalar::Num(ctx.tcp_len() as i128)]
+                FieldValues::one(Scalar::Num(ctx.tcp_len() as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
-        FieldId::TcpFlags => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num(f as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsSyn => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x02 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsAck => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x10 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsFin => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x01 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsRst => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x04 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsPush => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x08 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsUrg => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x20 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsEce => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x40 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::TcpFlagsCwr => ctx
-            .tcp_flags()
-            .map(|f| vec![Scalar::Num((f & 0x80 != 0) as i128)])
-            .unwrap_or_default(),
-        FieldId::Udp => {
-            if flags & proto::UDP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
+        FieldId::TcpFlags => num_value(ctx.tcp_flags().map(|f| f as i128)),
+        FieldId::TcpFlagsSyn => flag_bit_value(ctx, 0x02),
+        FieldId::TcpFlagsAck => flag_bit_value(ctx, 0x10),
+        FieldId::TcpFlagsFin => flag_bit_value(ctx, 0x01),
+        FieldId::TcpFlagsRst => flag_bit_value(ctx, 0x04),
+        FieldId::TcpFlagsPush => flag_bit_value(ctx, 0x08),
+        FieldId::TcpFlagsUrg => flag_bit_value(ctx, 0x20),
+        FieldId::TcpFlagsEce => flag_bit_value(ctx, 0x40),
+        FieldId::TcpFlagsCwr => flag_bit_value(ctx, 0x80),
+        FieldId::Udp => presence(flags & proto::UDP != 0),
         FieldId::UdpPort => {
             if flags & proto::UDP != 0 {
-                let mut out = Vec::new();
                 let src_port = ctx.src_port();
-                if let Some(p) = src_port {
-                    out.push(Scalar::Num(p as i128));
+                let dst_port = ctx.dst_port();
+                match (src_port, dst_port) {
+                    (Some(s), Some(d)) if s != d => {
+                        FieldValues::two(Scalar::Num(s as i128), Scalar::Num(d as i128))
+                    }
+                    (Some(s), _) => FieldValues::one(Scalar::Num(s as i128)),
+                    (None, Some(d)) => FieldValues::one(Scalar::Num(d as i128)),
+                    _ => FieldValues::none(),
                 }
-                if let Some(p) = ctx.dst_port()
-                    && src_port != Some(p)
-                {
-                    out.push(Scalar::Num(p as i128));
-                }
-                out
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::UdpSrcPort => {
             if flags & proto::UDP != 0 {
-                ctx.src_port()
-                    .map(|p| vec![Scalar::Num(p as i128)])
-                    .unwrap_or_default()
+                num_value(ctx.src_port().map(|p| p as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::UdpDstPort => {
             if flags & proto::UDP != 0 {
-                ctx.dst_port()
-                    .map(|p| vec![Scalar::Num(p as i128)])
-                    .unwrap_or_default()
+                num_value(ctx.dst_port().map(|p| p as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::UdpStream => {
@@ -1309,121 +1378,40 @@ fn field_values(field: FieldId, ctx: &PacketCtx<'_>) -> Vec<Scalar> {
                     .get(&ctx.record.stream_id)
                     .copied()
                     .unwrap_or(ctx.record.stream_id);
-                vec![Scalar::Num(id as i128)]
+                FieldValues::one(Scalar::Num(id as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
         FieldId::UdpLength => {
             if flags & proto::UDP != 0 {
-                vec![Scalar::Num(ctx.udp_length() as i128)]
+                FieldValues::one(Scalar::Num(ctx.udp_length() as i128))
             } else {
-                Vec::new()
+                FieldValues::none()
             }
         }
-        FieldId::Icmp => {
-            if flags & proto::ICMP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Arp => {
-            if flags & proto::ARP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Http => {
-            if flags & proto::HTTP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::HttpRequestMethod => ctx
-            .http_method()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::HttpRequestUri => ctx
-            .http_uri()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
+        FieldId::Icmp => presence(flags & proto::ICMP != 0),
+        FieldId::Arp => presence(flags & proto::ARP != 0),
+        FieldId::Http => presence(flags & proto::HTTP != 0),
+        FieldId::HttpRequestMethod => str_value(ctx.http_method()),
+        FieldId::HttpRequestUri => str_value(ctx.http_uri()),
         FieldId::HttpRequestFullUri => ctx
             .http_full_uri()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::HttpResponseCode => ctx
-            .http_status()
-            .map(|c| vec![Scalar::Num(c as i128)])
-            .unwrap_or_default(),
-        FieldId::HttpHost => ctx
-            .http_host()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::Dns => {
-            if flags & proto::DNS != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::DnsQryName => ctx
-            .dns_qname()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::Tls => {
-            if flags & proto::TLS != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::TlsSni => ctx
-            .tls_sni()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::TlsAlpn => ctx
-            .tls_alpn()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::TlsJa3 => ctx
-            .tls_ja3()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::TlsJa3s => ctx
-            .tls_ja3s()
-            .map(|s| vec![Scalar::Str(s)])
-            .unwrap_or_default(),
-        FieldId::Ftp => {
-            if flags & proto::FTP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Smtp => {
-            if flags & proto::SMTP != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Wlan => {
-            if flags & proto::WIRELESS_80211 != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
-        FieldId::Bthci => {
-            if flags & proto::BLUETOOTH != 0 {
-                vec![Scalar::Num(1)]
-            } else {
-                Vec::new()
-            }
-        }
+            .map(|s| FieldValues::one(Scalar::Str(s)))
+            .unwrap_or_else(FieldValues::none),
+        FieldId::HttpResponseCode => num_value(ctx.http_status().map(|c| c as i128)),
+        FieldId::HttpHost => str_value(ctx.http_host()),
+        FieldId::Dns => presence(flags & proto::DNS != 0),
+        FieldId::DnsQryName => str_value(ctx.dns_qname()),
+        FieldId::Tls => presence(flags & proto::TLS != 0),
+        FieldId::TlsSni => str_value(ctx.tls_sni()),
+        FieldId::TlsAlpn => str_value(ctx.tls_alpn()),
+        FieldId::TlsJa3 => str_value(ctx.tls_ja3()),
+        FieldId::TlsJa3s => str_value(ctx.tls_ja3s()),
+        FieldId::Ftp => presence(flags & proto::FTP != 0),
+        FieldId::Smtp => presence(flags & proto::SMTP != 0),
+        FieldId::Wlan => presence(flags & proto::WIRELESS_80211 != 0),
+        FieldId::Bthci => presence(flags & proto::BLUETOOTH != 0),
         FieldId::Modbus => ics_presence(ctx, crate::ics::IcsProtocol::ModbusTcp),
         FieldId::ModbusFunc => ics_number(ctx, crate::ics::IcsProtocol::ModbusTcp, |m| m.func_code),
         FieldId::ModbusUnit => {
@@ -1474,46 +1462,25 @@ fn parse_num_literal(literal: &str) -> Option<i128> {
     s.parse::<i128>().ok()
 }
 
-fn coerced_rhs(lhs: &Scalar, literal: &str, quoted: bool) -> Option<Scalar> {
-    match lhs {
-        Scalar::Num(_) => parse_num_literal(literal).map(Scalar::Num),
-        Scalar::Float(_) => literal.trim().parse::<f64>().ok().map(Scalar::Float),
-        Scalar::Str(_) => {
-            let _ = quoted;
-            Some(Scalar::Str(literal.to_string()))
-        }
+fn compare_num(a: i128, b: i128, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
     }
 }
 
-fn compare_scalar(lhs: &Scalar, rhs: &Scalar, op: CmpOp) -> bool {
-    match (lhs, rhs) {
-        (Scalar::Num(a), Scalar::Num(b)) => match op {
-            CmpOp::Eq => a == b,
-            CmpOp::Ne => a != b,
-            CmpOp::Gt => a > b,
-            CmpOp::Ge => a >= b,
-            CmpOp::Lt => a < b,
-            CmpOp::Le => a <= b,
-        },
-        (Scalar::Float(a), Scalar::Float(b)) => match op {
-            CmpOp::Eq => a == b,
-            CmpOp::Ne => a != b,
-            CmpOp::Gt => a > b,
-            CmpOp::Ge => a >= b,
-            CmpOp::Lt => a < b,
-            CmpOp::Le => a <= b,
-        },
-        (Scalar::Float(a), Scalar::Num(b)) => compare_f64(*a, *b as f64, op),
-        (Scalar::Num(a), Scalar::Float(b)) => compare_f64(*a as f64, *b, op),
-        (Scalar::Str(a), Scalar::Str(b)) => match op {
-            CmpOp::Eq => a == b,
-            CmpOp::Ne => a != b,
-            CmpOp::Gt => a > b,
-            CmpOp::Ge => a >= b,
-            CmpOp::Lt => a < b,
-            CmpOp::Le => a <= b,
-        },
-        _ => false,
+fn compare_str(a: &str, b: &str, op: CmpOp) -> bool {
+    match op {
+        CmpOp::Eq => a == b,
+        CmpOp::Ne => a != b,
+        CmpOp::Gt => a > b,
+        CmpOp::Ge => a >= b,
+        CmpOp::Lt => a < b,
+        CmpOp::Le => a <= b,
     }
 }
 
@@ -1568,20 +1535,61 @@ fn ip_in_cidr(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
     }
 }
 
-fn compare_ip_cidr(lhs: &str, literal: &str, op: CmpOp) -> Option<bool> {
+fn compare_ip_lit(lhs: &str, lit: &Lit, op: CmpOp) -> Option<bool> {
     let ip: IpAddr = lhs.trim().parse().ok()?;
-    let (net_str, prefix_str) = literal.trim().split_once('/')?;
-    let net: IpAddr = net_str.parse().ok()?;
-    let prefix: u8 = prefix_str.parse().ok()?;
-    if (net.is_ipv4() && prefix > 32) || (net.is_ipv6() && prefix > 128) {
-        return None;
+    if let Some((net, prefix)) = lit.cidr {
+        let inside = ip_in_cidr(ip, net, prefix);
+        return Some(match op {
+            CmpOp::Eq => inside,
+            CmpOp::Ne => !inside,
+            CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => false,
+        });
     }
-    let inside = ip_in_cidr(ip, net, prefix);
-    Some(match op {
-        CmpOp::Eq => inside,
-        CmpOp::Ne => !inside,
-        CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => false,
-    })
+    let lit_ip = lit.ip?;
+    match op {
+        CmpOp::Eq => Some(ip.to_canonical() == lit_ip.to_canonical()),
+        CmpOp::Ne => Some(ip.to_canonical() != lit_ip.to_canonical()),
+        CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => None,
+    }
+}
+
+fn compare_ip_addr_lit(ip: IpAddr, lit: &Lit, op: CmpOp) -> bool {
+    if let Some((net, prefix)) = lit.cidr {
+        let inside = ip_in_cidr(ip, net, prefix);
+        return match op {
+            CmpOp::Eq => inside,
+            CmpOp::Ne => !inside,
+            CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => false,
+        };
+    }
+    if let Some(lit_ip) = lit.ip {
+        match op {
+            CmpOp::Eq => return ip.to_canonical() == lit_ip.to_canonical(),
+            CmpOp::Ne => return ip.to_canonical() != lit_ip.to_canonical(),
+            CmpOp::Gt | CmpOp::Ge | CmpOp::Lt | CmpOp::Le => {}
+        }
+    }
+    let rendered = ip.to_string();
+    compare_str(&rendered, lit.raw.as_str(), op)
+}
+
+fn compare_scalar_lit(lhs: &Scalar<'_>, lit: &Lit, op: CmpOp) -> bool {
+    match lhs {
+        Scalar::Num(a) => lit.num.is_some_and(|b| compare_num(*a, b, op)),
+        Scalar::Float(a) => lit.float.is_some_and(|b| compare_f64(*a, b, op)),
+        Scalar::Str(s) => compare_str(s.as_ref(), lit.raw.as_str(), op),
+        Scalar::Ip(ip) => compare_ip_addr_lit(*ip, lit, op),
+    }
+}
+
+fn compare_value_lit(field: FieldId, value: &Scalar<'_>, lit: &Lit, op: CmpOp) -> bool {
+    if is_ip_field(field)
+        && let Scalar::Str(lhs) = value
+        && let Some(matched) = compare_ip_lit(lhs, lit, op)
+    {
+        return matched;
+    }
+    compare_scalar_lit(value, lit, op)
 }
 
 fn eval(expr: &Expr, ctx: &PacketCtx<'_>) -> bool {
@@ -1604,74 +1612,45 @@ fn eval(expr: &Expr, ctx: &PacketCtx<'_>) -> bool {
                     | FieldId::CanExtended
                     | FieldId::CanFd
             ) {
-                values
-                    .first()
-                    .is_some_and(|v| matches!(v, Scalar::Num(n) if *n != 0))
+                matches!(values.first(), Some(Scalar::Num(n)) if *n != 0)
             } else {
                 !values.is_empty()
             }
         }
-        Expr::Compare {
-            field,
-            op,
-            literal,
-            quoted,
-        } => {
+        Expr::Compare { field, op, lit } => {
             let values = field_values(*field, ctx);
             if values.is_empty() {
                 return false;
             }
-            let mut results = Vec::with_capacity(values.len());
-            for value in &values {
-                if is_ip_field(*field)
-                    && let Scalar::Str(lhs) = value
-                    && let Some(matched) = compare_ip_cidr(lhs, literal, *op)
-                {
-                    results.push(matched);
-                    continue;
-                }
-                let Some(rhs) = coerced_rhs(value, literal, *quoted) else {
-                    results.push(false);
-                    continue;
-                };
-                results.push(compare_scalar(value, &rhs, *op));
-            }
-            if *op == CmpOp::Ne {
-                results.iter().all(|v| *v)
-            } else {
-                results.iter().any(|v| *v)
+            match op {
+                CmpOp::Ne => values
+                    .iter()
+                    .all(|value| compare_value_lit(*field, value, lit, *op)),
+                _ => values
+                    .iter()
+                    .any(|value| compare_value_lit(*field, value, lit, *op)),
             }
         }
         Expr::Contains { field, needle } => {
             let values = field_values(*field, ctx);
             values
                 .iter()
-                .any(|v| v.as_string().contains(needle.as_str()))
+                .any(|v| v.display_string().contains(needle.as_str()))
         }
         Expr::Matches { field, regex } => {
             let values = field_values(*field, ctx);
-            values.iter().any(|v| regex.is_match(&v.as_string()))
+            values
+                .iter()
+                .any(|v| regex.is_match(v.display_string().as_ref()))
         }
         Expr::In { field, literals } => {
             let values = field_values(*field, ctx);
             if values.is_empty() {
                 return false;
             }
-            for value in &values {
-                for (literal, quoted) in literals {
-                    if is_ip_field(*field)
-                        && let Scalar::Str(lhs) = value
-                        && let Some(matched) = compare_ip_cidr(lhs, literal, CmpOp::Eq)
-                    {
-                        if matched {
-                            return true;
-                        }
-                        continue;
-                    }
-                    let Some(rhs) = coerced_rhs(value, literal, *quoted) else {
-                        continue;
-                    };
-                    if compare_scalar(value, &rhs, CmpOp::Eq) {
+            for value in values.iter() {
+                for lit in literals {
+                    if compare_value_lit(*field, value, lit, CmpOp::Eq) {
                         return true;
                     }
                 }
@@ -1910,6 +1889,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 512 * 1024 * 1024,
+            capture_identity: None,
         }
     }
 
@@ -1990,7 +1970,7 @@ mod tests {
         ];
         index.dir_b2a = vec![0u8; 1];
         index.ts_missing = vec![0u8; 1];
-        assert_eq!(filter_packets(&index, "ip").unwrap(), vec![0, 1]);
+        assert_eq!(filter_packets(&index, "ip").unwrap(), vec![0]);
         assert_eq!(filter_packets(&index, "ipv6").unwrap(), vec![1]);
         assert_eq!(filter_packets(&index, "frame").unwrap(), vec![0, 1, 2]);
         assert!(matches!(

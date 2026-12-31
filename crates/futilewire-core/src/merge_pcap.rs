@@ -28,6 +28,8 @@ pub const MIN_MERGE_INPUTS: usize = 2;
 pub const MAX_MERGE_INPUTS: usize = 64;
 /// Hard single-packet payload size cap during streaming merge (16 MiB).
 pub const MAX_MERGE_PACKET_BYTES: u32 = 16 * 1024 * 1024;
+/// Hard cross-input pending heap payload budget during streaming merge (128 MiB).
+pub const MAX_MERGE_TOTAL_PENDING_BYTES: usize = 128 * 1024 * 1024;
 /// Hard cap on deduplicated PCAPNG interfaces emitted into the merged file.
 pub const MAX_MERGE_INTERFACES: usize = 4_096;
 
@@ -119,18 +121,6 @@ pub fn parse_merge_offset(spec: &str, input_count: usize) -> Result<MergeOffset,
     })
 }
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0
-    }
-    #[cfg(not(windows))]
-    {
-        meta.file_type().is_symlink()
-    }
-}
-
 fn check_outside_all_inputs(inputs: &[PathBuf], dir: &Path) -> Result<(), CoreError> {
     for inp in inputs {
         if try_is_inside_capture_tree(inp, dir)? {
@@ -143,25 +133,23 @@ fn check_outside_all_inputs(inputs: &[PathBuf], dir: &Path) -> Result<(), CoreEr
     Ok(())
 }
 
-fn validate_existing_ancestors_are_real_dirs(dir: &Path) -> Result<(), CoreError> {
-    for ancestor in dir.ancestors() {
-        let norm = if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        };
-        match std::fs::symlink_metadata(norm) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(CoreError::Malformed(format!(
-                        "安全拒绝：输出祖先路径是符号链接、重解析点或非目录：{}",
-                        norm.display()
-                    )));
-                }
+fn verify_output_dir_not_symlink(out_dir: &Path) -> Result<(), CoreError> {
+    match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                return Err(CoreError::Malformed(format!(
+                    "安全拒绝：输出父目录是符号链接、重解析点或非目录：{}",
+                    out_dir.display()
+                )));
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
         }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：输出父目录不存在：{}",
+                out_dir.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
     }
     Ok(())
 }
@@ -180,12 +168,12 @@ fn validate_merge_output_path_readonly(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    validate_existing_ancestors_are_real_dirs(out_dir)?;
+    crate::fs_safe::validate_ancestors_real_dirs(out_path, "合并输出")?;
     check_outside_all_inputs(inputs, out_dir)?;
 
     match std::fs::symlink_metadata(out_path) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) {
                 return Err(CoreError::Malformed(format!(
                     "安全拒绝：输出路径是符号链接或重解析点：{}",
                     out_path.display()
@@ -206,10 +194,10 @@ fn validate_merge_output_path_readonly(
 /// Create the validated merge output directory (only after all inputs open cleanly)
 /// and re-verify non-symlink/reparse and capture-tree boundary guarantees.
 fn ensure_merge_output_dir(inputs: &[PathBuf], out_dir: &Path) -> Result<(), CoreError> {
-    validate_existing_ancestors_are_real_dirs(out_dir)?;
+    crate::fs_safe::validate_ancestors_real_dirs(out_dir, "合并输出")?;
     match std::fs::symlink_metadata(out_dir) {
         Ok(meta) => {
-            if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
                 return Err(CoreError::Malformed(format!(
                     "安全拒绝：输出父目录是符号链接、重解析点或非目录：{}",
                     out_dir.display()
@@ -218,7 +206,8 @@ fn ensure_merge_output_dir(inputs: &[PathBuf], out_dir: &Path) -> Result<(), Cor
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             std::fs::create_dir_all(out_dir)?;
-            validate_existing_ancestors_are_real_dirs(out_dir)?;
+            crate::fs_safe::validate_ancestors_real_dirs(out_dir, "合并输出")?;
+            verify_output_dir_not_symlink(out_dir)?;
         }
         Err(err) => return Err(err.into()),
     }
@@ -271,29 +260,16 @@ fn create_temp_file(out_dir: &Path) -> Result<(PathBuf, File), CoreError> {
 }
 
 fn commit_temp_no_overwrite(tmp_path: &Path, out_path: &Path) -> Result<(), CoreError> {
-    match std::fs::hard_link(tmp_path, out_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(tmp_path);
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            Err(CoreError::Malformed(format!(
+    crate::fs_safe::commit_temp_file_no_overwrite(tmp_path, out_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Malformed(format!(
                 "安全拒绝：输出文件已存在（禁止覆盖）：{}",
                 out_path.display()
-            )))
+            ))
+        } else {
+            err.into()
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if std::fs::symlink_metadata(out_path).is_ok() {
-                return Err(CoreError::Malformed(format!(
-                    "安全拒绝：输出文件已存在（禁止覆盖）：{}",
-                    out_path.display()
-                )));
-            }
-            std::fs::rename(tmp_path, out_path)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
+    })
 }
 
 struct Sha256Writer<W: Write> {
@@ -383,6 +359,26 @@ fn skip_bytes(r: &mut BufReader<File>, count: u64) -> io::Result<()> {
     if count == 0 {
         return Ok(());
     }
+    const SEQUENTIAL_SKIP_MAX_BYTES: u64 = 64 * 1024;
+    if count <= SEQUENTIAL_SKIP_MAX_BYTES {
+        let mut scratch = [0u8; 8 * 1024];
+        let mut remaining = count;
+        while remaining > 0 {
+            let want = remaining.min(scratch.len() as u64) as usize;
+            match r.read(&mut scratch[..want]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated record while skipping",
+                    ));
+                }
+                Ok(n) => remaining -= n as u64,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        return Ok(());
+    }
     let cur = r.stream_position()?;
     let file_len = r.get_ref().metadata()?.len();
     let target = cur
@@ -395,6 +391,24 @@ fn skip_bytes(r: &mut BufReader<File>, count: u64) -> io::Result<()> {
         ));
     }
     r.seek(SeekFrom::Start(target))?;
+    Ok(())
+}
+
+fn read_ng_trailer_and_skip(
+    reader: &mut BufReader<File>,
+    remaining_body: u64,
+    total_len: u64,
+    le: bool,
+) -> Result<(), CoreError> {
+    skip_bytes(reader, remaining_body)
+        .map_err(|e| CoreError::Malformed(format!("PCAPNG 块截断：{e}")))?;
+    let mut tr = [0u8; 4];
+    if !matches!(read_exact_or_eof(reader, &mut tr), Ok(Some(()))) {
+        return Err(CoreError::Malformed("PCAPNG 块尾部长度缺失".to_string()));
+    }
+    if read_u32(&tr, 0, le) as u64 != total_len {
+        return Err(CoreError::Malformed("PCAPNG 块首尾长度不匹配".to_string()));
+    }
     Ok(())
 }
 
@@ -595,6 +609,7 @@ struct StreamCursor {
     skipped_untimestamped_spb: u64,
     has_sub_us_precision: bool,
     eof: bool,
+    recycle_payload: Vec<u8>,
 }
 
 impl StreamCursor {
@@ -726,7 +741,16 @@ impl StreamCursor {
             skipped_untimestamped_spb: 0,
             has_sub_us_precision,
             eof: false,
+            recycle_payload: Vec::new(),
         })
+    }
+
+    fn recycle_payload(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() > MAX_MERGE_PACKET_BYTES as usize {
+            return;
+        }
+        buf.clear();
+        self.recycle_payload = buf;
     }
 
     fn adjust_ts(&mut self, orig_ts_us: i64) -> i64 {
@@ -750,6 +774,7 @@ impl StreamCursor {
         if self.eof {
             return Ok(None);
         }
+        let mut recycled_buf = std::mem::take(&mut self.recycle_payload);
         let mut skip_steps = 0u64;
         loop {
             if skip_steps & 1023 == 0 {
@@ -774,29 +799,51 @@ impl StreamCursor {
                             self.eof = true;
                             return Ok(None);
                         }
-                        Err(_) => {
-                            self.packets_skipped = self.packets_skipped.saturating_add(1);
-                            self.eof = true;
-                            return Ok(None);
+                        Err(err) => {
+                            return Err(CoreError::Malformed(format!(
+                                "输入 #{} PCAP 记录头截断：{err}",
+                                self.index_1b
+                            )));
                         }
                     }
                     let ts_sec = read_u32(&rh, 0, le) as i64;
-                    let ts_sub = read_u32(&rh, 4, le) as i64;
+                    let ts_sub_raw = read_u32(&rh, 4, le);
                     let caplen = read_u32(&rh, 8, le);
                     let origlen = read_u32(&rh, 12, le);
+                    let sub_limit = if nanos {
+                        1_000_000_000u32
+                    } else {
+                        1_000_000u32
+                    };
                     if caplen > MAX_MERGE_PACKET_BYTES {
                         self.packets_skipped = self.packets_skipped.saturating_add(1);
-                        if skip_bytes(&mut self.reader, caplen as u64).is_err() {
-                            self.eof = true;
-                            return Ok(None);
-                        }
+                        skip_bytes(&mut self.reader, caplen as u64).map_err(|err| {
+                            CoreError::Malformed(format!(
+                                "输入 #{} PCAP 超限记录载荷截断：{err}",
+                                self.index_1b
+                            ))
+                        })?;
                         continue;
                     }
-                    let mut data = vec![0u8; caplen as usize];
-                    if !matches!(read_exact_or_eof(&mut self.reader, &mut data), Ok(Some(()))) {
+                    if ts_sub_raw >= sub_limit {
                         self.packets_skipped = self.packets_skipped.saturating_add(1);
-                        self.eof = true;
-                        return Ok(None);
+                        skip_bytes(&mut self.reader, caplen as u64).map_err(|err| {
+                            CoreError::Malformed(format!(
+                                "输入 #{} PCAP 异常时间戳记录载荷截断：{err}",
+                                self.index_1b
+                            ))
+                        })?;
+                        continue;
+                    }
+                    let ts_sub = ts_sub_raw as i64;
+                    let mut data = std::mem::take(&mut recycled_buf);
+                    data.clear();
+                    data.resize(caplen as usize, 0);
+                    if !matches!(read_exact_or_eof(&mut self.reader, &mut data), Ok(Some(()))) {
+                        return Err(CoreError::Malformed(format!(
+                            "输入 #{} PCAP 数据包载荷截断（caplen={caplen}）",
+                            self.index_1b
+                        )));
                     }
                     let orig_ts = ts_sec.saturating_mul(1_000_000).saturating_add(if nanos {
                         ts_sub / 1000
@@ -807,6 +854,7 @@ impl StreamCursor {
                     let seq = self.next_seq;
                     self.next_seq = self.next_seq.saturating_add(1);
                     let out_snaplen = normalize_emitted_snaplen(snaplen, data.len());
+                    self.recycle_payload = recycled_buf;
                     return Ok(Some((
                         PendingPacket {
                             adjusted_ts_us: adjusted,
@@ -830,10 +878,11 @@ impl StreamCursor {
                             self.eof = true;
                             return Ok(None);
                         }
-                        Err(_) => {
-                            self.packets_skipped = self.packets_skipped.saturating_add(1);
-                            self.eof = true;
-                            return Ok(None);
+                        Err(err) => {
+                            return Err(CoreError::Malformed(format!(
+                                "输入 #{} PCAPNG 块头截断：{err}",
+                                self.index_1b
+                            )));
                         }
                     }
                     let raw_type = [hdr[0], hdr[1], hdr[2], hdr[3]];
@@ -861,8 +910,9 @@ impl StreamCursor {
                         continue;
                     }
                     if !*saw_shb {
-                        self.eof = true;
-                        return Ok(None);
+                        return Err(CoreError::Malformed(
+                            "PCAPNG 块出现在 Section Header Block 之前".to_string(),
+                        ));
                     }
                     let cur_le = *le;
                     let block_type = read_u32(&hdr, 0, cur_le);
@@ -893,18 +943,122 @@ impl StreamCursor {
                             .map_err(|e| CoreError::Malformed(format!("PCAPNG 块截断：{e}")))?;
                         continue;
                     }
+                    if block_type == PCAPNG_BLOCK_EPB {
+                        // Stream EPB: read only the fixed 20-byte header + caplen payload
+                        // instead of buffering the entire block body (avoids double 16 MiB alloc).
+                        if body_len < 20 {
+                            self.packets_skipped = self.packets_skipped.saturating_add(1);
+                            read_ng_trailer_and_skip(
+                                &mut self.reader,
+                                body_len as u64,
+                                total_len,
+                                cur_le,
+                            )?;
+                            continue;
+                        }
+                        let mut fixed = [0u8; 20];
+                        if !matches!(
+                            read_exact_or_eof(&mut self.reader, &mut fixed),
+                            Ok(Some(()))
+                        ) {
+                            return Err(CoreError::Malformed(format!(
+                                "输入 #{} PCAPNG EPB 固定头截断",
+                                self.index_1b
+                            )));
+                        }
+                        let iface_id = read_u32(&fixed, 0, cur_le) as usize;
+                        let ts_high = read_u32(&fixed, 4, cur_le) as u64;
+                        let ts_low = read_u32(&fixed, 8, cur_le) as u64;
+                        let caplen = read_u32(&fixed, 12, cur_le);
+                        let origlen = read_u32(&fixed, 16, cur_le);
+                        let iface = interfaces.get(iface_id).copied();
+                        let caplen_ok = caplen <= MAX_MERGE_PACKET_BYTES
+                            && 20usize.saturating_add(caplen as usize) <= body_len;
+                        if iface.is_none() || !caplen_ok {
+                            self.packets_skipped = self.packets_skipped.saturating_add(1);
+                            let remaining = (body_len - 20) as u64;
+                            read_ng_trailer_and_skip(
+                                &mut self.reader,
+                                remaining,
+                                total_len,
+                                cur_le,
+                            )?;
+                            continue;
+                        }
+                        let mut data = std::mem::take(&mut recycled_buf);
+                        data.clear();
+                        data.resize(caplen as usize, 0);
+                        if !matches!(read_exact_or_eof(&mut self.reader, &mut data), Ok(Some(()))) {
+                            return Err(CoreError::Malformed(format!(
+                                "输入 #{} PCAPNG EPB 载荷截断（caplen={caplen}）",
+                                self.index_1b
+                            )));
+                        }
+                        let remaining = body_len - 20 - caplen as usize;
+                        if remaining <= 3 {
+                            if remaining > 0 {
+                                let mut pad = [0u8; 3];
+                                if !matches!(
+                                    read_exact_or_eof(&mut self.reader, &mut pad[..remaining]),
+                                    Ok(Some(()))
+                                ) {
+                                    return Err(CoreError::Malformed(format!(
+                                        "输入 #{} PCAPNG EPB 填充字节截断",
+                                        self.index_1b
+                                    )));
+                                }
+                            }
+                            let mut tr = [0u8; 4];
+                            if !matches!(read_exact_or_eof(&mut self.reader, &mut tr), Ok(Some(())))
+                            {
+                                return Err(CoreError::Malformed(format!(
+                                    "输入 #{} PCAPNG EPB 尾部长度缺失",
+                                    self.index_1b
+                                )));
+                            }
+                            if read_u32(&tr, 0, cur_le) as u64 != total_len {
+                                return Err(CoreError::Malformed(format!(
+                                    "输入 #{} PCAPNG EPB 首尾长度不匹配",
+                                    self.index_1b
+                                )));
+                            }
+                        } else {
+                            read_ng_trailer_and_skip(
+                                &mut self.reader,
+                                remaining as u64,
+                                total_len,
+                                cur_le,
+                            )?;
+                        }
+                        let Some(iface) = iface else {
+                            self.packets_skipped = self.packets_skipped.saturating_add(1);
+                            continue;
+                        };
+                        let orig_ts = iface.convert_ts((ts_high << 32) | ts_low);
+                        let adjusted = self.adjust_ts(orig_ts);
+                        let seq = self.next_seq;
+                        self.next_seq = self.next_seq.saturating_add(1);
+                        let out_snaplen = normalize_emitted_snaplen(iface.snaplen, data.len());
+                        self.recycle_payload = recycled_buf;
+                        return Ok(Some((
+                            PendingPacket {
+                                adjusted_ts_us: adjusted,
+                                link_type: iface.link_type,
+                                snaplen: out_snaplen,
+                                origlen,
+                                data,
+                            },
+                            seq,
+                        )));
+                    }
                     let mut body = vec![0u8; body_len];
-                    let mut tr = [0u8; 4];
-                    if !matches!(read_exact_or_eof(&mut self.reader, &mut body), Ok(Some(())))
-                        || !matches!(read_exact_or_eof(&mut self.reader, &mut tr), Ok(Some(())))
-                    {
-                        self.packets_skipped = self.packets_skipped.saturating_add(1);
-                        self.eof = true;
-                        return Ok(None);
+                    if !matches!(read_exact_or_eof(&mut self.reader, &mut body), Ok(Some(()))) {
+                        return Err(CoreError::Malformed(format!(
+                            "输入 #{} PCAPNG 块体截断（body_len={body_len}）",
+                            self.index_1b
+                        )));
                     }
-                    if read_u32(&tr, 0, cur_le) as u64 != total_len {
-                        return Err(CoreError::Malformed("PCAPNG 块首尾长度不匹配".to_string()));
-                    }
+                    read_ng_trailer_and_skip(&mut self.reader, 0, total_len, cur_le)?;
                     match block_type {
                         PCAPNG_BLOCK_IDB => {
                             if interfaces.len() >= MAX_MERGE_INTERFACES {
@@ -917,43 +1071,6 @@ impl StreamCursor {
                                 self.has_sub_us_precision = true;
                             }
                             interfaces.push(iface);
-                        }
-                        PCAPNG_BLOCK_EPB => {
-                            if body.len() < 20 {
-                                self.packets_skipped = self.packets_skipped.saturating_add(1);
-                                continue;
-                            }
-                            let iface_id = read_u32(&body, 0, cur_le) as usize;
-                            let ts_high = read_u32(&body, 4, cur_le) as u64;
-                            let ts_low = read_u32(&body, 8, cur_le) as u64;
-                            let caplen = read_u32(&body, 12, cur_le);
-                            let origlen = read_u32(&body, 16, cur_le);
-                            let Some(iface) = interfaces.get(iface_id).copied() else {
-                                self.packets_skipped = self.packets_skipped.saturating_add(1);
-                                continue;
-                            };
-                            if caplen > MAX_MERGE_PACKET_BYTES
-                                || 20usize.saturating_add(caplen as usize) > body.len()
-                            {
-                                self.packets_skipped = self.packets_skipped.saturating_add(1);
-                                continue;
-                            }
-                            let orig_ts = iface.convert_ts((ts_high << 32) | ts_low);
-                            let adjusted = self.adjust_ts(orig_ts);
-                            let data = body[20..20 + caplen as usize].to_vec();
-                            let seq = self.next_seq;
-                            self.next_seq = self.next_seq.saturating_add(1);
-                            let out_snaplen = normalize_emitted_snaplen(iface.snaplen, data.len());
-                            return Ok(Some((
-                                PendingPacket {
-                                    adjusted_ts_us: adjusted,
-                                    link_type: iface.link_type,
-                                    snaplen: out_snaplen,
-                                    origlen,
-                                    data,
-                                },
-                                seq,
-                            )));
                         }
                         PCAPNG_BLOCK_SPB => {
                             self.skipped_untimestamped_spb =
@@ -977,10 +1094,11 @@ impl StreamCursor {
                             self.eof = true;
                             return Ok(None);
                         }
-                        Err(_) => {
-                            self.packets_skipped = self.packets_skipped.saturating_add(1);
-                            self.eof = true;
-                            return Ok(None);
+                        Err(err) => {
+                            return Err(CoreError::Malformed(format!(
+                                "输入 #{} btsnoop 记录头截断：{err}",
+                                self.index_1b
+                            )));
                         }
                     }
                     let origlen = read_u32(&rh, 0, false);
@@ -989,22 +1107,33 @@ impl StreamCursor {
                     let raw_ts = read_u64(&rh, 16, false);
                     if inclen > MAX_MERGE_PACKET_BYTES {
                         self.packets_skipped = self.packets_skipped.saturating_add(1);
-                        if skip_bytes(&mut self.reader, inclen as u64).is_err() {
-                            self.eof = true;
-                            return Ok(None);
-                        }
+                        skip_bytes(&mut self.reader, inclen as u64).map_err(|err| {
+                            CoreError::Malformed(format!(
+                                "输入 #{} btsnoop 超限记录截断：{err}",
+                                self.index_1b
+                            ))
+                        })?;
                         continue;
                     }
-                    let mut data = vec![0u8; inclen as usize];
-                    if !matches!(read_exact_or_eof(&mut self.reader, &mut data), Ok(Some(()))) {
-                        self.packets_skipped = self.packets_skipped.saturating_add(1);
-                        self.eof = true;
-                        return Ok(None);
+                    let mut raw = std::mem::take(&mut recycled_buf);
+                    raw.clear();
+                    raw.resize(inclen as usize, 0);
+                    if !matches!(read_exact_or_eof(&mut self.reader, &mut raw), Ok(Some(()))) {
+                        return Err(CoreError::Malformed(format!(
+                            "输入 #{} btsnoop 记录载荷截断（inclen={inclen}）",
+                            self.index_1b
+                        )));
                     }
                     let normalized =
-                        crate::protocols::normalize_btsnoop_record(datalink, flags, &data)
-                            .into_owned();
-                    let prepended = (normalized.len().saturating_sub(data.len())) as u32;
+                        crate::protocols::normalize_btsnoop_record(datalink, flags, &raw);
+                    let data = match normalized {
+                        std::borrow::Cow::Borrowed(_) => raw,
+                        std::borrow::Cow::Owned(owned) => {
+                            recycled_buf = raw;
+                            owned
+                        }
+                    };
+                    let prepended = (data.len().saturating_sub(inclen as usize)) as u32;
                     let origlen = origlen.saturating_add(prepended);
                     let unix_ts = (raw_ts as i128 - BTSNOOP_EPOCH_DELTA as i128)
                         .clamp(i64::MIN as i128, i64::MAX as i128)
@@ -1012,13 +1141,14 @@ impl StreamCursor {
                     let adjusted = self.adjust_ts(unix_ts);
                     let seq = self.next_seq;
                     self.next_seq = self.next_seq.saturating_add(1);
+                    self.recycle_payload = recycled_buf;
                     return Ok(Some((
                         PendingPacket {
                             adjusted_ts_us: adjusted,
                             link_type,
                             snaplen: 0,
                             origlen,
-                            data: normalized,
+                            data,
                         },
                         seq,
                     )));
@@ -1173,9 +1303,16 @@ pub fn merge_captures_cancellable(
 
     let mut iface_map: HashMap<(u16, u32), u32> = HashMap::new();
     let mut heap: BinaryHeap<Reverse<HeapEntry>> = BinaryHeap::with_capacity(cursors.len());
+    let mut pending_heap_bytes: usize = 0;
 
     for (idx, cursor) in cursors.iter_mut().enumerate() {
         if let Some((pkt, seq)) = cursor.next_packet(cancel)? {
+            pending_heap_bytes = pending_heap_bytes.saturating_add(pkt.data.len());
+            if pending_heap_bytes > MAX_MERGE_TOTAL_PENDING_BYTES {
+                return Err(CoreError::Malformed(format!(
+                    "多包合并跨输入待归并字节数超过安全上限 {MAX_MERGE_TOTAL_PENDING_BYTES} B"
+                )));
+            }
             heap.push(Reverse(HeapEntry {
                 ts_us: pkt.adjusted_ts_us,
                 input_idx: idx,
@@ -1191,6 +1328,7 @@ pub fn merge_captures_cancellable(
     let mut non_monotonic_regressions: Vec<u64> = vec![0; cursors.len()];
     let mut max_backward_us: Vec<i64> = vec![0; cursors.len()];
     while let Some(Reverse(entry)) = heap.pop() {
+        pending_heap_bytes = pending_heap_bytes.saturating_sub(entry.pkt.data.len());
         if tick & 1023 == 0 {
             check_cancelled(cancel)?;
         }
@@ -1225,14 +1363,21 @@ pub fn merge_captures_cancellable(
         };
 
         write_epb(&mut writer, iface_id, &entry.pkt)?;
-        cursors[entry.input_idx].packets_written =
-            cursors[entry.input_idx].packets_written.saturating_add(1);
+        cursors[input_idx].packets_written = cursors[input_idx].packets_written.saturating_add(1);
         total_written = total_written.saturating_add(1);
 
-        if let Some((next_pkt, seq)) = cursors[entry.input_idx].next_packet(cancel)? {
+        let recycled_payload = entry.pkt.data;
+        cursors[input_idx].recycle_payload(recycled_payload);
+        if let Some((next_pkt, seq)) = cursors[input_idx].next_packet(cancel)? {
+            pending_heap_bytes = pending_heap_bytes.saturating_add(next_pkt.data.len());
+            if pending_heap_bytes > MAX_MERGE_TOTAL_PENDING_BYTES {
+                return Err(CoreError::Malformed(format!(
+                    "多包合并跨输入待归并字节数超过安全上限 {MAX_MERGE_TOTAL_PENDING_BYTES} B"
+                )));
+            }
             heap.push(Reverse(HeapEntry {
                 ts_us: next_pkt.adjusted_ts_us,
-                input_idx: entry.input_idx,
+                input_idx,
                 seq,
                 pkt: next_pkt,
             }));
@@ -1243,6 +1388,10 @@ pub fn merge_captures_cancellable(
     check_cancelled(cancel)?;
     commit_temp_no_overwrite(&tmp_path, output_path)?;
     guard.committed = true;
+    if let Err(err) = crate::fs_safe::set_path_readonly_no_follow_checked(output_path) {
+        let _ = std::fs::remove_file(output_path);
+        return Err(err.into());
+    }
 
     let mut total_skipped = 0u64;
     let mut total_dsb_stripped = 0u64;
@@ -1259,7 +1408,7 @@ pub fn merge_captures_cancellable(
             any_sub_us |= c.has_sub_us_precision;
             MergeInputSummary {
                 index: c.index_1b,
-                path: c.path.display().to_string(),
+                path: crate::sanitize_terminal_inline(&c.path.display().to_string()),
                 format: c.format_name.to_string(),
                 offset_ms: c.offset_ms,
                 packets_written: c.packets_written,
@@ -1295,7 +1444,7 @@ pub fn merge_captures_cancellable(
     }
 
     Ok(MergePcapReport {
-        output_path: output_path.display().to_string(),
+        output_path: crate::sanitize_terminal_inline(&output_path.display().to_string()),
         output_sha256,
         output_bytes,
         total_packets_written: total_written,

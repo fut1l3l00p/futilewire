@@ -133,6 +133,7 @@ fn build_index(frames: Vec<FrameSpec>, streams: Vec<StreamSummary>) -> CaptureIn
         btsnoop_datalink: 0,
         btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+        capture_identity: None,
     }
 }
 
@@ -588,6 +589,7 @@ fn default_clues_find_flags_basic_auth_password_and_uploads() {
         btsnoop_datalink: 0,
         btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+        capture_identity: None,
     };
     let hits = find_default_clues(&index, std::slice::from_ref(&txn), 64);
     assert!(
@@ -666,6 +668,7 @@ fn frame_time_relative_filter_works() {
         btsnoop_datalink: 0,
         btsnoop_flags: Vec::new(),
         max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+        capture_identity: None,
     };
     assert_eq!(
         filter_packets(

@@ -13,6 +13,7 @@ use crate::decode::{
 };
 use crate::extract::is_dangerous_extension;
 use crate::http::HttpTransaction;
+use crate::model::sanitize_terminal_inline;
 
 /// Default per-surface scan byte cap (256 KB) to bound normalization memory/CPU.
 pub const DEFAULT_MAX_SURFACE_BYTES: usize = 256 * 1024;
@@ -93,12 +94,23 @@ struct AuditRule {
     name: &'static str,
     regex: Regex,
     allow_in_response: bool,
+    /// Lowercase ASCII tokens; at least one must appear for `regex` to possibly match.
+    prefilter: &'static [&'static str],
 }
+
+type RuleDef = (
+    WebVulnCategory,
+    Severity,
+    &'static str,
+    &'static str,
+    bool,
+    &'static [&'static str],
+);
 
 fn compiled_rules() -> &'static [AuditRule] {
     static RULES: OnceLock<Vec<AuditRule>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let defs: &[(WebVulnCategory, Severity, &str, &str, bool)] = &[
+        const DEFS: &[RuleDef] = &[
             // SQLi
             (
                 WebVulnCategory::Sqli,
@@ -106,6 +118,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SQLi UNION SELECT",
                 r"(?i)\bunion\s+(?:all\s+)?select\b",
                 false,
+                &["union"],
             ),
             (
                 WebVulnCategory::Sqli,
@@ -113,6 +126,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SQLi Boolean/Tautology",
                 r#"(?i)(?:'|")\s*(?:or|and)\s+(?:\d+\s*=\s*\d+|'[^']*'\s*=\s*'[^']*'|true\b)"#,
                 false,
+                &["'", "\""],
             ),
             (
                 WebVulnCategory::Sqli,
@@ -120,13 +134,22 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SQLi Time-Based/Blind",
                 r"(?i)\b(?:sleep|pg_sleep|benchmark)\s*\(|\bwaitfor\s+delay\b",
                 false,
+                &["sleep", "benchmark", "waitfor"],
             ),
             (
                 WebVulnCategory::Sqli,
                 Severity::High,
                 "SQLi Error/Schema Probe",
-                r"(?i)\b(?:information_schema|extractvalue\s*\(|updatexml\s*\(|load_file\s*\(|into\s+(?:outfile|dumpfile))\b",
+                r"(?i)\b(?:information_schema\b|(?:extractvalue|updatexml|load_file)\s*\(|into\s+(?:outfile|dumpfile)\b)",
                 false,
+                &[
+                    "information_schema",
+                    "extractvalue",
+                    "updatexml",
+                    "load_file",
+                    "outfile",
+                    "dumpfile",
+                ],
             ),
             (
                 WebVulnCategory::Sqli,
@@ -134,6 +157,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SQLi Blind Extraction",
                 r"(?i)\b(?:ascii|ord)\s*\(\s*(?:substr|substring|mid)\s*\(",
                 false,
+                &["substr", "mid"],
             ),
             (
                 WebVulnCategory::Sqli,
@@ -141,6 +165,14 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SQL Error Leak",
                 r"(?i)(?:you have an error in your sql syntax|warning:\s*mysql_|ora-\d{5}|pg::syntaxerror|sqlite_error|unclosed quotation mark after the character string)",
                 true,
+                &[
+                    "error in your sql",
+                    "warning:",
+                    "ora-",
+                    "pg::",
+                    "sqlite_error",
+                    "unclosed quotation",
+                ],
             ),
             // RCE / Command injection (avoid matching SQL backtick identifiers like `wp_users`.`ID`)
             (
@@ -149,6 +181,10 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "RCE Shell Metachar Command",
                 r"(?i)(?:;|\|\||&&|\||\$\()\s*(?:id|whoami|uname|cat|ls|pwd|curl|wget|nc|ncat|bash|sh|python3?|perl|php|powershell|cmd(?:\.exe)?|certutil)\b|(?-i:`(?:id|whoami|uname|cat|ls|pwd|curl|wget|nc|ncat|bash|sh|python3?|perl|php|powershell)(?:\s+[^`]*)?`)",
                 false,
+                &[
+                    "id", "whoami", "uname", "cat", "ls", "pwd", "curl", "wget", "nc", "ncat",
+                    "bash", "sh", "python", "perl", "php", "powershell", "cmd", "certutil",
+                ],
             ),
             (
                 WebVulnCategory::Rce,
@@ -156,6 +192,16 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "RCE Eval/Exec Sink",
                 r"(?i)\b(?:system|shell_exec|passthru|popen|proc_open|exec|eval|assert)\s*\(",
                 false,
+                &[
+                    "system",
+                    "shell_exec",
+                    "passthru",
+                    "popen",
+                    "proc_open",
+                    "exec",
+                    "eval",
+                    "assert",
+                ],
             ),
             (
                 WebVulnCategory::Rce,
@@ -163,6 +209,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "RCE JNDI/Log4Shell",
                 r"(?i)\$\{\s*jndi\s*:\s*(?:ldap|ldaps|rmi|dns|iiop)://",
                 false,
+                &["jndi"],
             ),
             (
                 WebVulnCategory::Rce,
@@ -170,6 +217,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "RCE Command Output Leak",
                 r"(?i)\buid=\d+\([^)]+\)\s+gid=\d+\([^)]+\)",
                 true,
+                &["uid="],
             ),
             // SSTI
             (
@@ -178,6 +226,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SSTI Jinja/Twig/Velocity",
                 r"(?i)\{\{[^}]{0,120}(?:__class__|__mro__|__subclasses__|__globals__|config\.|cycler|lipsum|request\.application|\d+\s*\*\s*\d+)[^}]{0,120}\}\}",
                 false,
+                &["{{"],
             ),
             (
                 WebVulnCategory::Ssti,
@@ -185,6 +234,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SSTI EL/OGNL/SpEL",
                 r"(?i)(?:\$\{|#\{)[^}]{0,120}(?:T\(|Runtime|ProcessBuilder|getClass|java\.lang)[^}]{0,120}\}",
                 false,
+                &["${", "#{"],
             ),
             // XSS
             (
@@ -193,6 +243,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "XSS Script Tag",
                 r"(?i)<\s*script\b[^>]*>",
                 false,
+                &["script"],
             ),
             (
                 WebVulnCategory::Xss,
@@ -200,6 +251,15 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "XSS Event Handler/JS URI",
                 r#"(?i)(?:on(?:error|load|mouseover|click|focus|toggle)\s*=|javascript\s*:)"#,
                 false,
+                &[
+                    "onerror",
+                    "onload",
+                    "onmouseover",
+                    "onclick",
+                    "onfocus",
+                    "ontoggle",
+                    "javascript",
+                ],
             ),
             // SSRF
             (
@@ -208,6 +268,14 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SSRF Internal/Metadata URL",
                 r"(?i)(?:https?|file|gopher|dict|ftp)://(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|169\.254\.169\.254|metadata\.google\.internal)(?::\d+|/|$)",
                 false,
+                &[
+                    "127.0.0.1",
+                    "localhost",
+                    "0.0.0.0",
+                    "[::1]",
+                    "169.254.169.254",
+                    "metadata.google.internal",
+                ],
             ),
             (
                 WebVulnCategory::Ssrf,
@@ -215,6 +283,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "SSRF Dangerous Scheme",
                 r"(?i)\b(?:gopher|dict|file)://[^\s'<>]+",
                 false,
+                &["gopher://", "dict://", "file://"],
             ),
             // XXE
             (
@@ -223,6 +292,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "XXE External Entity",
                 r"(?i)<!DOCTYPE\b[^>]{0,200}<!ENTITY\b[^>]{0,200}\b(?:SYSTEM|PUBLIC)\b",
                 false,
+                &["<!doctype"],
             ),
             // LFI / Path traversal (detect single-level traversal too)
             (
@@ -231,6 +301,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "LFI Path Traversal",
                 r"(?i)\.\.[\\/]",
                 false,
+                &["../", "..\\"],
             ),
             (
                 WebVulnCategory::Lfi,
@@ -238,6 +309,13 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "LFI Sensitive File/Wrapper",
                 r"(?i)(?:/etc/(?:passwd|shadow|hosts)|/proc/self/(?:environ|cmdline)|windows[\\/]win\.ini|php://(?:filter|input|expect))",
                 false,
+                &[
+                    "/etc/",
+                    "/proc/self/",
+                    "windows\\win.ini",
+                    "windows/win.ini",
+                    "php://",
+                ],
             ),
             (
                 WebVulnCategory::Lfi,
@@ -245,14 +323,16 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "LFI /etc/passwd Echo",
                 r"root:x:0:0:root:",
                 true,
+                &["root:x"],
             ),
             // Deserialization
             (
                 WebVulnCategory::Deserialization,
                 Severity::Critical,
                 "Java Serialized Object",
-                r"(?:rO0AB[A-Za-z0-9+/]{8,}|aced0005)",
+                r"(?:rO0AB[A-Za-z0-9+/]{8,}|(?i:aced0005))",
                 false,
+                &["ro0ab", "aced0005"],
             ),
             (
                 WebVulnCategory::Deserialization,
@@ -260,6 +340,7 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "PHP Object Injection",
                 r#"\bO:\d+:"[^"]{1,64}":\d+:\{"#,
                 false,
+                &["o:"],
             ),
             (
                 WebVulnCategory::Deserialization,
@@ -267,15 +348,24 @@ fn compiled_rules() -> &'static [AuditRule] {
                 "Python Pickle/PyYAML",
                 r"(?i)(?:!!python/object|cos\nsystem|cposix\nsystem|\b__reduce__\b)",
                 false,
+                &[
+                    "!!python",
+                    "cos\nsystem",
+                    "cposix\nsystem",
+                    "__reduce__",
+                ],
             ),
         ];
-        defs.iter()
-            .map(|&(category, severity, name, pat, allow_in_response)| AuditRule {
-                category,
-                severity,
-                name,
-                regex: Regex::new(pat).expect("valid web audit regex"),
-                allow_in_response,
+        DEFS.iter()
+            .filter_map(|&(category, severity, name, pat, allow_in_response, prefilter)| {
+                Regex::new(pat).ok().map(|regex| AuditRule {
+                    category,
+                    severity,
+                    name,
+                    regex,
+                    allow_in_response,
+                    prefilter,
+                })
             })
             .collect()
     })
@@ -296,10 +386,9 @@ fn truncate_str_bytes(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
-fn find_raw_excerpt(raw: &str, matched: &str) -> String {
+fn find_raw_excerpt_with_low(raw: &str, raw_low: &str, matched: &str) -> String {
     let m = matched.trim();
     if !m.is_empty() {
-        let raw_low = raw.to_ascii_lowercase();
         let m_low = m.to_ascii_lowercase();
         if let Some(pos) = raw_low.find(&m_low) {
             return excerpt_around(raw, pos, (pos + m_low.len()).min(raw.len()));
@@ -322,7 +411,22 @@ fn find_raw_excerpt(raw: &str, matched: &str) -> String {
     }
 }
 
+fn find_raw_excerpt(raw: &str, matched: &str) -> String {
+    let raw_low = raw.to_ascii_lowercase();
+    find_raw_excerpt_with_low(raw, &raw_low, matched)
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn excerpt_around(text: &str, start: usize, end: usize) -> String {
+    let end = floor_char_boundary(text, end);
+    let start = floor_char_boundary(text, start).min(end);
     let before: String = text[..start]
         .chars()
         .rev()
@@ -336,50 +440,71 @@ fn excerpt_around(text: &str, start: usize, end: usize) -> String {
 }
 
 fn embedded_tokens_decoded(text: &str) -> Vec<(String, String)> {
-    static B64_RE: OnceLock<Regex> = OnceLock::new();
-    static HEX_RE: OnceLock<Regex> = OnceLock::new();
-    let b64_re =
-        B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").expect("valid b64 regex"));
-    let hex_re =
-        HEX_RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{20,}\b").expect("valid hex regex"));
+    static B64_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static HEX_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let b64_re = B64_RE.get_or_init(|| Regex::new(r"[A-Za-z0-9+/]{16,}={0,2}").ok());
+    let hex_re = HEX_RE.get_or_init(|| Regex::new(r"\b[0-9a-fA-F]{20,}\b").ok());
     let mut out = Vec::new();
-    for m in b64_re.find_iter(text).take(16) {
-        if let Ok(bytes) = base64_decode_lenient(m.as_str().as_bytes())
-            && bytes.len() >= 6
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-        {
-            out.push((
-                "Base64".to_string(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ));
+    if let Some(b64_re) = b64_re.as_ref() {
+        for m in b64_re.find_iter(text).take(16) {
+            if let Ok(bytes) = base64_decode_lenient(m.as_str().as_bytes())
+                && bytes.len() >= 6
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+            {
+                out.push((
+                    "Base64".to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
         }
     }
-    for m in hex_re.find_iter(text).take(16) {
-        let tok = m.as_str();
-        if tok.len().is_multiple_of(2)
-            && let Ok(bytes) = hex_decode_lenient(tok.as_bytes())
-            && bytes.len() >= 6
-            && bytes
-                .iter()
-                .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-        {
-            out.push((
-                "Hex".to_string(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ));
+    if let Some(hex_re) = hex_re.as_ref() {
+        for m in hex_re.find_iter(text).take(16) {
+            let tok = m.as_str();
+            if tok.len().is_multiple_of(2)
+                && let Ok(bytes) = hex_decode_lenient(tok.as_bytes())
+                && bytes.len() >= 6
+                && bytes
+                    .iter()
+                    .all(|&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+            {
+                out.push((
+                    "Hex".to_string(),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+            }
         }
     }
     out
 }
 
+fn hash_view_64(text: &str) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+const MAX_NORMALIZED_VIEWS: usize = 32;
+const MAX_NORMALIZED_TOTAL_BYTES: usize = DEFAULT_MAX_SURFACE_BYTES * 4;
+
 /// Produce normalized candidate views of `raw`, each annotated with the decode steps applied.
 pub fn normalize_for_audit(raw: &str) -> Vec<(Vec<String>, String)> {
     let mut views: Vec<(Vec<String>, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut total_bytes = 0usize;
     let mut push = |steps: Vec<String>, text: String| {
-        if !text.is_empty() && seen.insert(text.clone()) {
+        if text.is_empty() || views.len() >= MAX_NORMALIZED_VIEWS {
+            return;
+        }
+        if total_bytes.saturating_add(text.len()) > MAX_NORMALIZED_TOTAL_BYTES {
+            return;
+        }
+        let h = hash_view_64(&text);
+        if seen.insert(h) {
+            total_bytes = total_bytes.saturating_add(text.len());
             views.push((steps, text));
         }
     };
@@ -388,54 +513,67 @@ pub fn normalize_for_audit(raw: &str) -> Vec<(Vec<String>, String)> {
 
     let mut cur = raw.to_string();
     let mut chain = Vec::new();
-    for round in 0..3 {
+    let mut url_passes = 0usize;
+    const MAX_NORMALIZATION_ROUNDS: usize = 8;
+    for _round in 0..MAX_NORMALIZATION_ROUNDS {
+        let mut changed = false;
+
         let next_bytes = url_decode_bytes(cur.as_bytes());
         let next = String::from_utf8_lossy(&next_bytes).into_owned();
-        if next == cur {
+        if next != cur {
+            url_passes += 1;
+            chain.push(format!("URL#{url_passes}"));
+            cur = next;
+            push(chain.clone(), cur.clone());
+            changed = true;
+        }
+
+        let html = html_entity_decode(&cur);
+        if html != cur {
+            chain.push("HTML实体".to_string());
+            cur = html;
+            push(chain.clone(), cur.clone());
+            changed = true;
+        }
+
+        let uni = unicode_unescape(&cur);
+        if uni != cur {
+            chain.push("Unicode".to_string());
+            cur = uni;
+            push(chain.clone(), cur.clone());
+            changed = true;
+        }
+
+        let no_sql = strip_sql_comments(&cur);
+        if no_sql != cur {
+            let mut space_chain = chain.clone();
+            space_chain.push("SQL注释剥离(空格)".to_string());
+            let space_ws = normalize_whitespace(&no_sql);
+            push(space_chain, space_ws);
+
+            // Also try joining adjacent tokens (`un/**/ion` -> `union`).
+            let joined = strip_sql_comments_join(&cur);
+            let mut join_chain = chain.clone();
+            join_chain.push("SQL注释剥离(拼接)".to_string());
+            let join_ws = normalize_whitespace(&joined);
+            push(join_chain, join_ws);
+
+            chain.push("SQL注释剥离".to_string());
+            cur = no_sql;
+            changed = true;
+        }
+
+        let ws = normalize_whitespace(&cur);
+        if ws != cur {
+            chain.push("空白归一化".to_string());
+            cur = ws;
+            push(chain.clone(), cur.clone());
+            changed = true;
+        }
+
+        if !changed {
             break;
         }
-        chain.push(format!("URL#{}", round + 1));
-        cur = next;
-        push(chain.clone(), cur.clone());
-    }
-
-    let html = html_entity_decode(&cur);
-    if html != cur {
-        chain.push("HTML实体".to_string());
-        cur = html;
-        push(chain.clone(), cur.clone());
-    }
-
-    let uni = unicode_unescape(&cur);
-    if uni != cur {
-        chain.push("Unicode".to_string());
-        cur = uni;
-        push(chain.clone(), cur.clone());
-    }
-
-    let no_sql = strip_sql_comments(&cur);
-    if no_sql != cur {
-        let mut space_chain = chain.clone();
-        space_chain.push("SQL注释剥离(空格)".to_string());
-        let space_ws = normalize_whitespace(&no_sql);
-        push(space_chain, space_ws);
-
-        // Also try joining adjacent tokens (`un/**/ion` -> `union`).
-        let joined = strip_sql_comments_join(&cur);
-        let mut join_chain = chain.clone();
-        join_chain.push("SQL注释剥离(拼接)".to_string());
-        let join_ws = normalize_whitespace(&joined);
-        push(join_chain, join_ws);
-
-        chain.push("SQL注释剥离".to_string());
-        cur = no_sql;
-    }
-
-    let ws = normalize_whitespace(&cur);
-    if ws != cur {
-        chain.push("空白归一化".to_string());
-        cur = ws;
-        push(chain.clone(), cur.clone());
     }
 
     for (enc, decoded) in embedded_tokens_decoded(&cur) {
@@ -446,6 +584,30 @@ pub fn normalize_for_audit(raw: &str) -> Vec<(Vec<String>, String)> {
     }
 
     views
+}
+
+fn push_finding_bounded(out: &mut Vec<WebFinding>, finding: WebFinding, max_findings: usize) {
+    if max_findings == 0 {
+        return;
+    }
+    if out.len() < max_findings {
+        out.push(finding);
+        return;
+    }
+    let mut min_idx: Option<usize> = None;
+    let mut min_severity = Severity::Critical;
+    for (idx, existing) in out.iter().enumerate() {
+        if min_idx.is_none() || existing.severity < min_severity {
+            min_severity = existing.severity;
+            min_idx = Some(idx);
+        }
+    }
+    if let Some(idx) = min_idx
+        && finding.severity > min_severity
+        && let Some(slot) = out.get_mut(idx)
+    {
+        *slot = finding;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,7 +624,7 @@ fn scan_surface(
     max_findings: usize,
     cancel: Option<&AtomicBool>,
 ) {
-    if raw.trim().is_empty() || out.len() >= max_findings {
+    if raw.trim().is_empty() {
         return;
     }
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -474,20 +636,35 @@ fn scan_surface(
         low.starts_with("[if ") && low.contains("<![endif]")
     };
     let rules = compiled_rules();
+    let raw_low = bounded_raw.to_ascii_lowercase();
+    let uploads_lower: Option<Vec<String>> = if location == "POST Body" && !txn.uploads.is_empty() {
+        Some(
+            txn.uploads
+                .iter()
+                .map(|u| {
+                    let slice = &u.data[..u.data.len().min(DEFAULT_MAX_SURFACE_BYTES)];
+                    String::from_utf8_lossy(slice).to_ascii_lowercase()
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
     let views = normalize_for_audit(bounded_raw);
     for (chain, text) in &views {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return;
         }
+        let text_low = text.to_ascii_lowercase();
         for rule in rules {
-            if out.len() >= max_findings {
-                return;
-            }
             if is_response && !is_comment && !rule.allow_in_response {
                 continue;
             }
             // Skip benign IE conditional comments (e.g. WordPress html5shiv) for <script> tag rule.
             if is_ie_cond_comment && rule.name == "XSS Script Tag" {
+                continue;
+            }
+            if !rule.prefilter.iter().any(|token| text_low.contains(token)) {
                 continue;
             }
             if let Some(m) = rule.regex.find(text) {
@@ -496,24 +673,16 @@ fn scan_surface(
                 // Deduplicate identical rule+match across multipart UploadBody vs raw POST Body,
                 // only when the match does not appear more times in raw POST Body than in uploads.
                 let match_low = match_str.trim().to_ascii_lowercase();
-                let is_multipart_dup = location == "POST Body"
-                    && !txn.uploads.is_empty()
-                    && !match_low.is_empty()
-                    && seen_dedup_key.contains(&(txn.stream_id, rule.name, match_low.clone()))
-                    && {
-                        let body_hits = text.to_ascii_lowercase().matches(&match_low).count();
-                        let upload_hits: usize = txn
-                            .uploads
-                            .iter()
-                            .map(|u| {
-                                String::from_utf8_lossy(&u.data)
-                                    .to_ascii_lowercase()
-                                    .matches(&match_low)
-                                    .count()
-                            })
-                            .sum();
-                        upload_hits >= body_hits && body_hits > 0
-                    };
+                let is_multipart_dup = uploads_lower.as_ref().is_some_and(|uploads| {
+                    !match_low.is_empty()
+                        && seen_dedup_key.contains(&(txn.stream_id, rule.name, match_low.clone()))
+                        && {
+                            let body_hits = text_low.matches(&match_low).count();
+                            let upload_hits: usize =
+                                uploads.iter().map(|u| u.matches(&match_low).count()).sum();
+                            upload_hits >= body_hits && body_hits > 0
+                        }
+                });
                 if is_multipart_dup {
                     continue;
                 }
@@ -535,20 +704,31 @@ fn scan_surface(
                     } else {
                         (rule.category, rule.severity, rule.name.to_string())
                     };
-                    out.push(WebFinding {
-                        stream_id: txn.stream_id,
-                        frame_number,
-                        method: txn.method.clone(),
-                        path: txn.path.clone(),
-                        status: txn.status,
-                        location: location.to_string(),
-                        category,
-                        severity,
-                        rule: rule_label,
-                        raw_excerpt: find_raw_excerpt(bounded_raw, match_str),
-                        decoded_excerpt: excerpt_around(text, m.start(), m.end()),
-                        decode_chain,
-                    });
+                    let raw_excerpt = sanitize_terminal_inline(&find_raw_excerpt_with_low(
+                        bounded_raw,
+                        &raw_low,
+                        match_str,
+                    ));
+                    let decoded_excerpt =
+                        sanitize_terminal_inline(&excerpt_around(text, m.start(), m.end()));
+                    push_finding_bounded(
+                        out,
+                        WebFinding {
+                            stream_id: txn.stream_id,
+                            frame_number,
+                            method: txn.method.clone(),
+                            path: txn.path.clone(),
+                            status: txn.status,
+                            location: location.to_string(),
+                            category,
+                            severity,
+                            rule: rule_label,
+                            raw_excerpt,
+                            decoded_excerpt,
+                            decode_chain,
+                        },
+                        max_findings,
+                    );
                 }
             }
         }
@@ -586,13 +766,13 @@ pub fn audit_http_transactions_cancellable(
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut seen: HashSet<(u32, String, &'static str)> = HashSet::new();
-    let mut seen_dedup_key: HashSet<(u32, &'static str, String)> = HashSet::new();
 
     for txn in txns {
-        if out.len() >= max_findings || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             break;
         }
+        let mut seen: HashSet<(u32, String, &'static str)> = HashSet::new();
+        let mut seen_dedup_key: HashSet<(u32, &'static str, String)> = HashSet::new();
         let req_frame = txn.request_frame.map(|f| f.saturating_add(1));
         let resp_frame = txn.response_frame.map(|f| f.saturating_add(1));
 
@@ -652,35 +832,42 @@ pub fn audit_http_transactions_cancellable(
 
         // Multipart uploads (scanned before raw POST Body so UploadBody:<filename> wins dedup)
         for upload in &txn.uploads {
-            if out.len() >= max_findings || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break;
             }
             if is_dangerous_extension(&upload.filename) {
                 let loc = format!("Upload:{}", upload.filename);
                 if seen.insert((txn.stream_id, loc.clone(), "Dangerous Upload Extension")) {
-                    out.push(WebFinding {
-                        stream_id: txn.stream_id,
-                        frame_number: req_frame,
-                        method: txn.method.clone(),
-                        path: txn.path.clone(),
-                        status: txn.status,
-                        location: loc,
-                        category: WebVulnCategory::FileUpload,
-                        severity: Severity::Critical,
-                        rule: "Dangerous Upload Extension".to_string(),
-                        raw_excerpt: format!(
-                            "filename={} ({}, {} B)",
-                            upload.filename,
-                            upload.content_type,
-                            upload.data.len()
-                        ),
-                        decoded_excerpt: upload.filename.clone(),
-                        decode_chain: vec!["multipart".to_string()],
-                    });
+                    let raw_excerpt = sanitize_terminal_inline(&format!(
+                        "filename={} ({}, {} B)",
+                        upload.filename,
+                        upload.content_type,
+                        upload.data.len()
+                    ));
+                    let decoded_excerpt = sanitize_terminal_inline(&upload.filename);
+                    push_finding_bounded(
+                        &mut out,
+                        WebFinding {
+                            stream_id: txn.stream_id,
+                            frame_number: req_frame,
+                            method: txn.method.clone(),
+                            path: txn.path.clone(),
+                            status: txn.status,
+                            location: loc,
+                            category: WebVulnCategory::FileUpload,
+                            severity: Severity::Critical,
+                            rule: "Dangerous Upload Extension".to_string(),
+                            raw_excerpt,
+                            decoded_excerpt,
+                            decode_chain: vec!["multipart".to_string()],
+                        },
+                        max_findings,
+                    );
                 }
             }
-            if !upload.data.is_empty() && upload.data.len() <= 512 * 1024 {
-                let content = String::from_utf8_lossy(&upload.data);
+            if !upload.data.is_empty() {
+                let upload_slice = &upload.data[..upload.data.len().min(DEFAULT_MAX_SURFACE_BYTES)];
+                let content = String::from_utf8_lossy(upload_slice);
                 let loc = format!("UploadBody:{}", upload.filename);
                 scan_surface(
                     txn,
@@ -700,7 +887,8 @@ pub fn audit_http_transactions_cancellable(
 
         // Request body
         if !txn.req_body.is_empty() {
-            let body = String::from_utf8_lossy(&txn.req_body);
+            let req_slice = &txn.req_body[..txn.req_body.len().min(DEFAULT_MAX_SURFACE_BYTES)];
+            let body = String::from_utf8_lossy(req_slice);
             scan_surface(
                 txn,
                 req_frame,
@@ -718,7 +906,8 @@ pub fn audit_http_transactions_cancellable(
 
         // Response body leaks, HTML comments, and fake-404 hidden echoes
         if !txn.resp_body.is_empty() {
-            let resp_text = String::from_utf8_lossy(&txn.resp_body);
+            let resp_slice = &txn.resp_body[..txn.resp_body.len().min(DEFAULT_MAX_SURFACE_BYTES)];
+            let resp_text = String::from_utf8_lossy(resp_slice);
             let (bounded_resp, _) = truncate_str_bytes(&resp_text, DEFAULT_MAX_SURFACE_BYTES);
             let is_404 = txn.status == Some(404);
             scan_surface(
@@ -739,6 +928,9 @@ pub fn audit_http_transactions_cancellable(
                 cancel,
             );
             for comment in extract_html_comments(bounded_resp).into_iter().take(32) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 scan_surface(
                     txn,
                     resp_frame,
@@ -752,6 +944,9 @@ pub fn audit_http_transactions_cancellable(
                     max_findings,
                     cancel,
                 );
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
                 let low = comment.to_ascii_lowercase();
                 if low.contains("flag{") || low.contains("ctf{") {
                     let loc = "Response Comment".to_string();
@@ -762,20 +957,25 @@ pub fn audit_http_transactions_cancellable(
                         } else {
                             find_raw_excerpt(comment, "ctf{")
                         };
-                        out.push(WebFinding {
-                            stream_id: txn.stream_id,
-                            frame_number: resp_frame,
-                            method: txn.method.clone(),
-                            path: txn.path.clone(),
-                            status: txn.status,
-                            location: loc,
-                            category: WebVulnCategory::InfoLeak,
-                            severity: Severity::Medium,
-                            rule: "Hidden Flag in HTML Comment".to_string(),
-                            raw_excerpt: ex.clone(),
-                            decoded_excerpt: ex,
-                            decode_chain: vec!["html-comment".to_string()],
-                        });
+                        let ex = sanitize_terminal_inline(&ex);
+                        push_finding_bounded(
+                            &mut out,
+                            WebFinding {
+                                stream_id: txn.stream_id,
+                                frame_number: resp_frame,
+                                method: txn.method.clone(),
+                                path: txn.path.clone(),
+                                status: txn.status,
+                                location: loc,
+                                category: WebVulnCategory::InfoLeak,
+                                severity: Severity::Medium,
+                                rule: "Hidden Flag in HTML Comment".to_string(),
+                                raw_excerpt: ex.clone(),
+                                decoded_excerpt: ex,
+                                decode_chain: vec!["html-comment".to_string()],
+                            },
+                            max_findings,
+                        );
                     }
                 }
             }
@@ -912,10 +1112,9 @@ mod tests {
         body.extend_from_slice(b" union select 1,2,3");
         let txn = mk_txn("/search", "", &body);
         let findings = audit_http_transactions(&[txn], 16);
-        let sqli = findings
-            .iter()
-            .find(|f| f.rule == "SQLi UNION SELECT")
-            .expect("expected SQLi finding");
+        let Some(sqli) = findings.iter().find(|f| f.rule == "SQLi UNION SELECT") else {
+            panic!("expected SQLi finding");
+        };
         assert!(
             sqli.raw_excerpt
                 .to_ascii_lowercase()
@@ -930,10 +1129,12 @@ mod tests {
         let mut resp_txn = mk_txn("/index", "", b"");
         resp_txn.resp_body = b"<html><!-- note: flag{hidden_in_comment} --></html>".to_vec();
         let resp_findings = audit_http_transactions(&[resp_txn], 16);
-        let flag = resp_findings
+        let Some(flag) = resp_findings
             .iter()
             .find(|f| f.rule == "Hidden Flag in HTML Comment")
-            .expect("expected hidden flag finding");
+        else {
+            panic!("expected hidden flag finding");
+        };
         assert_eq!(flag.category, WebVulnCategory::InfoLeak);
 
         let mut up = mk_txn("/upload", "", b"<?php system($_GET['c']); ?>");
@@ -987,5 +1188,13 @@ mod tests {
             rce_locs.contains(&"UploadBody:shell.php") && rce_locs.contains(&"POST Body"),
             "expected both upload and extra POST body hit: {rce_locs:?}"
         );
+    }
+
+    #[test]
+    fn excerpt_around_handles_multibyte_utf8_boundaries_without_panic() {
+        // 40 CJK chars = 120 bytes; byte 100 falls inside a 3-byte UTF-8 char.
+        let cjk = "测".repeat(40);
+        let ex = find_raw_excerpt(&cjk, "not_present_token");
+        assert!(!ex.is_empty());
     }
 }

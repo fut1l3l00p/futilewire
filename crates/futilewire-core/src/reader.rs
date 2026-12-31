@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,29 +23,35 @@ const BTSNOOP_MAGIC: &[u8; 8] = b"btsnoop\0";
 /// Microseconds between 0000-01-01 and the Unix epoch, as used by btsnoop.
 const BTSNOOP_EPOCH_DELTA: i64 = 0x00dc_ddb3_0f2f_8000;
 
+const READER_BUFFER_BYTES: usize = 256 * 1024;
+
 struct TrackingFile {
-    file: File,
-    pos: u64,
+    reader: BufReader<File>,
+    offset: u64,
     len: u64,
 }
 
 impl TrackingFile {
     fn new(file: File, len: u64) -> Self {
-        Self { file, pos: 0, len }
+        Self {
+            reader: BufReader::with_capacity(READER_BUFFER_BYTES, file),
+            offset: 0,
+            len,
+        }
     }
 
     fn remaining(&self) -> u64 {
-        self.len.saturating_sub(self.pos)
+        self.len.saturating_sub(self.offset)
     }
 
     fn read_full(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut total = 0usize;
         while total < buf.len() {
-            match self.file.read(&mut buf[total..]) {
+            match self.reader.read(&mut buf[total..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     total += n;
-                    self.pos = self.pos.saturating_add(n as u64);
+                    self.offset = self.offset.saturating_add(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
@@ -54,12 +60,31 @@ impl TrackingFile {
         Ok(total)
     }
 
-    fn read_vec(&mut self, n: usize) -> io::Result<Vec<u8>> {
-        let avail = self.remaining().min(n as u64) as usize;
-        let mut buf = vec![0u8; avail];
-        let got = self.read_full(&mut buf)?;
-        buf.truncate(got);
-        Ok(buf)
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let mut total = 0usize;
+        while total < buf.len() {
+            match self.reader.read(&mut buf[total..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "抓包文件意外截断",
+                    ));
+                }
+                Ok(n) => {
+                    total += n;
+                    self.offset = self.offset.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn seek(&mut self, target: u64) -> io::Result<u64> {
+        let new_pos = self.reader.seek(SeekFrom::Start(target))?;
+        self.offset = new_pos;
+        Ok(new_pos)
     }
 
     fn discard(&mut self, n: u64) -> io::Result<u64> {
@@ -67,12 +92,15 @@ impl TrackingFile {
         if skip == 0 {
             return Ok(0);
         }
-        let target = self.pos.saturating_add(skip);
-        let new_pos = self.file.seek(SeekFrom::Start(target))?;
-        let actual = new_pos.saturating_sub(self.pos);
-        self.pos = new_pos;
-        Ok(actual)
+        let start = self.offset;
+        let target = start.saturating_add(skip);
+        let new_pos = self.seek(target)?;
+        Ok(new_pos.saturating_sub(start))
     }
+}
+
+fn cancelled_index_error() -> CoreError {
+    CoreError::Io(io::Error::new(io::ErrorKind::Interrupted, "已取消索引"))
 }
 
 fn read_u16(bytes: &[u8], off: usize, le: bool) -> u16 {
@@ -293,7 +321,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
             self.max_ts_us = Some(self.max_ts_us.map_or(ts, |v| v.max(ts)));
         }
 
-        let mut parsed = protocols::parse_packet(bytes, link_type);
+        let mut parsed = protocols::parse_packet_meta(bytes, link_type);
         if caplen < origlen {
             parsed.proto_flags |= proto::TRUNCATED;
         }
@@ -303,7 +331,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         {
             let start = frag.payload_offset;
             if let Some(end) = start.checked_add(frag.payload_len)
-                && end <= bytes.len()
+                && let Some(fragment_payload) = bytes.get(start..end)
             {
                 let key = FragmentKey::new(src, dst, frag.id, frag.protocol);
                 let now_us = ts_us.unwrap_or_else(|| self.max_ts_us.unwrap_or(0));
@@ -311,22 +339,23 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     key,
                     frag.offset,
                     frag.more_fragments,
-                    &bytes[start..end],
+                    fragment_payload,
                     now_us,
                 ) {
                     FragmentOutcome::Complete(full) => {
+                        protocols::reparse_reassembled(&mut parsed, frag.protocol, &full);
                         let max_frag_cache_bytes =
                             (self.config.max_global_bytes / 4).min(64 * 1024 * 1024);
                         if self.frag_cache_bytes.saturating_add(full.len()) <= max_frag_cache_bytes
                         {
-                            self.frag_cache_bytes += full.len();
+                            self.frag_cache_bytes =
+                                self.frag_cache_bytes.saturating_add(full.len());
                             self.reassembled_frags
-                                .insert(packet_index_u32, (frag.protocol, full.clone()));
+                                .insert(packet_index_u32, (frag.protocol, full));
                         } else {
                             self.stats.frag_cache_dropped =
                                 self.stats.frag_cache_dropped.saturating_add(1);
                         }
-                        protocols::reparse_reassembled(&mut parsed, frag.protocol, &full);
                     }
                     FragmentOutcome::Pending | FragmentOutcome::Dropped => {}
                 }
@@ -409,11 +438,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     );
                     id
                 }
-            } else {
-                let state = self
-                    .flows
-                    .get_mut(&key)
-                    .expect("flow exists for existing stream");
+            } else if let Some(state) = self.flows.get_mut(&key) {
                 if is_tcp {
                     if is_pure_syn && state.initial_syn_seq.is_none() {
                         state.initial_syn_seq = Some(tcp_seq);
@@ -422,6 +447,8 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                     }
                 }
                 state.stream_id
+            } else {
+                NO_STREAM
             };
             if id != NO_STREAM {
                 if is_tcp
@@ -430,33 +457,41 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                 {
                     state.seen_fin_or_rst = true;
                 }
-                stream_id = id;
+                let mut stream_entries_truncated = false;
                 if self.stream_packet_entries < self.max_stream_packet_entries {
                     if let Some(list) = self.stream_packets.get_mut(id as usize) {
                         list.push(packet_index_u32);
                         self.stream_packet_entries = self.stream_packet_entries.saturating_add(1);
+                    } else {
+                        stream_entries_truncated = true;
                     }
                 } else {
+                    stream_entries_truncated = true;
                     self.push_warning("每流包索引总条目达到上限，已截断流包列表。");
                 }
-                let summary = &mut self.streams[id as usize];
-                is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
-                let payload_len = parsed.l4_payload_len as u64;
-                summary.packet_count = summary.packet_count.saturating_add(1);
-                summary.last_pkt = packet_index_u32;
-                if is_b2a {
-                    summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
-                } else {
-                    summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
-                }
-                if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
-                    summary.truncated = true;
-                }
-                if caplen < origlen {
-                    summary.truncated = true;
-                }
-                if summary.app_proto.is_none() {
-                    summary.app_proto = app_proto_name(flags);
+                if let Some(summary) = self.streams.get_mut(id as usize) {
+                    stream_id = id;
+                    if stream_entries_truncated {
+                        summary.truncated = true;
+                    }
+                    is_b2a = !(src_ip == summary.src_ip && sp == summary.src_port);
+                    let payload_len = parsed.l4_payload_len as u64;
+                    summary.packet_count = summary.packet_count.saturating_add(1);
+                    summary.last_pkt = packet_index_u32;
+                    if is_b2a {
+                        summary.bytes_b2a = summary.bytes_b2a.saturating_add(payload_len);
+                    } else {
+                        summary.bytes_a2b = summary.bytes_a2b.saturating_add(payload_len);
+                    }
+                    if summary.bytes_a2b.saturating_add(summary.bytes_b2a) > max_stream_bytes {
+                        summary.truncated = true;
+                    }
+                    if caplen < origlen {
+                        summary.truncated = true;
+                    }
+                    if summary.app_proto.is_none() {
+                        summary.app_proto = app_proto_name(flags);
+                    }
                 }
             }
         }
@@ -502,12 +537,13 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         }
 
         let app_flags = proto::HTTP | proto::DNS | proto::TLS | proto::FTP | proto::SMTP;
-        if flags & app_flags != 0 {
+        let tls_app_data_only = flags & app_flags == proto::TLS && parsed.tls_application_data;
+        if flags & app_flags != 0 && !tls_app_data_only {
             let max_meta_bytes = (self.config.max_global_bytes / 4).min(128 * 1024 * 1024);
             let summary = if parsed.summary.is_empty() {
                 "Application packet".to_string()
             } else {
-                parsed.summary.clone()
+                std::mem::take(&mut parsed.summary)
             };
             let est_bytes = std::mem::size_of::<PacketMeta>()
                 .saturating_add(summary.len())
@@ -527,15 +563,15 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
                 self.meta_bytes = self.meta_bytes.saturating_add(est_bytes);
                 let meta = PacketMeta {
                     summary,
-                    http_method: parsed.http_method.clone(),
-                    http_uri: parsed.http_uri.clone(),
-                    http_host: parsed.http_host.clone(),
+                    http_method: std::mem::take(&mut parsed.http_method),
+                    http_uri: std::mem::take(&mut parsed.http_uri),
+                    http_host: std::mem::take(&mut parsed.http_host),
                     http_status: parsed.http_status,
-                    dns_qname: parsed.dns_qname.clone(),
-                    tls_sni: parsed.tls_sni.clone(),
-                    tls_alpn: parsed.tls_alpn.clone(),
-                    tls_ja3: parsed.tls_ja3.clone(),
-                    tls_ja3s: parsed.tls_ja3s.clone(),
+                    dns_qname: std::mem::take(&mut parsed.dns_qname),
+                    tls_sni: std::mem::take(&mut parsed.tls_sni),
+                    tls_alpn: std::mem::take(&mut parsed.tls_alpn),
+                    tls_ja3: std::mem::take(&mut parsed.tls_ja3),
+                    tls_ja3s: std::mem::take(&mut parsed.tls_ja3s),
                     tcp_flags: parsed.tcp_flags,
                     is_b2a,
                 };
@@ -557,17 +593,21 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
             link_type,
         };
         let byte_idx = packet_index >> 3;
-        if self.dir_b2a.len() <= byte_idx {
+        while self.dir_b2a.len() <= byte_idx {
             self.dir_b2a.push(0);
         }
-        if self.ts_missing.len() <= byte_idx {
+        while self.ts_missing.len() <= byte_idx {
             self.ts_missing.push(0);
         }
-        if is_b2a {
-            self.dir_b2a[byte_idx] |= 1 << (packet_index & 7);
+        if let Some(slot) = self.dir_b2a.get_mut(byte_idx)
+            && is_b2a
+        {
+            *slot |= 1 << (packet_index & 7);
         }
-        if missing_ts {
-            self.ts_missing[byte_idx] |= 1 << (packet_index & 7);
+        if let Some(slot) = self.ts_missing.get_mut(byte_idx)
+            && missing_ts
+        {
+            *slot |= 1 << (packet_index & 7);
         }
         let mut tcp_flags_cached = parsed.tcp_flags;
         if parsed.can.is_some() && flags & proto::TCP == 0 {
@@ -575,11 +615,18 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
         }
         self.tcp_flags_per_pkt.push(tcp_flags_cached);
         self.packets.push(record);
-        self.emit_progress(bytes_read);
+        if (self.packets.len() & 1023) == 0 {
+            self.emit_progress(bytes_read);
+        }
         true
     }
 
-    fn finish(mut self, path: &Path, format: CaptureFormat) -> CaptureIndex {
+    fn finish(
+        mut self,
+        path: &Path,
+        format: CaptureFormat,
+        capture_identity: Option<crate::model::CaptureIdentityRecord>,
+    ) -> CaptureIndex {
         if let Some(max_ts) = self.max_ts_us {
             self.fragments.expire(max_ts);
         }
@@ -613,6 +660,7 @@ impl<'a, F: FnMut(IndexProgress)> IndexBuilder<'a, F> {
             btsnoop_datalink: self.btsnoop_datalink,
             btsnoop_flags: self.btsnoop_flags,
             max_global_bytes,
+            capture_identity,
         }
     }
 }
@@ -656,19 +704,21 @@ where
     F: FnMut(IndexProgress),
 {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(CoreError::Malformed("已取消索引".to_string()));
+        return Err(cancelled_index_error());
     }
     let (mut file, file_identity) = crate::model::open_capture_readonly(path)?;
     let canonical_path = std::fs::canonicalize(path)?;
     let file_size = file.metadata()?.len();
     let mut head = [0u8; 16];
-    let head_len = loop {
-        match file.read(&mut head) {
-            Ok(n) => break n,
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        match file.read(&mut head[head_len..]) {
+            Ok(0) => break,
+            Ok(n) => head_len += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(CoreError::Io(e)),
         }
-    };
+    }
     file.seek(SeekFrom::Start(0))?;
     let mut tf = TrackingFile::new(file, file_size);
     let mut builder = IndexBuilder::new(config, file_size, &mut on_progress, cancel);
@@ -698,9 +748,13 @@ where
         ));
     }
 
-    builder.emit_progress(file_size);
+    builder.emit_progress(tf.offset.min(file_size));
     crate::model::register_capture_identity(path, &canonical_path, file_identity);
-    Ok(builder.finish(&canonical_path, format))
+    let id_record = crate::model::CaptureIdentityRecord {
+        canonical: canonical_path.clone(),
+        identity: file_identity,
+    };
+    Ok(builder.finish(&canonical_path, format, Some(id_record)))
 }
 
 fn parse_pcap<F: FnMut(IndexProgress)>(
@@ -716,13 +770,14 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
     }
     let link_type_raw = read_u32(&header, 20, le);
     let link_type = (link_type_raw & 0x0fff_ffff).min(u16::MAX as u32) as u16;
+    let mut scratch: Vec<u8> = Vec::new();
 
     loop {
         if builder.packet_limit_reached {
             break;
         }
         if builder.is_cancelled() {
-            return Err(CoreError::Malformed("已取消索引".to_string()));
+            return Err(cancelled_index_error());
         }
         if tf.remaining() == 0 {
             break;
@@ -744,25 +799,32 @@ fn parse_pcap<F: FnMut(IndexProgress)>(
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
+        let Ok(caplen_usize) = usize::try_from(caplen) else {
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+            break;
+        };
         if caplen as u64 > builder.config.max_packet_bytes as u64 {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(caplen as u64)?;
             continue;
         }
-        let file_offset = tf.pos;
-        let data = tf.read_vec(caplen as usize)?;
-        if data.len() != caplen as usize {
-            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
-            break;
+        let file_offset = tf.offset;
+        scratch.resize(caplen_usize, 0);
+        if let Err(e) = tf.read_exact(&mut scratch) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
+            return Err(CoreError::Io(e));
         }
         let ts_us = ts_sec.saturating_mul(1_000_000).saturating_add(if nanos {
             ts_sub / 1000
         } else {
             ts_sub
         });
-        let bytes_read = tf.pos;
+        let bytes_read = tf.offset;
         if !builder.process_packet(
-            &data,
+            &scratch,
             link_type,
             caplen,
             origlen,
@@ -833,7 +895,7 @@ fn parse_pcapng_iface(body: &[u8], le: bool) -> Option<PcapNgInterface> {
         ..PcapNgInterface::default()
     };
     let mut p = 8usize;
-    while p + 4 <= body.len() {
+    while p.saturating_add(4) <= body.len() {
         let code = read_u16(body, p, le);
         let len = read_u16(body, p + 2, le) as usize;
         p += 4;
@@ -841,15 +903,20 @@ fn parse_pcapng_iface(body: &[u8], le: bool) -> Option<PcapNgInterface> {
             break;
         }
         let val_end = p.saturating_add(len).min(body.len());
-        let val = &body[p..val_end];
+        let Some(val) = body.get(p..val_end) else {
+            break;
+        };
         match code {
             9 if !val.is_empty() => {
-                let v = val[0];
-                iface.binary_res = v & 0x80 != 0;
-                iface.tsresol = v & 0x7f;
+                if let Some(&v) = val.first() {
+                    iface.binary_res = v & 0x80 != 0;
+                    iface.tsresol = v & 0x7f;
+                }
             }
-            14 if len >= 8 && p + 8 <= body.len() => {
-                iface.tsoffset_sec = read_u64(body, p, le) as i64;
+            14 if len >= 8 => {
+                if let Some(ts_bytes) = body.get(p..p.saturating_add(8)) {
+                    iface.tsoffset_sec = read_u64(ts_bytes, 0, le) as i64;
+                }
             }
             _ => {}
         }
@@ -866,18 +933,19 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
     let mut le = true;
     let mut saw_shb = false;
     let mut interfaces: Vec<PcapNgInterface> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
 
     loop {
         if builder.packet_limit_reached {
             break;
         }
         if builder.is_cancelled() {
-            return Err(CoreError::Malformed("已取消索引".to_string()));
+            return Err(cancelled_index_error());
         }
         if tf.remaining() == 0 {
             break;
         }
-        let block_start = tf.pos;
+        let block_start = tf.offset;
         let mut hdr = [0u8; 8];
         let got = tf.read_full(&mut hdr)?;
         if got == 0 {
@@ -942,8 +1010,11 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
-        let body_len = (total_len - 12) as usize;
-        if body_len as u64 + 4 > tf.remaining() {
+        let Ok(body_len) = usize::try_from(total_len - 12) else {
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+            break;
+        };
+        if (body_len as u64).saturating_add(4) > tf.remaining() {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             let rem = tf.remaining();
             tf.discard(rem)?;
@@ -989,7 +1060,14 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             }
             continue;
         }
-        if body_len > builder.config.max_packet_bytes {
+        // Allow bounded block overhead (EPB 20 B header + options/padding, SPB 4 B origlen)
+        // while still validating actual `caplen <= max_packet_bytes` inside EPB/SPB parsing.
+        let max_block_body = if matches!(block_type, 3 | 6) {
+            builder.config.max_packet_bytes.saturating_add(65_536)
+        } else {
+            builder.config.max_packet_bytes
+        };
+        if body_len > max_block_body {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(body_len as u64)?;
             let mut tr = [0u8; 4];
@@ -1001,35 +1079,37 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
             continue;
         }
 
-        let (body, trailing) = if matches!(block_type, 1 | 3 | 6) {
-            let body = tf.read_vec(body_len)?;
-            let mut tr = [0u8; 4];
-            let got = tf.read_full(&mut tr)?;
-            if got < 4 {
-                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
-                break;
+        let has_body = matches!(block_type, 1 | 3 | 6);
+        if has_body {
+            scratch.resize(body_len, 0);
+            if let Err(e) = tf.read_exact(&mut scratch) {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    break;
+                }
+                return Err(CoreError::Io(e));
             }
-            (Some(body), Some(tr))
         } else {
             tf.discard(body_len as u64)?;
-            let mut tr = [0u8; 4];
-            let got = tf.read_full(&mut tr)?;
-            if got < 4 {
-                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
-                break;
-            }
-            (None, Some(tr))
-        };
-        let trailer_ok = trailing.is_some_and(|tr| read_u32(&tr, 0, le) as u64 == total_len);
-        if !trailer_ok {
+        }
+        let mut tr = [0u8; 4];
+        let got = tf.read_full(&mut tr)?;
+        if got < 4 || read_u32(&tr, 0, le) as u64 != total_len {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
 
+        const MAX_PCAPNG_INTERFACES: usize = 4_096;
         match block_type {
             1 => {
-                if let Some(body) = body {
-                    if let Some(iface) = parse_pcapng_iface(&body, le) {
+                if has_body {
+                    if interfaces.len() >= MAX_PCAPNG_INTERFACES {
+                        builder.stats.malformed_count =
+                            builder.stats.malformed_count.saturating_add(1);
+                        builder.push_warning(
+                            "PCAPNG 接口定义块 (IDB) 数量达到上限 4096，已忽略后续接口。",
+                        );
+                    } else if let Some(iface) = parse_pcapng_iface(&scratch, le) {
                         interfaces.push(iface);
                     } else {
                         builder.stats.malformed_count =
@@ -1039,34 +1119,44 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                 }
             }
             6 => {
-                if let Some(body) = body {
-                    if body.len() < 20 {
+                if has_body {
+                    if scratch.len() < 20 {
                         builder.stats.malformed_count =
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
                     }
-                    let iface_id = read_u32(&body, 0, le) as usize;
-                    let ts_high = read_u32(&body, 4, le) as u64;
-                    let ts_low = read_u32(&body, 8, le) as u64;
-                    let caplen = read_u32(&body, 12, le);
-                    let origlen = read_u32(&body, 16, le);
+                    let iface_id = read_u32(&scratch, 0, le) as usize;
+                    let ts_high = read_u32(&scratch, 4, le) as u64;
+                    let ts_low = read_u32(&scratch, 8, le) as u64;
+                    let caplen = read_u32(&scratch, 12, le);
+                    let origlen = read_u32(&scratch, 16, le);
                     let Some(iface) = interfaces.get(iface_id).copied() else {
                         builder.stats.malformed_count =
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
                     };
-                    if caplen as u64 > builder.config.max_packet_bytes as u64
-                        || 20usize.saturating_add(caplen as usize) > body.len()
-                    {
+                    let Ok(caplen_usize) = usize::try_from(caplen) else {
+                        builder.stats.malformed_count =
+                            builder.stats.malformed_count.saturating_add(1);
+                        continue;
+                    };
+                    if caplen as u64 > builder.config.max_packet_bytes as u64 {
                         builder.stats.malformed_count =
                             builder.stats.malformed_count.saturating_add(1);
                         continue;
                     }
+                    let Some(data) = 20usize
+                        .checked_add(caplen_usize)
+                        .and_then(|end| scratch.get(20..end))
+                    else {
+                        builder.stats.malformed_count =
+                            builder.stats.malformed_count.saturating_add(1);
+                        continue;
+                    };
                     let file_offset = block_start + 8 + 20;
                     let ticks = (ts_high << 32) | ts_low;
                     let ts_us = iface.convert_ts(ticks);
-                    let data = &body[20..20 + caplen as usize];
-                    let bytes_read = tf.pos;
+                    let bytes_read = tf.offset;
                     if !builder.process_packet(
                         data,
                         iface.link_type,
@@ -1081,44 +1171,46 @@ fn parse_pcapng<F: FnMut(IndexProgress)>(
                     }
                 }
             }
-            3 => {
-                if let Some(body) = body {
-                    if body.len() < 4 {
-                        builder.stats.malformed_count =
-                            builder.stats.malformed_count.saturating_add(1);
-                        continue;
-                    }
-                    let Some(iface) = interfaces.first().copied() else {
-                        builder.stats.malformed_count =
-                            builder.stats.malformed_count.saturating_add(1);
-                        continue;
-                    };
-                    let origlen = read_u32(&body, 0, le);
-                    let avail = &body[4..];
-                    let mut cap = origlen as usize;
-                    if iface.snaplen > 0 {
-                        cap = cap.min(iface.snaplen as usize);
-                    }
-                    cap = cap.min(avail.len());
-                    if cap > builder.config.max_packet_bytes {
-                        builder.stats.malformed_count =
-                            builder.stats.malformed_count.saturating_add(1);
-                        continue;
-                    }
-                    let file_offset = block_start + 8 + 4;
-                    let bytes_read = tf.pos;
-                    if !builder.process_packet(
-                        &avail[..cap],
-                        iface.link_type,
-                        cap as u32,
-                        origlen,
-                        file_offset,
-                        None,
-                        bytes_read,
-                        None,
-                    ) {
-                        break;
-                    }
+            3 if has_body => {
+                if scratch.len() < 4 {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    continue;
+                }
+                let Some(iface) = interfaces.first().copied() else {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    continue;
+                };
+                let origlen = read_u32(&scratch, 0, le);
+                let Some(avail) = scratch.get(4..) else {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    continue;
+                };
+                let mut cap = origlen as usize;
+                if iface.snaplen > 0 {
+                    cap = cap.min(iface.snaplen as usize);
+                }
+                cap = cap.min(avail.len());
+                if cap > builder.config.max_packet_bytes {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    continue;
+                }
+                let Some(payload) = avail.get(..cap) else {
+                    builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                    continue;
+                };
+                let file_offset = block_start + 8 + 4;
+                let bytes_read = tf.offset;
+                if !builder.process_packet(
+                    payload,
+                    iface.link_type,
+                    cap as u32,
+                    origlen,
+                    file_offset,
+                    None,
+                    bytes_read,
+                    None,
+                ) {
+                    break;
                 }
             }
             _ => {}
@@ -1169,13 +1261,14 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
     };
 
     builder.btsnoop_datalink = datalink;
+    let mut scratch: Vec<u8> = Vec::new();
 
     loop {
         if builder.packet_limit_reached {
             break;
         }
         if builder.is_cancelled() {
-            return Err(CoreError::Malformed("已取消索引".to_string()));
+            return Err(cancelled_index_error());
         }
         if tf.remaining() == 0 {
             break;
@@ -1199,20 +1292,27 @@ fn parse_btsnoop<F: FnMut(IndexProgress)>(
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             break;
         }
+        let Ok(caplen_usize) = usize::try_from(caplen) else {
+            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+            break;
+        };
         if caplen as u64 > builder.config.max_packet_bytes as u64 {
             builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
             tf.discard(caplen as u64)?;
             continue;
         }
-        let file_offset = tf.pos;
-        let data = tf.read_vec(caplen as usize)?;
-        if data.len() != caplen as usize {
-            builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
-            break;
+        let file_offset = tf.offset;
+        scratch.resize(caplen_usize, 0);
+        if let Err(e) = tf.read_exact(&mut scratch) {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                builder.stats.malformed_count = builder.stats.malformed_count.saturating_add(1);
+                break;
+            }
+            return Err(CoreError::Io(e));
         }
         let ts_us = ts_raw.saturating_sub(BTSNOOP_EPOCH_DELTA);
-        let bytes_read = tf.pos;
-        let normalized = protocols::normalize_btsnoop_record(datalink, flags, &data);
+        let bytes_read = tf.offset;
+        let normalized = protocols::normalize_btsnoop_record(datalink, flags, &scratch);
         if !builder.process_packet(
             normalized.as_ref(),
             link_type,
@@ -2201,6 +2301,8 @@ mod tests {
         assert!(index.packet_has_timestamp(0));
         assert!(!index.packet_has_timestamp(1));
         assert!(index.packet_has_timestamp(2));
+        let spb_detail = index.read_packet_detail(1).unwrap();
+        assert_eq!(spb_detail.timestamp_us, 0);
     }
 
     #[test]

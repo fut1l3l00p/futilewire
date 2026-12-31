@@ -27,7 +27,17 @@ pub(crate) struct ParsedIovFrame {
     pub sec_access_req: bool,
     pub sec_access_nrc: bool,
     pub doip_reject: bool,
+    /// Offset of the message inside a reassembled TCP stream buffer.
+    pub stream_offset: usize,
 }
+
+/// Result of scanning a concatenated IoT/automotive stream.
+pub(crate) struct ParsedIovStream {
+    pub frames: Vec<ParsedIovFrame>,
+    pub truncated: bool,
+}
+
+const MAX_IOV_STREAM_MESSAGES: usize = 256;
 
 impl ParsedIovFrame {
     pub(crate) fn new(
@@ -47,6 +57,7 @@ impl ParsedIovFrame {
             sec_access_req: false,
             sec_access_nrc: false,
             doip_reject: false,
+            stream_offset: 0,
         }
     }
 
@@ -121,19 +132,38 @@ struct IsoTpSession {
     buf: Vec<u8>,
     total_len: usize,
     expected_sn: u8,
+    last_seen: u64,
 }
 
 /// Bounded multi-channel ISO-TP reassembler.
 #[derive(Default)]
 pub(crate) struct IsoTpReassembler {
     sessions: HashMap<IsoTpKey, IsoTpSession>,
+    tick: u64,
 }
 
 impl IsoTpReassembler {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(oldest) = self
+            .sessions
+            .iter()
+            .min_by_key(|(_, session)| session.last_seen)
+            .map(|(key, _)| *key)
+        {
+            self.sessions.remove(&oldest);
+        }
+    }
+
     pub(crate) fn push(&mut self, key: IsoTpKey, is_fd: bool, data: &[u8]) -> IsoTpOutcome {
         if data.is_empty() {
             return IsoTpOutcome::Pending;
         }
+        let now = self.next_tick();
         let pci = data[0];
         match pci >> 4 {
             0 => {
@@ -172,14 +202,12 @@ impl IsoTpReassembler {
                     return IsoTpOutcome::Pending;
                 }
                 let available = data.len().saturating_sub(start);
-                if available > total_len {
-                    self.sessions.remove(&key);
-                    return IsoTpOutcome::Pending;
-                }
                 if !self.sessions.contains_key(&key)
                     && self.sessions.len() >= MAX_IOV_ISOTP_CHANNELS
                 {
-                    return IsoTpOutcome::Pending;
+                    // Evict the least recently updated incomplete session so a
+                    // stale channel cannot permanently block new reassembly.
+                    self.evict_oldest();
                 }
                 let mut buf = Vec::with_capacity(total_len.min(4096));
                 if start < data.len() {
@@ -196,6 +224,7 @@ impl IsoTpReassembler {
                         buf,
                         total_len,
                         expected_sn: 1,
+                        last_seen: now,
                     },
                 );
                 IsoTpOutcome::Pending
@@ -213,6 +242,7 @@ impl IsoTpReassembler {
                     self.sessions.remove(&key);
                     return IsoTpOutcome::Pending;
                 }
+                session.last_seen = now;
                 let remaining = session.total_len.saturating_sub(session.buf.len());
                 let take = remaining.min(data.len() - 1);
                 session.buf.extend_from_slice(&data[1..1 + take]);
@@ -227,6 +257,9 @@ impl IsoTpReassembler {
             }
             3 => {
                 // Flow Control.
+                if let Some(session) = self.sessions.get_mut(&key) {
+                    session.last_seen = now;
+                }
                 IsoTpOutcome::FlowControl
             }
             _ => IsoTpOutcome::Pending,
@@ -939,6 +972,9 @@ pub(crate) fn parse_can_diagnostic_pdu(
     if is_obd_id && let Some(frame) = parse_obd_pdu(pdu) {
         return Some(frame);
     }
+    if !super::is_diag_can_id(can_id, is_extended) {
+        return None;
+    }
     parse_uds_pdu(pdu)
 }
 
@@ -1204,24 +1240,45 @@ fn parse_doip_payload(payload_type: u16, payload: &[u8]) -> Vec<ParsedIovFrame> 
 }
 
 /// Parse a DoIP TCP stream containing one or more concatenated DoIP messages.
-pub(crate) fn parse_doip_stream(data: &[u8]) -> Vec<ParsedIovFrame> {
+pub(crate) fn parse_doip_stream_checked(data: &[u8]) -> ParsedIovStream {
     let mut out = Vec::new();
     let mut offset = 0usize;
     let mut count = 0usize;
-    while offset < data.len() && count < 256 {
-        let Some(hdr) = parse_doip_header(&data[offset..]) else {
-            break;
-        };
-        let total = 8usize.saturating_add(hdr.payload_len);
-        if offset.saturating_add(total) > data.len() {
+    let mut truncated = false;
+    while offset < data.len() {
+        if count >= MAX_IOV_STREAM_MESSAGES {
+            truncated = true;
             break;
         }
-        let payload = &data[offset + 8..offset + total];
-        out.extend(parse_doip_payload(hdr.payload_type, payload));
-        offset += total;
+        let Some(hdr) = parse_doip_header(&data[offset..]) else {
+            truncated = true;
+            offset += 1;
+            continue;
+        };
+        let total = 8usize.saturating_add(hdr.payload_len);
+        let Some(end) = offset.checked_add(total) else {
+            truncated = true;
+            offset += 1;
+            continue;
+        };
+        if end > data.len() {
+            truncated = true;
+            offset += 1;
+            continue;
+        }
+        let payload = &data[offset + 8..end];
+        let mut frames = parse_doip_payload(hdr.payload_type, payload);
+        for frame in &mut frames {
+            frame.stream_offset = offset;
+        }
+        out.extend(frames);
+        offset = end;
         count += 1;
     }
-    out
+    ParsedIovStream {
+        frames: out,
+        truncated,
+    }
 }
 
 /// Parse a single DoIP UDP datagram (must contain exactly one message).
@@ -1256,8 +1313,9 @@ impl SomeIpHeader {
     }
 }
 
-/// Validate a SOME/IP header (`length` counts bytes after the length field).
-fn parse_someip_header(data: &[u8]) -> Option<SomeIpHeader> {
+/// Validate the fixed fields of a SOME/IP header without requiring the full
+/// declared payload to be present in `data`.
+fn parse_someip_header_fields(data: &[u8]) -> Option<SomeIpHeader> {
     if data.len() < 16 {
         return None;
     }
@@ -1278,7 +1336,10 @@ fn parse_someip_header(data: &[u8]) -> Option<SomeIpHeader> {
         return None;
     }
     let msg_type = data[14];
-    if !matches!(msg_type, 0x00 | 0x01 | 0x02 | 0x80 | 0x81) {
+    if !matches!(
+        msg_type,
+        0x00 | 0x01 | 0x02 | 0x80 | 0x81 | 0x20 | 0x21 | 0x22 | 0xA0 | 0xA1
+    ) {
         return None;
     }
     Some(SomeIpHeader {
@@ -1292,6 +1353,58 @@ fn parse_someip_header(data: &[u8]) -> Option<SomeIpHeader> {
     })
 }
 
+/// Validate a SOME/IP header (`length` counts bytes after the length field).
+fn parse_someip_header(data: &[u8]) -> Option<SomeIpHeader> {
+    parse_someip_header_fields(data)
+}
+
+fn parse_someip_header_prefix(data: &[u8]) -> Option<SomeIpHeader> {
+    if data.len() < 16 {
+        return None;
+    }
+    let service_id = u16::from_be_bytes([data[0], data[1]]);
+    let method_id = u16::from_be_bytes([data[2], data[3]]);
+    let length = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+    if length < 8 {
+        return None;
+    }
+    let total = 8usize.checked_add(length)?;
+    if total > MAX_IOV_TCP_STREAM_BYTES {
+        return None;
+    }
+    let client_id = u16::from_be_bytes([data[8], data[9]]);
+    let session_id = u16::from_be_bytes([data[10], data[11]]);
+    if data[12] != 0x01 {
+        return None;
+    }
+    let msg_type = data[14];
+    if !matches!(
+        msg_type,
+        0x00 | 0x01 | 0x02 | 0x80 | 0x81 | 0x20 | 0x21 | 0x22 | 0xA0 | 0xA1
+    ) {
+        return None;
+    }
+    Some(SomeIpHeader {
+        service_id,
+        method_id,
+        length,
+        client_id,
+        session_id,
+        msg_type,
+        return_code: data[15],
+    })
+}
+
+/// True when the leading 16 bytes look like a plausible SOME/IP header,
+/// regardless of whether the stream currently holds the whole message.
+pub(crate) fn someip_prefix_matches(data: &[u8]) -> bool {
+    parse_someip_header_prefix(data).is_some()
+}
+
+fn is_someip_tp_message_type(msg_type: u8) -> bool {
+    matches!(msg_type, 0x20 | 0x21 | 0x22 | 0xA0 | 0xA1)
+}
+
 fn someip_msg_type_name(msg_type: u8) -> &'static str {
     match msg_type {
         0x00 => "Request",
@@ -1299,6 +1412,11 @@ fn someip_msg_type_name(msg_type: u8) -> &'static str {
         0x02 => "Notification",
         0x80 => "Response",
         0x81 => "Error",
+        0x20 => "TP Request",
+        0x21 => "TP RequestNoReturn",
+        0x22 => "TP Notification",
+        0xA0 => "TP Response",
+        0xA1 => "TP Error",
         _ => "Unknown",
     }
 }
@@ -1428,6 +1546,9 @@ fn parse_someip_sd(payload: &[u8]) -> Vec<ParsedIovFrame> {
 }
 
 fn parse_someip_message(hdr: SomeIpHeader, payload: &[u8]) -> Vec<ParsedIovFrame> {
+    if is_someip_tp_message_type(hdr.msg_type) {
+        return Vec::new();
+    }
     if hdr.service_id == 0xFFFF && hdr.method_id == 0x8100 {
         return parse_someip_sd(payload);
     }
@@ -1451,39 +1572,78 @@ fn parse_someip_message(hdr: SomeIpHeader, payload: &[u8]) -> Vec<ParsedIovFrame
     )]
 }
 
-/// Parse a SOME/IP(TCP) stream containing concatenated messages on port 30490.
-pub(crate) fn parse_someip_stream(data: &[u8]) -> Vec<ParsedIovFrame> {
+/// Parse a SOME/IP(TCP) stream with an explicit truncation flag.
+pub(crate) fn parse_someip_stream_checked(data: &[u8]) -> ParsedIovStream {
     let mut out = Vec::new();
     let mut offset = 0usize;
     let mut count = 0usize;
-    while offset < data.len() && count < 256 {
-        let Some(hdr) = parse_someip_header(&data[offset..]) else {
-            break;
-        };
-        let total = hdr.total_len();
-        if total == 0 || offset.saturating_add(total) > data.len() {
+    let mut truncated = false;
+    while offset < data.len() {
+        if count >= MAX_IOV_STREAM_MESSAGES {
+            truncated = true;
             break;
         }
-        let payload = &data[offset + 16..offset + total];
-        out.extend(parse_someip_message(hdr, payload));
-        offset += total;
+        let Some(hdr) = parse_someip_header_prefix(&data[offset..]) else {
+            truncated = true;
+            offset += 1;
+            continue;
+        };
+        let total = hdr.total_len();
+        let Some(end) = offset.checked_add(total) else {
+            truncated = true;
+            offset += 1;
+            continue;
+        };
+        if total == 0 || end > data.len() {
+            truncated = true;
+            offset += 1;
+            continue;
+        }
+        if is_someip_tp_message_type(hdr.msg_type) {
+            offset = end;
+            count += 1;
+            continue;
+        }
+        let payload = &data[offset + 16..end];
+        let mut frames = parse_someip_message(hdr, payload);
+        for frame in &mut frames {
+            frame.stream_offset = offset;
+        }
+        out.extend(frames);
+        offset = end;
         count += 1;
     }
-    out
+    ParsedIovStream {
+        frames: out,
+        truncated,
+    }
+}
+
+/// Allocation-free check of the strict SOME/IP heuristic for non-30490 ports:
+/// the whole UDP payload / standalone segment must be exactly one valid
+/// non-TP SOME/IP message with a zero return code.
+pub(crate) fn someip_heuristic_matches(data: &[u8]) -> bool {
+    let Some(hdr) = parse_someip_header(data) else {
+        return false;
+    };
+    if hdr.total_len() != data.len() || hdr.service_id == 0x0000 {
+        return false;
+    }
+    if hdr.length < 8 || hdr.return_code != 0 || is_someip_tp_message_type(hdr.msg_type) {
+        return false;
+    }
+    true
 }
 
 /// Strict heuristic for SOME/IP on non-30490 ports: the whole UDP payload /
 /// standalone segment must be exactly one valid SOME/IP message.
 pub(crate) fn parse_someip_heuristic(data: &[u8]) -> Vec<ParsedIovFrame> {
+    if !someip_heuristic_matches(data) {
+        return Vec::new();
+    }
     let Some(hdr) = parse_someip_header(data) else {
         return Vec::new();
     };
-    if hdr.total_len() != data.len() || hdr.service_id == 0x0000 {
-        return Vec::new();
-    }
-    if hdr.length < 8 || hdr.return_code != 0 {
-        return Vec::new();
-    }
     let payload = &data[16..];
     parse_someip_message(hdr, payload)
 }
@@ -1615,16 +1775,35 @@ struct J1939Session {
     total_len: usize,
     total_packets: u8,
     next_seq: u8,
+    last_seen: u64,
 }
 
 /// Bounded J1939 transport-protocol (TP.CM / TP.DT) reassembler and PGN
-/// decoder. Sessions are keyed by `(source address, destination, target PGN)`.
+/// decoder. Sessions are keyed by `(source address, destination address)` and
+/// retain the target PGN, matching TP.DT addressing semantics.
 #[derive(Default)]
 pub(crate) struct J1939Tracker {
-    sessions: HashMap<(u8, u8, u32), J1939Session>,
+    sessions: HashMap<(u8, u8), J1939Session>,
+    tick: u64,
 }
 
 impl J1939Tracker {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(oldest) = self
+            .sessions
+            .iter()
+            .min_by_key(|(_, session)| session.last_seen)
+            .map(|(key, _)| *key)
+        {
+            self.sessions.remove(&oldest);
+        }
+    }
+
     pub(crate) fn process_frame(&mut self, hdr: J1939Header, data: &[u8]) -> Vec<ParsedIovFrame> {
         if hdr.pgn == J1939_PGN_TP_CM {
             return self.process_tp_cm(hdr, data);
@@ -1653,6 +1832,7 @@ impl J1939Tracker {
     }
 
     fn process_tp_cm(&mut self, hdr: J1939Header, data: &[u8]) -> Vec<ParsedIovFrame> {
+        let now = self.next_tick();
         if data.len() < 8 {
             return vec![ParsedIovFrame::new(
                 IovProtocol::J1939,
@@ -1692,32 +1872,28 @@ impl J1939Tracker {
             {
                 detail.push_str("，参数不一致，忽略");
             } else {
-                let key = (hdr.sa, hdr.da, target_pgn);
-                if self.sessions.contains_key(&key) || self.sessions.len() < MAX_IOV_J1939_SESSIONS
+                let key = (hdr.sa, hdr.da);
+                if !self.sessions.contains_key(&key)
+                    && self.sessions.len() >= MAX_IOV_J1939_SESSIONS
                 {
-                    self.sessions.insert(
-                        key,
-                        J1939Session {
-                            pgn: target_pgn,
-                            buf: Vec::with_capacity(total_len),
-                            total_len,
-                            total_packets,
-                            next_seq: 1,
-                        },
-                    );
-                    detail.push_str("，已建立多包重组会话");
-                } else {
-                    detail.push_str("，会话数达到上限，忽略");
+                    self.evict_oldest();
                 }
+                self.sessions.insert(
+                    key,
+                    J1939Session {
+                        pgn: target_pgn,
+                        buf: Vec::with_capacity(total_len),
+                        total_len,
+                        total_packets,
+                        next_seq: 1,
+                        last_seen: now,
+                    },
+                );
+                detail.push_str("，已建立多包重组会话");
             }
         } else if ctrl == 0x32 {
-            let key = self
-                .sessions
-                .keys()
-                .find(|(sa, da, _)| *sa == hdr.sa && *da == hdr.da)
-                .copied();
-            if let Some(k) = key {
-                self.sessions.remove(&k);
+            let key = (hdr.sa, hdr.da);
+            if self.sessions.remove(&key).is_some() {
                 detail.push_str("，已中止重组会话");
             }
         }
@@ -1734,14 +1910,11 @@ impl J1939Tracker {
         if data.is_empty() {
             return Vec::new();
         }
+        let now = self.next_tick();
         let seq = data[0];
         let chunk = &data[1..];
         let mut out = Vec::new();
-        let key = self
-            .sessions
-            .keys()
-            .find(|(sa, da, _)| *sa == hdr.sa && *da == hdr.da)
-            .copied();
+        let key = (hdr.sa, hdr.da);
         let mut completed: Option<(u32, Vec<u8>)> = None;
         let mut mismatch = false;
         let mut detail = format!(
@@ -1751,33 +1924,32 @@ impl J1939Tracker {
             hdr.da,
             short_hex(chunk)
         );
-        if let Some(key) = key {
-            if let Some(sess) = self.sessions.get_mut(&key) {
-                if seq == sess.next_seq {
-                    if seq > sess.total_packets {
-                        mismatch = true;
-                        detail.push_str("，序号超出声明包数，丢弃会话");
-                    } else {
-                        let room = sess.total_len.saturating_sub(sess.buf.len());
-                        let take = room.min(chunk.len());
-                        sess.buf.extend_from_slice(&chunk[..take]);
-                        sess.next_seq = sess.next_seq.saturating_add(1);
-                        if sess.buf.len() >= sess.total_len {
-                            completed = Some((sess.pgn, sess.buf.clone()));
-                        }
-                        detail.push_str("，已拼接到目标 PGN ");
-                        detail.push_str(&sess.pgn.to_string());
-                    }
-                } else {
+        if let Some(sess) = self.sessions.get_mut(&key) {
+            sess.last_seen = now;
+            if seq == sess.next_seq {
+                if seq > sess.total_packets {
                     mismatch = true;
-                    detail.push_str("，序号不匹配，丢弃会话");
+                    detail.push_str("，序号超出声明包数，丢弃会话");
+                } else {
+                    let room = sess.total_len.saturating_sub(sess.buf.len());
+                    let take = room.min(chunk.len());
+                    sess.buf.extend_from_slice(&chunk[..take]);
+                    sess.next_seq = sess.next_seq.saturating_add(1);
+                    if sess.buf.len() >= sess.total_len {
+                        completed = Some((sess.pgn, sess.buf.clone()));
+                    }
+                    detail.push_str("，已拼接到目标 PGN ");
+                    detail.push_str(&sess.pgn.to_string());
                 }
+            } else {
+                mismatch = true;
+                detail.push_str("，序号不匹配，丢弃会话");
             }
         } else {
             detail.push_str("，未找到匹配的 TP.CM 会话");
         }
-        if mismatch && let Some(k) = key {
-            self.sessions.remove(&k);
+        if mismatch {
+            self.sessions.remove(&key);
         }
         out.push(ParsedIovFrame::new(
             IovProtocol::J1939,
@@ -1787,9 +1959,7 @@ impl J1939Tracker {
             false,
         ));
         if let Some((pgn, buf)) = completed {
-            if let Some(k) = key {
-                self.sessions.remove(&k);
-            }
+            self.sessions.remove(&key);
             let name = j1939_pgn_name(pgn);
             let detail = format!(
                 "重组完成 PGN={} ({}) 总长={} 数据={}{}",

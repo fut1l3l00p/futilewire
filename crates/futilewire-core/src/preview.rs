@@ -24,6 +24,10 @@ pub const MAX_PREVIEW_IMAGE_DIM: u32 = 4096;
 pub const MAX_PREVIEW_IMAGE_PIXELS: u64 = 4_000_000;
 /// Maximum PE section headers parsed from a single file.
 pub const MAX_PE_SECTIONS: usize = 96;
+/// Minimum fixed Optional Header size (excluding data directories) for PE32.
+const PE32_OPT_HEADER_MIN: usize = 96;
+/// Minimum fixed Optional Header size (excluding data directories) for PE32+.
+const PE32_PLUS_OPT_HEADER_MIN: usize = 112;
 /// Total byte budget across all PE section entropy scans (16 MiB).
 pub const MAX_PE_ENTROPY_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Shannon entropy threshold (bits/byte) marking a PE section as high-entropy.
@@ -92,8 +96,11 @@ pub fn preview_text(data: &[u8], max_bytes: usize, max_lines: usize) -> TextPrev
         Ok(s) => (s.to_string(), false, slice.len()),
         Err(err) => {
             // If truncation split a trailing UTF-8 codepoint, keep the valid prefix cleanly.
+            // This also covers a cut inside the very first multi-byte codepoint
+            // (`valid_up_to == 0`), which must yield an empty lossless preview rather
+            // than a replacement character.
             let valid_up_to = err.valid_up_to();
-            let trailing_split = truncated && err.error_len().is_none() && valid_up_to > 0;
+            let trailing_split = truncated && err.error_len().is_none();
             if trailing_split {
                 let s = std::str::from_utf8(&slice[..valid_up_to]).unwrap_or("");
                 (s.to_string(), false, valid_up_to)
@@ -228,6 +235,16 @@ pub fn parse_pe_sections(data: &[u8]) -> Option<PePreview> {
         0x020b => true,
         _ => return None,
     };
+    // Reject optional headers too small to contain the fixed fields for their
+    // magic; otherwise section parsing would start inside optional-header bytes.
+    let min_opt_header = if is_pe32_plus {
+        PE32_PLUS_OPT_HEADER_MIN
+    } else {
+        PE32_OPT_HEADER_MIN
+    };
+    if size_of_opt_header < min_opt_header {
+        return None;
+    }
 
     let mut warnings = Vec::new();
     let total_sec = num_sections_declared as usize;
@@ -355,10 +372,14 @@ fn read_i32_le(data: &[u8], off: usize) -> Option<i32> {
     Some(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+const MAX_JPEG_HEADER_SCAN_BYTES: usize = 64 * 1024;
+
 fn parse_jpeg_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
     }
+    let scan_len = data.len().min(MAX_JPEG_HEADER_SCAN_BYTES);
+    let data = &data[..scan_len];
     let mut pos = 2usize;
     let mut markers_seen = 0usize;
     while pos < data.len() && markers_seen < 4096 {
@@ -458,6 +479,8 @@ fn parse_webp_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 /// enforcing [`MAX_PREVIEW_IMAGE_BYTES`], [`MAX_PREVIEW_IMAGE_DIM`], and
 /// [`MAX_PREVIEW_IMAGE_PIXELS`].
 pub fn inspect_image_metadata(data: &[u8]) -> Option<ImagePreviewMeta> {
+    let byte_len = data.len();
+    let oversized = byte_len > MAX_PREVIEW_IMAGE_BYTES;
     let (format, width, height) = if data.len() >= 24
         && &data[..8] == b"\x89PNG\r\n\x1a\n"
         && data.get(12..16) == Some(b"IHDR")
@@ -487,14 +510,16 @@ pub fn inspect_image_metadata(data: &[u8]) -> Option<ImagePreviewMeta> {
         }
     } else if let Some((w, h)) = parse_webp_dimensions(data) {
         ("WEBP", w, h)
-    } else if let Some((w, h)) = parse_jpeg_dimensions(data) {
+    } else if !oversized && let Some((w, h)) = parse_jpeg_dimensions(data) {
         ("JPEG", w, h)
+    } else if oversized && data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+        // Oversized JPEG is rejected before scanning segments/dimensions.
+        ("JPEG", 0, 0)
     } else {
         return None;
     };
 
-    let byte_len = data.len();
-    let reject_reason = if byte_len > MAX_PREVIEW_IMAGE_BYTES {
+    let reject_reason = if oversized {
         Some(format!(
             "图片体积 {byte_len} B 超过预览上限 {MAX_PREVIEW_IMAGE_BYTES} B"
         ))
@@ -596,6 +621,13 @@ mod tests {
         assert_eq!(p2.text, "中");
         assert_eq!(p2.byte_len, 3);
 
+        // Cut inside the first multi-byte codepoint yields empty lossless preview.
+        let p3 = preview_text("中".as_bytes(), 1, 10);
+        assert!(p3.truncated);
+        assert!(!p3.lossy_utf8);
+        assert!(p3.text.is_empty());
+        assert_eq!(p3.byte_len, 0);
+
         // Invalid UTF-8 triggers lossy flag
         let bad = preview_text(&[0xff, 0xfe, b'A'], 100, 10);
         assert!(bad.lossy_utf8);
@@ -655,6 +687,15 @@ mod tests {
         let mut bad_magic = build_synthetic_pe(false, b"ABCD");
         bad_magic[0x98..0x9a].copy_from_slice(&0x9999u16.to_le_bytes());
         assert!(parse_pe_sections(&bad_magic).is_none());
+
+        // Optional header smaller than the fixed PE32/PE32+ fields must be rejected
+        // instead of parsing optional-header bytes as the section table.
+        let mut short_opt = build_synthetic_pe(false, b"ABCD");
+        short_opt[0x94..0x96].copy_from_slice(&40u16.to_le_bytes());
+        assert!(parse_pe_sections(&short_opt).is_none());
+        let mut short_opt64 = build_synthetic_pe(true, b"ABCD");
+        short_opt64[0x94..0x96].copy_from_slice(&96u16.to_le_bytes());
+        assert!(parse_pe_sections(&short_opt64).is_none());
 
         // Truncated section table + overflowing raw_offset/raw_size + excessive section count
         let mut nasty = build_synthetic_pe(true, b"ABCD");

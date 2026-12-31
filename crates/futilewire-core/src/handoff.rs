@@ -62,29 +62,6 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-fn validate_existing_ancestors_are_real_dirs(dir: &Path) -> Result<(), CoreError> {
-    for ancestor in dir.ancestors() {
-        let norm = if ancestor.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            ancestor
-        };
-        match std::fs::symlink_metadata(norm) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(CoreError::Malformed(format!(
-                        "安全拒绝：路径祖先是符号链接、重解析点或非目录：{}",
-                        norm.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Ok(())
-}
-
 fn set_file_handle_readonly(file: &File) -> Result<(), CoreError> {
     let mut perms = file.metadata()?.permissions();
     #[cfg(unix)]
@@ -171,6 +148,30 @@ impl Drop for HandoffDirGuard {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            clear_readonly_for_cleanup(&self.path);
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 fn write_handoff_file_atomic(
     dir: &Path,
     file_name: &str,
@@ -185,6 +186,7 @@ fn write_handoff_file_atomic(
         file_name.len(),
         serial
     ));
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -193,59 +195,31 @@ fn write_handoff_file_atomic(
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp)?;
-    let write_res = file.write_all(bytes).and_then(|_| file.flush());
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all());
     if let Err(err) = write_res {
         drop(file);
-        let _ = std::fs::remove_file(&tmp);
         return Err(err.into());
     }
     #[cfg(unix)]
-    if let Err(err) = set_file_handle_readonly(&file) {
-        drop(file);
-        clear_readonly_for_cleanup(&tmp);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
+    set_file_handle_readonly(&file)?;
     drop(file);
 
-    match std::fs::hard_link(&tmp, &dest) {
-        Ok(()) => {
-            #[cfg(windows)]
-            clear_readonly_for_cleanup(&tmp);
-            let _ = std::fs::remove_file(&tmp);
-            #[cfg(windows)]
-            if let Err(err) = set_path_readonly_no_follow(&dest) {
-                clear_readonly_for_cleanup(&dest);
-                let _ = std::fs::remove_file(&dest);
-                return Err(err);
-            }
+    crate::fs_safe::commit_temp_file_no_overwrite(&tmp, &dest).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Malformed(format!("安全拒绝：交接目标文件已存在：{}", dest.display()))
+        } else {
+            err.into()
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if std::fs::symlink_metadata(&dest).is_ok() {
-                clear_readonly_for_cleanup(&tmp);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(CoreError::Malformed(format!(
-                    "安全拒绝：交接目标文件已存在：{}",
-                    dest.display()
-                )));
-            }
-            if let Err(rerr) = std::fs::rename(&tmp, &dest) {
-                clear_readonly_for_cleanup(&tmp);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(rerr.into());
-            }
-            #[cfg(windows)]
-            if let Err(err) = set_path_readonly_no_follow(&dest) {
-                clear_readonly_for_cleanup(&dest);
-                let _ = std::fs::remove_file(&dest);
-                return Err(err);
-            }
-        }
-        Err(err) => {
-            clear_readonly_for_cleanup(&tmp);
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err.into());
-        }
+    })?;
+    tmp_guard.disarm();
+    #[cfg(windows)]
+    if let Err(err) = set_path_readonly_no_follow(&dest) {
+        clear_readonly_for_cleanup(&dest);
+        let _ = std::fs::remove_file(&dest);
+        return Err(err);
     }
     guard.created_files.push(dest.clone());
     let sha = hex::encode(Sha256::digest(bytes));
@@ -268,15 +242,27 @@ fn safe_artifact_ext(detected_ext: &str) -> String {
     }
 }
 
-fn read_quarantined_bytes_bounded(
+enum QuarantineExportOutcome {
+    Exported {
+        sha256: String,
+        bytes_written: usize,
+    },
+    Duplicate,
+    NotFound,
+    BudgetExceeded,
+}
+
+fn open_quarantined_candidate(
     quarantine_dir: &Path,
     expected_sha256: &str,
     safe_ext: &str,
-) -> Result<Option<Vec<u8>>, CoreError> {
+) -> Result<Option<(PathBuf, File)>, CoreError> {
     if expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(None);
+        return Err(CoreError::InvalidArgument(format!(
+            "隔离工件 SHA-256 非法：{expected_sha256}"
+        )));
     }
-    validate_existing_ancestors_are_real_dirs(quarantine_dir)?;
+    crate::fs_safe::validate_ancestors_real_dirs(quarantine_dir, "隔离区目录")?;
     match std::fs::symlink_metadata(quarantine_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
@@ -297,63 +283,159 @@ fn read_quarantined_bytes_bounded(
     }
     for name in candidate_names {
         let candidate = quarantine_dir.join(name);
-        let link_meta = match std::fs::symlink_metadata(&candidate) {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err.into()),
-        };
-        if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-            return Ok(None);
+        match crate::fs_safe::open_readonly_regular_no_follow(
+            &candidate,
+            Some(MAX_HANDOFF_ARTIFACT_BYTES),
+            "隔离产物",
+        ) {
+            Ok(file) => return Ok(Some((candidate, file))),
+            Err(CoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
         }
-        if link_meta.len() > MAX_HANDOFF_ARTIFACT_BYTES as u64 {
-            return Ok(None);
-        }
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            opts.custom_flags(0x0020_0000);
-        }
-        let file = opts.open(&candidate)?;
-        let file_meta = file.metadata()?;
-        if is_symlink_or_reparse(&file_meta) || !file_meta.file_type().is_file() {
-            return Ok(None);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-                return Ok(None);
-            }
-        }
-        let mut buf = Vec::new();
-        file.take(MAX_HANDOFF_ARTIFACT_BYTES as u64 + 1)
-            .read_to_end(&mut buf)?;
-        if buf.len() > MAX_HANDOFF_ARTIFACT_BYTES {
-            return Ok(None);
-        }
-        let actual = hex::encode(Sha256::digest(&buf));
-        if !actual.eq_ignore_ascii_case(expected_sha256) {
-            return Ok(None);
-        }
-        return Ok(Some(buf));
     }
     Ok(None)
 }
 
-fn stream_sha256_file_readonly(
-    path: &Path,
+#[allow(clippy::too_many_arguments)]
+fn export_quarantined_artifact_atomic(
+    quarantine_dir: &Path,
+    artifacts_dir: &Path,
+    expected_sha256: &str,
+    safe_ext: &str,
+    already_exported: bool,
+    max_total_remaining: usize,
     cancel: Option<&AtomicBool>,
-) -> Result<Option<String>, CoreError> {
-    let link_meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Ok(None),
+    guard: &mut HandoffDirGuard,
+) -> Result<QuarantineExportOutcome, CoreError> {
+    let Some((candidate, mut src)) =
+        open_quarantined_candidate(quarantine_dir, expected_sha256, safe_ext)?
+    else {
+        return Ok(QuarantineExportOutcome::NotFound);
     };
-    if is_symlink_or_reparse(&link_meta) || !link_meta.file_type().is_file() {
-        return Ok(None);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+
+    if already_exported {
+        let mut copied = 0u64;
+        loop {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(CoreError::Malformed("已取消交接包导出".to_string()));
+            }
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let next = copied.saturating_add(n as u64);
+            if next > MAX_HANDOFF_ARTIFACT_BYTES as u64 {
+                return Err(CoreError::Malformed(format!(
+                    "隔离产物文件过大，超过大小上限 {MAX_HANDOFF_ARTIFACT_BYTES} B：{}",
+                    candidate.display()
+                )));
+            }
+            hasher.update(&buf[..n]);
+            copied = next;
+        }
+        let actual = hex::encode(hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected_sha256) {
+            return Err(CoreError::Malformed(format!(
+                "安全拒绝：隔离产物 SHA-256 校验失败：{}",
+                candidate.display()
+            )));
+        }
+        return Ok(QuarantineExportOutcome::Duplicate);
     }
-    let mut file = File::open(path)?;
+
+    if src.metadata()?.len() > max_total_remaining as u64 {
+        return Ok(QuarantineExportOutcome::BudgetExceeded);
+    }
+    let sha_low = expected_sha256.to_ascii_lowercase();
+    let rel_name = format!("{sha_low}.{safe_ext}");
+    let dest = artifacts_dir.join(&rel_name);
+    let serial = HANDOFF_TMP_SERIAL.fetch_add(1, Ordering::Relaxed);
+    let tmp = artifacts_dir.join(format!(
+        ".fw_handoff.tmp.{}.{}.{}",
+        std::process::id(),
+        rel_name.len(),
+        serial
+    ));
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut dst = opts.open(&tmp)?;
+    let mut copied = 0u64;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(CoreError::Malformed("已取消交接包导出".to_string()));
+        }
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let next = copied.saturating_add(n as u64);
+        if next > MAX_HANDOFF_ARTIFACT_BYTES as u64 {
+            return Err(CoreError::Malformed(format!(
+                "隔离产物文件过大，超过大小上限 {MAX_HANDOFF_ARTIFACT_BYTES} B：{}",
+                candidate.display()
+            )));
+        }
+        if next > max_total_remaining as u64 {
+            return Ok(QuarantineExportOutcome::BudgetExceeded);
+        }
+        hasher.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+        copied = next;
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(CoreError::Malformed(format!(
+            "安全拒绝：隔离产物 SHA-256 校验失败：{}",
+            candidate.display()
+        )));
+    }
+    dst.flush()?;
+    dst.sync_all()?;
+    #[cfg(unix)]
+    set_file_handle_readonly(&dst)?;
+    drop(dst);
+
+    crate::fs_safe::commit_temp_file_no_overwrite(&tmp, &dest).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Malformed(format!("安全拒绝：交接目标文件已存在：{}", dest.display()))
+        } else {
+            err.into()
+        }
+    })?;
+    tmp_guard.disarm();
+    #[cfg(windows)]
+    if let Err(err) = set_path_readonly_no_follow(&dest) {
+        clear_readonly_for_cleanup(&dest);
+        let _ = std::fs::remove_file(&dest);
+        return Err(err);
+    }
+    guard.created_files.push(dest);
+    let bytes_written = usize::try_from(copied)
+        .map_err(|_| CoreError::Malformed("隔离产物大小溢出".to_string()))?;
+    Ok(QuarantineExportOutcome::Exported {
+        sha256: actual,
+        bytes_written,
+    })
+}
+
+fn stream_sha256_verified_capture(
+    index: &CaptureIndex,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, CoreError> {
+    let mut file = index.open_verified_capture_file().map_err(|err| {
+        CoreError::Malformed(format!(
+            "无法打开或校验原始抓包文件 {}：{err}",
+            index.path.display()
+        ))
+    })?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -366,7 +448,7 @@ fn stream_sha256_file_readonly(
         }
         hasher.update(&buf[..n]);
     }
-    Ok(Some(hex::encode(hasher.finalize())))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn utc_iso8601_now() -> String {
@@ -496,7 +578,7 @@ pub fn export_handoff_bundle_cancellable(
             "安全拒绝：交接包目录不能位于原抓包文件所在目录及其子目录内".to_string(),
         ));
     }
-    validate_existing_ancestors_are_real_dirs(out_dir)?;
+    crate::fs_safe::validate_ancestors_real_dirs(out_dir, "交接包输出目录")?;
     match std::fs::symlink_metadata(out_dir) {
         Ok(meta) => {
             if is_symlink_or_reparse(&meta) {
@@ -526,7 +608,7 @@ pub fn export_handoff_bundle_cancellable(
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 std::fs::create_dir_all(parent)?;
-                validate_existing_ancestors_are_real_dirs(out_dir)?;
+                crate::fs_safe::validate_ancestors_real_dirs(out_dir, "交接包输出目录")?;
             }
             Err(err) => return Err(err.into()),
         }
@@ -540,7 +622,7 @@ pub fn export_handoff_bundle_cancellable(
         }
     }
 
-    let capture_sha256 = stream_sha256_file_readonly(input.capture_path, cancel)?;
+    let capture_sha256 = Some(stream_sha256_verified_capture(input.index, cancel)?);
 
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut db = DirBuilder::new();
@@ -588,7 +670,7 @@ pub fn export_handoff_bundle_cancellable(
     let mut warnings = Vec::new();
     let mut records = Vec::new();
     let mut checksums = Vec::new();
-    let mut exported_blobs: HashSet<String> = HashSet::new();
+    let mut exported_blobs: HashSet<(String, String)> = HashSet::new();
     let mut total_bytes_written = 0usize;
     let mut exported_count = 0usize;
     let mut skipped_count = 0usize;
@@ -609,62 +691,126 @@ pub fn export_handoff_bundle_cancellable(
         let mut manifest_sha = sha_low.clone();
         let ioc_matched = !sha_low.is_empty() && ioc_matched_shas.contains(&sha_low);
         let safe_ext = safe_artifact_ext(&art.detected_ext);
-
-        let bytes_owned: Option<Vec<u8>> = if art.content_retained && !art.data.is_empty() {
-            if art.data.len() <= MAX_HANDOFF_ARTIFACT_BYTES {
-                Some(art.data.clone())
-            } else {
-                None
-            }
-        } else if let Some(qdir) = input.quarantine_dir {
-            read_quarantined_bytes_bounded(qdir, &sha_low, &safe_ext)?
-        } else {
-            None
-        };
+        let expected_sha_valid =
+            sha_low.len() == 64 && sha_low.bytes().all(|b| b.is_ascii_hexdigit());
 
         let mut exported = false;
         let mut safe_rel_path = None;
-        if let Some(bytes) = bytes_owned {
-            let actual_sha = hex::encode(Sha256::digest(&bytes));
-            let valid_sha = if sha_low.len() == 64 && sha_low.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                if actual_sha.eq_ignore_ascii_case(&sha_low) {
-                    sha_low.clone()
+
+        if art.content_retained && !art.data.is_empty() {
+            if art.data.len() <= MAX_HANDOFF_ARTIFACT_BYTES {
+                // Borrow retained inline bytes directly and verify the actual
+                // content hash before allowing content-addressed dedup.
+                let bytes = art.data.as_slice();
+                let actual_sha = hex::encode(Sha256::digest(bytes));
+                let valid_sha = if expected_sha_valid {
+                    if actual_sha.eq_ignore_ascii_case(&sha_low) {
+                        sha_low.clone()
+                    } else {
+                        warnings.push(format!("跳过工件 #{}（SHA-256 与字节内容不一致）", art.id));
+                        String::new()
+                    }
                 } else {
-                    warnings.push(format!("跳过工件 #{}（SHA-256 与字节内容不一致）", art.id));
-                    String::new()
-                }
-            } else {
-                manifest_sha = actual_sha.clone();
-                actual_sha
-            };
-            if !valid_sha.is_empty() {
-                let rel_name = format!("{valid_sha}.{safe_ext}");
-                let rel_posix = format!("artifacts/{rel_name}");
-                if exported_blobs.contains(&rel_posix) {
-                    exported = true;
-                    safe_rel_path = Some(rel_posix);
-                    exported_count += 1;
-                } else if total_bytes_written.saturating_add(bytes.len()) <= MAX_HANDOFF_TOTAL_BYTES
-                {
-                    let (_, written_sha) =
-                        write_handoff_file_atomic(&artifacts_dir, &rel_name, &bytes, &mut guard)?;
-                    total_bytes_written = total_bytes_written.saturating_add(bytes.len());
-                    exported_blobs.insert(rel_posix.clone());
-                    checksums.push(format!("{written_sha}  {rel_posix}"));
-                    files.push(rel_posix.clone());
-                    exported = true;
-                    safe_rel_path = Some(rel_posix);
-                    exported_count += 1;
-                } else {
-                    warnings.push(format!(
-                        "达到交接包总字节上限 {MAX_HANDOFF_TOTAL_BYTES} B，跳过工件 #{}",
-                        art.id
-                    ));
+                    manifest_sha = actual_sha.clone();
+                    actual_sha
+                };
+                if valid_sha.is_empty() {
                     skipped_count += 1;
+                } else {
+                    let key = (valid_sha.clone(), safe_ext.clone());
+                    let rel_name = format!("{valid_sha}.{safe_ext}");
+                    let rel_posix = format!("artifacts/{rel_name}");
+                    if exported_blobs.contains(&key) {
+                        exported = true;
+                        safe_rel_path = Some(rel_posix);
+                        exported_count += 1;
+                    } else if bytes.len()
+                        <= MAX_HANDOFF_TOTAL_BYTES.saturating_sub(total_bytes_written)
+                    {
+                        let (_, written_sha) = write_handoff_file_atomic(
+                            &artifacts_dir,
+                            &rel_name,
+                            bytes,
+                            &mut guard,
+                        )?;
+                        total_bytes_written = total_bytes_written.saturating_add(bytes.len());
+                        exported_blobs.insert(key);
+                        checksums.push(format!("{written_sha}  {rel_posix}"));
+                        files.push(rel_posix.clone());
+                        exported = true;
+                        safe_rel_path = Some(rel_posix);
+                        exported_count += 1;
+                    } else {
+                        warnings.push(format!(
+                            "达到交接包总字节上限 {MAX_HANDOFF_TOTAL_BYTES} B，跳过工件 #{}",
+                            art.id
+                        ));
+                        skipped_count += 1;
+                    }
                 }
             } else {
                 skipped_count += 1;
+            }
+        } else if let Some(qdir) = input.quarantine_dir {
+            if total_bytes_written >= MAX_HANDOFF_TOTAL_BYTES {
+                // Stop reading/hashing remaining quarantined artifacts once the
+                // bundle byte budget is exhausted.
+                warnings.push(format!(
+                    "达到交接包总字节上限 {MAX_HANDOFF_TOTAL_BYTES} B，跳过工件 #{}",
+                    art.id
+                ));
+                skipped_count += 1;
+            } else {
+                let already_exported = expected_sha_valid
+                    && exported_blobs.contains(&(sha_low.clone(), safe_ext.clone()));
+                let remaining_budget = MAX_HANDOFF_TOTAL_BYTES.saturating_sub(total_bytes_written);
+                match export_quarantined_artifact_atomic(
+                    qdir,
+                    &artifacts_dir,
+                    &sha_low,
+                    &safe_ext,
+                    already_exported,
+                    remaining_budget,
+                    cancel,
+                    &mut guard,
+                ) {
+                    Ok(QuarantineExportOutcome::Exported {
+                        sha256,
+                        bytes_written,
+                    }) => {
+                        let rel_name = format!("{sha256}.{safe_ext}");
+                        let rel_posix = format!("artifacts/{rel_name}");
+                        total_bytes_written = total_bytes_written.saturating_add(bytes_written);
+                        exported_blobs.insert((sha256.clone(), safe_ext.clone()));
+                        manifest_sha = sha256.clone();
+                        checksums.push(format!("{sha256}  {rel_posix}"));
+                        files.push(rel_posix.clone());
+                        exported = true;
+                        safe_rel_path = Some(rel_posix);
+                        exported_count += 1;
+                    }
+                    Ok(QuarantineExportOutcome::Duplicate) => {
+                        let rel_name = format!("{sha_low}.{safe_ext}");
+                        let rel_posix = format!("artifacts/{rel_name}");
+                        exported = true;
+                        safe_rel_path = Some(rel_posix);
+                        exported_count += 1;
+                    }
+                    Ok(QuarantineExportOutcome::NotFound) => {
+                        skipped_count += 1;
+                    }
+                    Ok(QuarantineExportOutcome::BudgetExceeded) => {
+                        warnings.push(format!(
+                            "达到交接包总字节上限 {MAX_HANDOFF_TOTAL_BYTES} B，跳过工件 #{}",
+                            art.id
+                        ));
+                        skipped_count += 1;
+                    }
+                    Err(err) => {
+                        warnings.push(format!("跳过工件 #{}（读取隔离文件失败：{err}）", art.id));
+                        skipped_count += 1;
+                    }
+                }
             }
         } else {
             skipped_count += 1;
@@ -885,9 +1031,7 @@ pub fn revalidate_external_tool_exe(exe_path: &Path) -> Result<(), CoreError> {
         )));
     }
     let _ = has_windows_batch_ext;
-    if let Some(parent) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        validate_existing_ancestors_are_real_dirs(parent)?;
-    }
+    crate::fs_safe::validate_ancestors_real_dirs(exe_path, "外部工具路径")?;
     let meta = std::fs::symlink_metadata(exe_path)
         .map_err(|_| CoreError::InvalidArgument(format!("外部工具不存在或无法访问：{exe_str}")))?;
     if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
@@ -1077,6 +1221,7 @@ mod tests {
                 packet_count: 5,
                 ..Default::default()
             },
+            capture_identity: None,
         }
     }
 
@@ -1296,6 +1441,11 @@ mod tests {
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         let index = mk_dummy_index(cap_file.clone());
         let input = HandoffInput {
@@ -1334,6 +1484,7 @@ mod tests {
         let cap_file = cap_dir.join("sensitive_case_capture.pcap");
         std::fs::write(&cap_file, b"pcap").unwrap();
         let temp_index_path = cap_dir.join("ephemeral_decrypted_999.pcap");
+        std::fs::write(&temp_index_path, b"pcap").unwrap();
         let out_parent = mk_tmp("redact_out");
         let out_dir = out_parent.join("bundle");
 
@@ -1381,6 +1532,11 @@ mod tests {
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         let ioc_rep = IocMatchReport {
             loaded_files: vec!["corp_secret_iocs.csv".to_string()],
@@ -1464,38 +1620,106 @@ mod tests {
     #[test]
     fn quarantine_read_uses_safe_extension_falls_back_to_bin_and_verifies_sha() {
         let qdir = mk_tmp("qread");
+        let art_dir = mk_tmp("qread_art");
+        let mut guard = HandoffDirGuard {
+            dir: art_dir.clone(),
+            created_files: Vec::new(),
+            committed: true,
+        };
         let data = b"quarantined-artifact-bytes";
         let sha = hex::encode(Sha256::digest(data));
 
         // Preferred safe extension is found directly.
         std::fs::write(qdir.join(format!("{sha}.txt")), data).unwrap();
-        assert_eq!(
-            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
-            Some(data.to_vec())
-        );
+        match export_quarantined_artifact_atomic(
+            &qdir,
+            &art_dir,
+            &sha,
+            "txt",
+            false,
+            MAX_HANDOFF_ARTIFACT_BYTES,
+            None,
+            &mut guard,
+        )
+        .unwrap()
+        {
+            QuarantineExportOutcome::Exported {
+                sha256,
+                bytes_written,
+            } => {
+                assert_eq!(sha256, sha);
+                assert_eq!(bytes_written, data.len());
+            }
+            _ => panic!("expected preferred safe extension export"),
+        }
+        let direct = art_dir.join(format!("{sha}.txt"));
+        assert!(direct.is_file());
+        clear_readonly_for_cleanup(&direct);
+        let _ = std::fs::remove_file(&direct);
 
         // Missing safe-extension file falls back to legacy `.bin`.
         std::fs::remove_file(qdir.join(format!("{sha}.txt"))).unwrap();
         std::fs::write(qdir.join(format!("{sha}.bin")), data).unwrap();
-        assert_eq!(
-            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
-            Some(data.to_vec())
-        );
+        match export_quarantined_artifact_atomic(
+            &qdir,
+            &art_dir,
+            &sha,
+            "txt",
+            false,
+            MAX_HANDOFF_ARTIFACT_BYTES,
+            None,
+            &mut guard,
+        )
+        .unwrap()
+        {
+            QuarantineExportOutcome::Exported {
+                sha256,
+                bytes_written,
+            } => {
+                assert_eq!(sha256, sha);
+                assert_eq!(bytes_written, data.len());
+            }
+            _ => panic!("expected fallback bin export"),
+        }
+        let fallback = art_dir.join(format!("{sha}.txt"));
+        assert!(fallback.is_file());
+        clear_readonly_for_cleanup(&fallback);
+        let _ = std::fs::remove_file(&fallback);
 
         // Content whose SHA-256 does not match expected is rejected.
         std::fs::remove_file(qdir.join(format!("{sha}.bin"))).unwrap();
         std::fs::write(qdir.join(format!("{sha}.txt")), b"tampered").unwrap();
-        assert_eq!(
-            read_quarantined_bytes_bounded(&qdir, &sha, "txt").unwrap(),
-            None
+        assert!(
+            export_quarantined_artifact_atomic(
+                &qdir,
+                &art_dir,
+                &sha,
+                "txt",
+                false,
+                MAX_HANDOFF_ARTIFACT_BYTES,
+                None,
+                &mut guard,
+            )
+            .is_err()
         );
+        assert!(!art_dir.join(format!("{sha}.txt")).exists());
 
         // Invalid expected digest length is rejected.
-        assert_eq!(
-            read_quarantined_bytes_bounded(&qdir, "not-a-sha", "txt").unwrap(),
-            None
+        assert!(
+            export_quarantined_artifact_atomic(
+                &qdir,
+                &art_dir,
+                "not-a-sha",
+                "txt",
+                false,
+                MAX_HANDOFF_ARTIFACT_BYTES,
+                None,
+                &mut guard,
+            )
+            .is_err()
         );
         let _ = std::fs::remove_dir_all(&qdir);
+        let _ = std::fs::remove_dir_all(&art_dir);
     }
 
     #[test]

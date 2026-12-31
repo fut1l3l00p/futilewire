@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::find_subslice;
 use crate::model::{
-    CaptureIndex, TransportProto, sanitize_terminal_inline, sanitize_terminal_text,
+    CaptureIndex, StreamSummary, TransportProto, proto, sanitize_terminal_inline,
+    sanitize_terminal_text,
 };
 
 /// Maximum WebSocket sessions retained in one report.
@@ -24,6 +25,12 @@ pub const MAX_WS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WS_PREVIEW_BYTES: usize = 2048;
 /// Maximum raw bytes kept in `hex_preview`.
 pub const MAX_WS_HEX_PREVIEW_BYTES: usize = 256;
+/// Minimum payload prefix that must be unmasked for text/hex previews.
+const WS_PREVIEW_UNMASK_BYTES: usize = if MAX_WS_PREVIEW_BYTES > MAX_WS_HEX_PREVIEW_BYTES {
+    MAX_WS_PREVIEW_BYTES
+} else {
+    MAX_WS_HEX_PREVIEW_BYTES
+};
 /// Maximum bytes scanned from the start of a direction for an HTTP 101 handshake.
 const MAX_WS_HANDSHAKE_SCAN_BYTES: usize = 16 * 1024;
 /// Per-stream reassembly cap when inspecting candidate WebSocket streams.
@@ -212,11 +219,19 @@ fn is_header_boundary(data: &[u8], abs: usize) -> bool {
 
 fn parse_http_headers_slice(raw: &[u8]) -> Option<HandshakeInfo> {
     let scan = &raw[..raw.len().min(MAX_WS_HANDSHAKE_SCAN_BYTES)];
-    let (hdr_end, sep_len) = if let Some(p) = find_subslice(scan, b"\r\n\r\n") {
-        (p, 4)
-    } else {
-        let p = find_subslice(scan, b"\n\n")?;
-        (p, 2)
+    let crlf = find_subslice(scan, b"\r\n\r\n").map(|p| (p, 4));
+    let lf = find_subslice(scan, b"\n\n").map(|p| (p, 2));
+    let (hdr_end, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
     };
     let head = String::from_utf8_lossy(&scan[..hdr_end]);
     let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
@@ -331,6 +346,45 @@ fn find_ws_101_response(data: &[u8]) -> Option<HandshakeInfo> {
         } else {
             break;
         }
+    }
+    None
+}
+
+/// Find the end of a leading HTTP request header block even when it is not a valid
+/// WebSocket Upgrade request, so client handshake bytes are not parsed as frames.
+fn find_request_header_end(data: &[u8]) -> Option<usize> {
+    let limit = data.len().min(MAX_WS_HANDSHAKE_SCAN_BYTES);
+    let scan = &data[..limit];
+    let mut off = 0usize;
+    while off < limit {
+        while off < limit && matches!(scan[off], b'\r' | b'\n' | b' ' | b'\t') {
+            off += 1;
+        }
+        if off >= limit {
+            break;
+        }
+        let rest = &scan[off..];
+        let line_end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        let line = rest[..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&rest[..line_end]);
+        let line_str = String::from_utf8_lossy(line);
+        let mut parts = line_str.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let _target = parts.next();
+        let ver = parts.next();
+        if let Some(ver) = ver
+            && !method.is_empty()
+            && !method.starts_with("HTTP/")
+            && ver.starts_with("HTTP/")
+            && let Some(info) = parse_http_headers_slice(rest)
+        {
+            return Some(off + info.header_end);
+        }
+        if line_end >= rest.len() {
+            break;
+        }
+        off += line_end + 1;
     }
     None
 }
@@ -492,6 +546,8 @@ impl DirParser {
                     off += 8;
                     if raw & 0x8000_0000_0000_0000 != 0 {
                         session.malformed_frames += 1;
+                        session.truncated = true;
+                        *global_truncated = true;
                         push_note_once(
                             &mut session.notes,
                             "检测到 RFC 6455 64 位帧长 MSB=1 的畸形帧，已中止该方向解析",
@@ -501,7 +557,7 @@ impl DirParser {
                     }
                     raw
                 }
-                _ => unreachable!(),
+                _ => break,
             };
 
             let mask_key = if masked {
@@ -525,11 +581,15 @@ impl DirParser {
                     "检测到不符合 RFC 6455 的控制帧（未设置 FIN 或载荷 > 125B）",
                 );
                 if payload_len > MAX_WS_MESSAGE_BYTES as u64 {
+                    session.truncated = true;
+                    *global_truncated = true;
                     self.halted = true;
                     break;
                 }
                 let plen = payload_len as usize;
                 let Some(frame_end) = off.checked_add(plen) else {
+                    session.truncated = true;
+                    *global_truncated = true;
                     self.halted = true;
                     break;
                 };
@@ -554,6 +614,8 @@ impl DirParser {
             let plen = payload_len as usize;
             let Some(frame_end) = off.checked_add(plen) else {
                 session.malformed_frames += 1;
+                session.truncated = true;
+                *global_truncated = true;
                 self.halted = true;
                 break;
             };
@@ -561,8 +623,15 @@ impl DirParser {
                 break;
             }
 
-            // Copy and unmask payload.
-            let mut data = avail[off..frame_end].to_vec();
+            // Copy and unmask only the payload needed for previews unless this frame
+            // must be buffered in full for fragmented-message reassembly.
+            let need_full_payload = !fin || matches!(opcode, WsOpcode::Continuation);
+            let copy_len = if need_full_payload {
+                plen
+            } else {
+                plen.min(WS_PREVIEW_UNMASK_BYTES)
+            };
+            let mut data = avail[off..off + copy_len].to_vec();
             if let Some(key) = mask_key {
                 for (i, b) in data.iter_mut().enumerate() {
                     *b ^= key[i & 3];
@@ -596,6 +665,7 @@ impl DirParser {
                     1,
                     &data,
                     data.len(),
+                    data.len(),
                     false,
                     session,
                     total_messages,
@@ -623,6 +693,7 @@ impl DirParser {
                             masked,
                             1,
                             &data,
+                            plen,
                             data.len(),
                             false,
                             session,
@@ -668,8 +739,7 @@ impl DirParser {
                     } else {
                         frag.payload.extend_from_slice(&data);
                     }
-                    if fin {
-                        let done = self.in_flight.take().expect("checked Some");
+                    if fin && let Some(done) = self.in_flight.take() {
                         emit_message(
                             self.direction,
                             done.opcode,
@@ -678,6 +748,7 @@ impl DirParser {
                             done.fragment_count,
                             &done.payload,
                             done.total_len,
+                            done.payload.len(),
                             done.truncated,
                             session,
                             total_messages,
@@ -686,9 +757,7 @@ impl DirParser {
                         );
                     }
                 }
-                WsOpcode::Reserved(_) | WsOpcode::Close | WsOpcode::Ping | WsOpcode::Pong => {
-                    unreachable!()
-                }
+                WsOpcode::Reserved(_) | WsOpcode::Close | WsOpcode::Ping | WsOpcode::Pong => {}
             }
         }
         if cursor > 0 {
@@ -719,6 +788,7 @@ impl DirParser {
                     frag.fragment_count,
                     &frag.payload,
                     frag.total_len,
+                    frag.payload.len(),
                     true,
                     session,
                     total_messages,
@@ -750,6 +820,7 @@ fn emit_message(
     fragment_count: usize,
     payload: &[u8],
     payload_len: usize,
+    retained_len: usize,
     mut msg_truncated: bool,
     session: &mut WsSession,
     total_messages: &mut usize,
@@ -769,7 +840,8 @@ fn emit_message(
         return;
     }
     let byte_room = MAX_WS_TOTAL_BYTES.saturating_sub(*total_bytes);
-    let kept = if payload.len() > byte_room {
+    let budget_truncated = retained_len > byte_room;
+    if budget_truncated {
         msg_truncated = true;
         session.truncated = true;
         *global_truncated = true;
@@ -777,11 +849,14 @@ fn emit_message(
             &mut session.notes,
             "WebSocket 总字节池已达 16 MiB 上限，已截断",
         );
-        &payload[..byte_room]
+    }
+    let kept_budget = if budget_truncated {
+        byte_room
     } else {
-        payload
+        retained_len
     };
-    *total_bytes = total_bytes.saturating_add(kept.len());
+    let kept = &payload[..payload.len().min(kept_budget)];
+    *total_bytes = total_bytes.saturating_add(kept_budget);
 
     let (close_code, close_reason) = if opcode == WsOpcode::Close {
         if payload_len == 1 {
@@ -803,8 +878,13 @@ fn emit_message(
                     )),
                     Ok(_) => None,
                     Err(_) => {
-                        session.malformed_frames += 1;
-                        push_note_once(&mut session.notes, "检测到 Close 帧原因文本包含无效 UTF-8");
+                        if !budget_truncated {
+                            session.malformed_frames += 1;
+                            push_note_once(
+                                &mut session.notes,
+                                "检测到 Close 帧原因文本包含无效 UTF-8",
+                            );
+                        }
                         let lossy = String::from_utf8_lossy(&kept[2..]);
                         Some(sanitize_terminal_inline(&truncate_utf8_bytes(
                             &lossy,
@@ -851,6 +931,34 @@ fn emit_message(
     *total_messages = total_messages.saturating_add(1);
 }
 
+fn stream_may_be_websocket(index: &CaptureIndex, stream: &StreamSummary) -> bool {
+    const COMMON_WS_PORTS: &[u16] = &[
+        80, 443, 8000, 8001, 8008, 8080, 8081, 8088, 8443, 8888, 9000, 9090,
+    ];
+    if COMMON_WS_PORTS.contains(&stream.src_port) || COMMON_WS_PORTS.contains(&stream.dst_port) {
+        return true;
+    }
+    if let Some(rec) = index.packets.get(stream.first_pkt as usize)
+        && (rec.proto_flags & proto::HTTP != 0 || rec.proto_flags & proto::TLS != 0)
+    {
+        return true;
+    }
+    for &pkt_idx in index.packets_for_stream(stream.id).iter().take(16) {
+        if let Some(meta) = index.meta.get(&pkt_idx) {
+            let summary_low = meta.summary.to_ascii_lowercase();
+            if meta.http_method.is_some()
+                || meta.http_uri.is_some()
+                || meta.http_status == Some(101)
+                || summary_low.contains("upgrade")
+                || summary_low.contains("websocket")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Analyze WebSocket (RFC 6455) sessions over bounded TCP stream reassembly.
 pub fn analyze_websocket(index: &CaptureIndex) -> WsReport {
     analyze_websocket_cancellable(index, None)
@@ -862,6 +970,14 @@ pub fn analyze_websocket_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> WsReport {
     let mut report = WsReport::default();
+    let Ok(mut capture_file) = index.open_verified_capture_file() else {
+        push_note_once(
+            &mut report.notes,
+            "无法只读打开抓包文件以执行 WebSocket 会话解析",
+        );
+        return report;
+    };
+    let mut scratch = Vec::new();
 
     for stream in &index.streams {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -882,8 +998,16 @@ pub fn analyze_websocket_cancellable(
         if stream.bytes_a2b == 0 && stream.bytes_b2a == 0 {
             continue;
         }
+        if !stream_may_be_websocket(index, stream) {
+            continue;
+        }
         // Probe only a small prefix first to avoid 4 MiB reassembly on non-WebSocket streams.
-        let Ok(probe) = index.follow_stream(stream.id, MAX_WS_HANDSHAKE_SCAN_BYTES * 2) else {
+        let Ok(probe) = index.follow_stream_from(
+            &mut capture_file,
+            &mut scratch,
+            stream.id,
+            MAX_WS_HANDSHAKE_SCAN_BYTES * 2,
+        ) else {
             continue;
         };
         if probe.segments.is_empty() {
@@ -920,9 +1044,15 @@ pub fn analyze_websocket_cancellable(
                 continue;
             };
 
-        // Only expand to full 4 MiB reassembly on confirmed WebSocket streams.
+        // Only expand to full 4 MiB reassembly on confirmed WebSocket streams,
+        // reusing the already-open capture handle and scratch buffer.
         let payload = if probe.truncated {
-            let Ok(full) = index.follow_stream(stream.id, MAX_WS_STREAM_BYTES) else {
+            let Ok(full) = index.follow_stream_from(
+                &mut capture_file,
+                &mut scratch,
+                stream.id,
+                MAX_WS_STREAM_BYTES,
+            ) else {
                 continue;
             };
             full
@@ -946,9 +1076,15 @@ pub fn analyze_websocket_cancellable(
             )
         };
 
+        let client_head: &[u8] = if server_is_b2a { &a2b_head } else { &b2a_head };
         let (uri, host, req_skip, req_subproto) = match req_info {
             Some(r) => (r.uri, r.host, r.header_end, r.subprotocol),
-            None => (String::new(), String::new(), 0, None),
+            None => (
+                String::new(),
+                String::new(),
+                find_request_header_end(client_head).unwrap_or(0),
+                None,
+            ),
         };
 
         let mut session = WsSession {
@@ -1081,7 +1217,9 @@ mod tests {
         let mut trunc = false;
 
         let req = b"GET /chat HTTP/1.1\r\nHost: ws.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
-        let info = parse_http_headers_slice(req).expect("req");
+        let Some(info) = parse_http_headers_slice(req) else {
+            panic!("req");
+        };
         assert!(info.is_upgrade_req);
         assert_eq!(info.uri, "/chat");
 

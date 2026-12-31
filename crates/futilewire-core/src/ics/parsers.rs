@@ -3,7 +3,7 @@
 use crate::model::TransportProto;
 use crate::web_audit::Severity;
 
-use super::{IcsProtocol, PacketIcsMatch};
+use super::{IcsProtocol, PacketIcsMatch, protocol_for_tcp_ports, protocol_for_udp_ports};
 
 /// One parsed protocol frame before stream/context attribution.
 #[derive(Clone, Debug)]
@@ -20,7 +20,77 @@ pub(crate) struct ParsedIcsFrame {
     /// Modbus-only metadata used for context anomaly detection.
     pub modbus_start_addr: Option<u16>,
     pub modbus_exception_resp: bool,
-    pub modbus_broadcast_write: bool,
+    /// Offset of the frame inside a reassembled TCP stream buffer.
+    pub stream_offset: usize,
+}
+
+/// Result of scanning a concatenated protocol stream, carrying an explicit
+/// truncation flag so callers can surface malformed/oversized frames.
+pub(crate) struct ParsedIcsStream {
+    pub frames: Vec<ParsedIcsFrame>,
+    pub truncated: bool,
+}
+
+enum FrameStep {
+    /// No frame header at this offset; advance by one byte.
+    Skip,
+    /// A frame header was recognized but its declared length is illegal or
+    /// exceeds the available buffer; mark truncated and resync byte by byte.
+    Truncated,
+    /// A complete frame boundary was found.
+    Frame {
+        next: usize,
+        frame: Option<Box<ParsedIcsFrame>>,
+    },
+}
+
+const MAX_ICS_STREAM_FRAMES: usize = 4_096;
+
+fn collect_stream(data: &[u8], mut step: impl FnMut(&[u8], usize) -> FrameStep) -> ParsedIcsStream {
+    let mut frames = Vec::new();
+    let mut truncated = false;
+    let mut off = 0usize;
+    while off < data.len() {
+        if frames.len() >= MAX_ICS_STREAM_FRAMES {
+            truncated = true;
+            break;
+        }
+        match step(data, off) {
+            FrameStep::Skip => off += 1,
+            FrameStep::Truncated => {
+                truncated = true;
+                off += 1;
+            }
+            FrameStep::Frame { next, frame } => {
+                if let Some(parsed) = frame {
+                    let mut parsed = *parsed;
+                    parsed.stream_offset = off;
+                    frames.push(parsed);
+                }
+                off = next.max(off.saturating_add(1));
+            }
+        }
+    }
+    ParsedIcsStream { frames, truncated }
+}
+
+fn first_frame(
+    data: &[u8],
+    mut step: impl FnMut(&[u8], usize) -> FrameStep,
+) -> Option<ParsedIcsFrame> {
+    let mut off = 0usize;
+    while off < data.len() {
+        match step(data, off) {
+            FrameStep::Skip | FrameStep::Truncated => off += 1,
+            FrameStep::Frame { next, frame } => {
+                if let Some(frame) = frame {
+                    return Some(*frame);
+                }
+                off = next.max(off.saturating_add(1));
+            }
+        }
+    }
+    None
 }
 
 /// One direct anomaly emitted by a single frame.
@@ -54,7 +124,7 @@ impl ParsedIcsFrame {
             addr_u16: None,
             modbus_start_addr: None,
             modbus_exception_resp: false,
-            modbus_broadcast_write: false,
+            stream_offset: 0,
         }
     }
 
@@ -110,19 +180,33 @@ fn clean_text(bytes: &[u8], max_chars: usize) -> String {
     out
 }
 
-/// Standard DNP3 CRC-16: reflected polynomial `0xA6BC`, initial value `0`,
-/// final XOR `0xFFFF`.
-pub fn dnp3_crc16(data: &[u8]) -> u16 {
-    let mut crc: u16 = 0;
-    for &byte in data {
-        crc ^= u16::from(byte);
-        for _ in 0..8 {
+const DNP3_CRC_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u16;
+        let mut bit = 0;
+        while bit < 8 {
             if crc & 1 != 0 {
                 crc = (crc >> 1) ^ 0xA6BC;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Standard DNP3 CRC-16: reflected polynomial `0xA6BC`, initial value `0`,
+/// final XOR `0xFFFF`.
+pub fn dnp3_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        let idx = ((crc ^ u16::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ DNP3_CRC_TABLE[idx];
     }
     !crc
 }
@@ -155,32 +239,47 @@ pub(crate) fn parse_modbus_tcp_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
     parse_modbus_tcp_stream_dir(data, true)
 }
 
-/// Parse concatenated Modbus TCP frames with an explicit request/response role.
-pub(crate) fn parse_modbus_tcp_stream_dir(data: &[u8], is_request: bool) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 7 <= data.len() {
-        if data[off + 2] != 0 || data[off + 3] != 0 {
-            off += 1;
-            continue;
-        }
-        let len = usize::from(be16(data, off + 4).unwrap_or(0));
-        if !(2..=254).contains(&len) {
-            off += 1;
-            continue;
-        }
-        let frame_len = 6 + len;
-        if off + frame_len > data.len() {
-            break;
-        }
-        let unit = data[off + 6];
-        let pdu = &data[off + 7..off + frame_len];
-        if let Some(frame) = parse_modbus_pdu(unit, pdu, is_request) {
-            out.push(frame);
-        }
-        off += frame_len.max(1);
+fn modbus_stream_step(data: &[u8], off: usize, is_request: bool) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining < 4 {
+        return FrameStep::Skip;
     }
-    out
+    if data[off + 2] != 0 || data[off + 3] != 0 {
+        return FrameStep::Skip;
+    }
+    if remaining < 7 {
+        return FrameStep::Truncated;
+    }
+    let len = usize::from(be16(data, off + 4).unwrap_or(0));
+    if !(2..=254).contains(&len) {
+        return FrameStep::Truncated;
+    }
+    let frame_len = 6 + len;
+    let Some(end) = off.checked_add(frame_len) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    let unit = data[off + 6];
+    let pdu = &data[off + 7..end];
+    FrameStep::Frame {
+        next: end,
+        frame: parse_modbus_pdu(unit, pdu, is_request).map(Box::new),
+    }
+}
+
+/// Parse concatenated Modbus TCP frames with a truncation flag.
+pub(crate) fn parse_modbus_tcp_stream_checked(data: &[u8], is_request: bool) -> ParsedIcsStream {
+    collect_stream(data, |d, off| modbus_stream_step(d, off, is_request))
+}
+
+/// Parse concatenated Modbus TCP frames with an explicit request/response role.
+#[cfg(test)]
+pub(crate) fn parse_modbus_tcp_stream_dir(data: &[u8], is_request: bool) -> Vec<ParsedIcsFrame> {
+    parse_modbus_tcp_stream_checked(data, is_request).frames
 }
 
 fn parse_modbus_pdu(unit: u8, pdu: &[u8], is_request: bool) -> Option<ParsedIcsFrame> {
@@ -228,11 +327,11 @@ fn parse_modbus_pdu(unit: u8, pdu: &[u8], is_request: bool) -> Option<ParsedIcsF
     };
     let (start_addr, is_write) = if is_request {
         let min_pdu_len = match base_fc {
-            0x01..=0x04 => 3,
+            0x01..=0x04 => 5,
             0x05 | 0x06 => 5,
             0x0F | 0x10 => 6,
             0x16 => 7,
-            0x17 => 10,
+            0x17 => 11,
             0x2B => 2,
             _ => return None,
         };
@@ -296,7 +395,6 @@ fn parse_modbus_pdu(unit: u8, pdu: &[u8], is_request: bool) -> Option<ParsedIcsF
     frame.modbus_start_addr = if is_request { start_addr } else { None };
     if is_write {
         if unit == 0 {
-            frame.modbus_broadcast_write = true;
             frame = frame.with_anomaly(anomaly(
                 Severity::Critical,
                 "ICS-MODBUS-BROADCAST-WRITE",
@@ -328,29 +426,43 @@ fn parse_modbus_pdu(unit: u8, pdu: &[u8], is_request: bool) -> Option<ParsedIcsF
 // S7comm over TPKT/COTP
 // ---------------------------------------------------------------------------
 
-/// Parse concatenated TPKT frames carrying S7comm over COTP DT.
-pub(crate) fn parse_s7comm_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= data.len() {
-        if data[off] != 0x03 || data[off + 1] != 0x00 {
-            off += 1;
-            continue;
-        }
-        let tpkt_len = usize::from(be16(data, off + 2).unwrap_or(0));
-        if tpkt_len < 7 {
-            off += 1;
-            continue;
-        }
-        if off + tpkt_len > data.len() {
-            break;
-        }
-        if let Some(frame) = parse_s7_tpkt(&data[off..off + tpkt_len]) {
-            out.push(frame);
-        }
-        off += tpkt_len;
+fn s7comm_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining < 2 {
+        return FrameStep::Skip;
     }
-    out
+    if data[off] != 0x03 || data[off + 1] != 0x00 {
+        return FrameStep::Skip;
+    }
+    if remaining < 4 {
+        return FrameStep::Truncated;
+    }
+    let tpkt_len = usize::from(be16(data, off + 2).unwrap_or(0));
+    if tpkt_len < 7 {
+        return FrameStep::Truncated;
+    }
+    let Some(end) = off.checked_add(tpkt_len) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    FrameStep::Frame {
+        next: end,
+        frame: parse_s7_tpkt(&data[off..end]).map(Box::new),
+    }
+}
+
+/// Parse concatenated TPKT frames carrying S7comm over COTP DT.
+pub(crate) fn parse_s7comm_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, s7comm_stream_step)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_s7comm_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
+    parse_s7comm_stream_checked(data).frames
 }
 
 fn s7_userdata_group_name(group: u8) -> &'static str {
@@ -524,31 +636,41 @@ fn parse_s7_tpkt(frame: &[u8]) -> Option<ParsedIcsFrame> {
 // IEC 60870-5-104
 // ---------------------------------------------------------------------------
 
-/// Parse concatenated IEC-104 APDU frames.
-pub(crate) fn parse_iec104_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 2 <= data.len() {
-        if data[off] != 0x68 {
-            off += 1;
-            continue;
-        }
-        let apdu_len = usize::from(data[off + 1]);
-        if !(4..=253).contains(&apdu_len) {
-            off += 1;
-            continue;
-        }
-        let total = 2 + apdu_len;
-        if off + total > data.len() {
-            break;
-        }
-        let frame = &data[off..off + total];
-        if let Some(parsed) = parse_iec104_apdu(frame) {
-            out.push(parsed);
-        }
-        off += total;
+fn iec104_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining == 0 || data[off] != 0x68 {
+        return FrameStep::Skip;
     }
-    out
+    if remaining < 2 {
+        return FrameStep::Truncated;
+    }
+    let apdu_len = usize::from(data[off + 1]);
+    if !(4..=253).contains(&apdu_len) {
+        return FrameStep::Truncated;
+    }
+    let total = 2 + apdu_len;
+    let Some(end) = off.checked_add(total) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    FrameStep::Frame {
+        next: end,
+        frame: parse_iec104_apdu(&data[off..end]).map(Box::new),
+    }
+}
+
+/// Parse concatenated IEC-104 APDU frames.
+pub(crate) fn parse_iec104_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, iec104_stream_step)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_iec104_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
+    parse_iec104_stream_checked(data).frames
 }
 
 fn parse_iec104_apdu(frame: &[u8]) -> Option<ParsedIcsFrame> {
@@ -708,13 +830,12 @@ fn parse_iec104_apdu(frame: &[u8]) -> Option<ParsedIcsFrame> {
 /// Returns `(has_3_byte_ioa, minimum_information_object_bytes_excluding_ioa)`.
 fn iec104_object_layout(type_id: u8) -> (bool, usize) {
     match type_id {
-        // No IOA: initialization end and system/clock command ASDUs.
-        70 => (false, 1),
-        100 | 101 | 105 => (false, 1),
-        102 => (false, 0),
-        103 => (false, 7),
-        104 => (false, 2),
-        107 => (false, 9),
+        // IEC 60870-5-104 system/clock command ASDUs all carry a 3-byte IOA (typically 0).
+        70 | 100 | 101 | 105 => (true, 1),
+        102 => (true, 0),
+        103 => (true, 7),
+        104 => (true, 2),
+        107 => (true, 9),
         // Single-point / double-point / step / bitstring / measured values.
         1 | 3 => (true, 1),
         5 => (true, 2),
@@ -781,66 +902,80 @@ fn iec104_type_name(type_id: u8) -> &'static str {
 // DNP3
 // ---------------------------------------------------------------------------
 
+fn extract_dnp3_payload(frame: &[u8], user_len: usize) -> Option<Vec<u8>> {
+    let mut payload = Vec::with_capacity(user_len);
+    let mut cursor = 10usize;
+    let mut remaining = user_len;
+    while remaining > 0 {
+        let chunk_len = remaining.min(16);
+        let end = cursor.checked_add(chunk_len)?.checked_add(2)?;
+        if end > frame.len() {
+            return None;
+        }
+        let block = &frame[cursor..cursor + chunk_len];
+        let expected = le16(frame, cursor + chunk_len)?;
+        if dnp3_crc16(block) != expected {
+            return None;
+        }
+        payload.extend_from_slice(block);
+        cursor = end;
+        remaining -= chunk_len;
+    }
+    Some(payload)
+}
+
+fn dnp3_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining < 2 {
+        return FrameStep::Skip;
+    }
+    if data[off] != 0x05 || data[off + 1] != 0x64 {
+        return FrameStep::Skip;
+    }
+    if remaining < 10 {
+        return FrameStep::Truncated;
+    }
+    // IEEE 1815 LEN includes Control(1) + Dest(2) + Src(2) plus user data.
+    let link_len = usize::from(data[off + 2]);
+    if link_len < 5 {
+        return FrameStep::Truncated;
+    }
+    let user_len = link_len - 5;
+    let header_crc = le16(data, off + 8).unwrap_or(0);
+    if dnp3_crc16(&data[off..off + 8]) != header_crc {
+        return FrameStep::Skip;
+    }
+    let blocks = user_len.div_ceil(16);
+    let total = 10usize
+        .saturating_add(user_len)
+        .saturating_add(blocks.saturating_mul(2));
+    let Some(end) = off.checked_add(total) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    let frame = &data[off..end];
+    let Some(payload) = extract_dnp3_payload(frame, user_len) else {
+        return FrameStep::Skip;
+    };
+    FrameStep::Frame {
+        next: end,
+        frame: parse_dnp3_payload(frame, &payload).map(Box::new),
+    }
+}
+
 /// Parse concatenated DNP3 link frames, validating the header CRC and each
 /// 16-byte data block CRC.
+pub(crate) fn parse_dnp3_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, dnp3_stream_step)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_dnp3_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 10 <= data.len() {
-        if data[off] != 0x05 || data[off + 1] != 0x64 {
-            off += 1;
-            continue;
-        }
-        // IEEE 1815 LEN includes Control(1) + Dest(2) + Src(2) plus user data.
-        let link_len = usize::from(data[off + 2]);
-        if link_len < 5 {
-            off += 1;
-            continue;
-        }
-        let user_len = link_len - 5;
-        let header_crc = le16(data, off + 8).unwrap_or(0);
-        if dnp3_crc16(&data[off..off + 8]) != header_crc {
-            off += 1;
-            continue;
-        }
-        let blocks = user_len.div_ceil(16);
-        let total = 10usize
-            .saturating_add(user_len)
-            .saturating_add(blocks.saturating_mul(2));
-        if off.checked_add(total).is_none_or(|e| e > data.len()) {
-            break;
-        }
-        let frame = &data[off..off + total];
-        let mut payload = Vec::with_capacity(user_len);
-        let mut cursor = 10usize;
-        let mut remaining = user_len;
-        let mut crc_ok = true;
-        while remaining > 0 {
-            let chunk_len = remaining.min(16);
-            if cursor + chunk_len + 2 > frame.len() {
-                crc_ok = false;
-                break;
-            }
-            let block = &frame[cursor..cursor + chunk_len];
-            let expected = le16(frame, cursor + chunk_len).unwrap_or(0);
-            if dnp3_crc16(block) != expected {
-                crc_ok = false;
-                break;
-            }
-            payload.extend_from_slice(block);
-            cursor += chunk_len + 2;
-            remaining -= chunk_len;
-        }
-        if !crc_ok {
-            off += 1;
-            continue;
-        }
-        if let Some(parsed) = parse_dnp3_payload(frame, &payload) {
-            out.push(parsed);
-        }
-        off += total;
-    }
-    out
+    parse_dnp3_stream_checked(data).frames
 }
 
 fn parse_dnp3_payload(link_header: &[u8], payload: &[u8]) -> Option<ParsedIcsFrame> {
@@ -938,31 +1073,45 @@ fn parse_dnp3_payload(link_header: &[u8], payload: &[u8]) -> Option<ParsedIcsFra
 // EtherNet/IP + CIP
 // ---------------------------------------------------------------------------
 
-/// Parse concatenated EtherNet/IP encapsulation frames and extract CIP services.
-pub(crate) fn parse_enip_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 24 <= data.len() {
-        let command = le16(data, off).unwrap_or(0);
-        if !matches!(
-            command,
-            0x0004 | 0x0063 | 0x0064 | 0x0065 | 0x0066 | 0x006F | 0x0070
-        ) {
-            off += 1;
-            continue;
-        }
-        let length = usize::from(le16(data, off + 2).unwrap_or(0));
-        let total = 24 + length;
-        if off + total > data.len() {
-            break;
-        }
-        let frame = &data[off..off + total];
-        if let Some(parsed) = parse_enip_frame(frame, command) {
-            out.push(parsed);
-        }
-        off += total.max(1);
+fn enip_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining < 2 {
+        return FrameStep::Skip;
     }
-    out
+    let command = le16(data, off).unwrap_or(0);
+    if !matches!(
+        command,
+        0x0004 | 0x0063 | 0x0064 | 0x0065 | 0x0066 | 0x006F | 0x0070
+    ) {
+        return FrameStep::Skip;
+    }
+    if remaining < 24 {
+        return FrameStep::Truncated;
+    }
+    let length = usize::from(le16(data, off + 2).unwrap_or(0));
+    let total = 24usize.saturating_add(length);
+    let Some(end) = off.checked_add(total) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    FrameStep::Frame {
+        next: end,
+        frame: parse_enip_frame(&data[off..end], command).map(Box::new),
+    }
+}
+
+/// Parse concatenated EtherNet/IP encapsulation frames and extract CIP services.
+pub(crate) fn parse_enip_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, enip_stream_step)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_enip_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
+    parse_enip_stream_checked(data).frames
 }
 
 fn parse_enip_frame(frame: &[u8], command: u16) -> Option<ParsedIcsFrame> {
@@ -971,6 +1120,44 @@ fn parse_enip_frame(frame: &[u8], command: u16) -> Option<ParsedIcsFrame> {
     }
     let session = le32(frame, 4).unwrap_or(0);
     let body = &frame[24..];
+    if matches!(command, 0x0063..=0x0066) {
+        let (operation, detail) = match command {
+            0x0063 => (
+                "ListIdentity",
+                format!("EtherNet/IP ListIdentity session=0x{session:08X}"),
+            ),
+            0x0064 => (
+                "ListInterfaces",
+                format!("EtherNet/IP ListInterfaces session=0x{session:08X}"),
+            ),
+            0x0065 => {
+                if body.len() < 4 {
+                    return None;
+                }
+                let version = le16(body, 0)?;
+                let options = le16(body, 2)?;
+                (
+                    "RegisterSession",
+                    format!(
+                        "EtherNet/IP RegisterSession session=0x{session:08X} version=0x{version:04X} options=0x{options:04X}"
+                    ),
+                )
+            }
+            0x0066 => (
+                "UnregisterSession",
+                format!("EtherNet/IP UnregisterSession session=0x{session:08X}"),
+            ),
+            _ => return None,
+        };
+        return Some(ParsedIcsFrame::new(
+            IcsProtocol::EtherNetIp,
+            operation,
+            None,
+            Some(format!("session=0x{session:08X}")),
+            detail,
+            false,
+        ));
+    }
     let mut cip: Option<&[u8]> = None;
     if matches!(command, 0x006F | 0x0070) {
         // Interface Handle (4B) + Timeout (2B) precede Item Count (2B).
@@ -1154,34 +1341,44 @@ fn parse_enip_implicit_io_frame(data: &[u8]) -> Option<ParsedIcsFrame> {
 // BACnet/IP
 // ---------------------------------------------------------------------------
 
-/// Parse BACnet/IP BVLC frames containing NPDU + APDU requests.
-pub(crate) fn parse_bacnet_ip_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 4 <= data.len() {
-        if data[off] != 0x81 {
-            off += 1;
-            continue;
-        }
-        let bvlc_func = data[off + 1];
-        if !matches!(bvlc_func, 0x0A | 0x0B | 0x04) {
-            off += 1;
-            continue;
-        }
-        let total = usize::from(be16(data, off + 2).unwrap_or(0));
-        if total < 4 {
-            off += 1;
-            continue;
-        }
-        if off + total > data.len() {
-            break;
-        }
-        if let Some(parsed) = parse_bacnet_frame(&data[off..off + total], bvlc_func) {
-            out.push(parsed);
-        }
-        off += total.max(1);
+fn bacnet_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining == 0 || data[off] != 0x81 {
+        return FrameStep::Skip;
     }
-    out
+    if remaining < 4 {
+        return FrameStep::Truncated;
+    }
+    let bvlc_func = data[off + 1];
+    if !matches!(bvlc_func, 0x0A | 0x0B | 0x04) {
+        return FrameStep::Skip;
+    }
+    let total = usize::from(be16(data, off + 2).unwrap_or(0));
+    if total < 4 {
+        return FrameStep::Truncated;
+    }
+    let Some(end) = off.checked_add(total) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    FrameStep::Frame {
+        next: end,
+        frame: parse_bacnet_frame(&data[off..end], bvlc_func).map(Box::new),
+    }
+}
+
+/// Parse BACnet/IP BVLC frames containing NPDU + APDU requests.
+pub(crate) fn parse_bacnet_ip_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, bacnet_stream_step)
+}
+
+#[cfg(test)]
+pub(crate) fn parse_bacnet_ip_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
+    parse_bacnet_ip_stream_checked(data).frames
 }
 
 fn parse_bacnet_frame(frame: &[u8], bvlc_func: u8) -> Option<ParsedIcsFrame> {
@@ -1316,32 +1513,54 @@ fn read_ua_string(body: &[u8], off: usize, max_chars: usize) -> Option<String> {
     }
     let start = off.checked_add(4)?;
     let bytes = body.get(start..start.checked_add(len)?)?;
-    Some(clean_text(bytes, max_chars))
+    let take = len.min(max_chars.saturating_mul(4));
+    Some(clean_text(&bytes[..take], max_chars))
+}
+
+fn opcua_stream_step(data: &[u8], off: usize) -> FrameStep {
+    let Some(remaining) = data.len().checked_sub(off) else {
+        return FrameStep::Skip;
+    };
+    if remaining < 8 {
+        // Only treat a short tail as truncation when it starts with a known
+        // OPC UA message type prefix.
+        if remaining >= 3
+            && matches!(
+                &data[off..off + 3],
+                b"HEL" | b"ACK" | b"ERR" | b"RHE" | b"OPN" | b"CLO" | b"MSG"
+            )
+        {
+            return FrameStep::Truncated;
+        }
+        return FrameStep::Skip;
+    }
+    if !is_opcua_header(&data[off..]) {
+        return FrameStep::Skip;
+    }
+    let size = le32(data, off + 4).unwrap_or(0) as usize;
+    if size < 8 {
+        return FrameStep::Truncated;
+    }
+    let Some(end) = off.checked_add(size) else {
+        return FrameStep::Truncated;
+    };
+    if end > data.len() {
+        return FrameStep::Truncated;
+    }
+    FrameStep::Frame {
+        next: end,
+        frame: parse_opcua_frame(&data[off..end]).map(Box::new),
+    }
 }
 
 /// Parse concatenated OPC UA Binary message chunks.
+pub(crate) fn parse_opcua_stream_checked(data: &[u8]) -> ParsedIcsStream {
+    collect_stream(data, opcua_stream_step)
+}
+
+#[cfg(test)]
 pub(crate) fn parse_opcua_stream(data: &[u8]) -> Vec<ParsedIcsFrame> {
-    let mut out = Vec::new();
-    let mut off = 0usize;
-    while off + 8 <= data.len() {
-        if !is_opcua_header(&data[off..]) {
-            off += 1;
-            continue;
-        }
-        let size = le32(data, off + 4).unwrap_or(0) as usize;
-        if size < 8 {
-            off += 1;
-            continue;
-        }
-        if off.checked_add(size).is_none_or(|end| end > data.len()) {
-            break;
-        }
-        if let Some(parsed) = parse_opcua_frame(&data[off..off + size]) {
-            out.push(parsed);
-        }
-        off += size;
-    }
-    out
+    parse_opcua_stream_checked(data).frames
 }
 
 fn parse_opcua_frame(frame: &[u8]) -> Option<ParsedIcsFrame> {
@@ -1493,6 +1712,37 @@ fn parse_opcua_frame(frame: &[u8]) -> Option<ParsedIcsFrame> {
 // Packet probe
 // ---------------------------------------------------------------------------
 
+fn first_protocol_frame(
+    transport: TransportProto,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+    protocol: IcsProtocol,
+    modbus_is_request: bool,
+) -> Option<ParsedIcsFrame> {
+    match (transport, protocol) {
+        (TransportProto::Tcp, IcsProtocol::ModbusTcp) => {
+            first_frame(payload, |d, o| modbus_stream_step(d, o, modbus_is_request))
+        }
+        (TransportProto::Tcp, IcsProtocol::S7comm) => first_frame(payload, s7comm_stream_step),
+        (TransportProto::Tcp, IcsProtocol::Iec104) => first_frame(payload, iec104_stream_step),
+        (TransportProto::Tcp, IcsProtocol::Dnp3) => first_frame(payload, dnp3_stream_step),
+        (TransportProto::Tcp, IcsProtocol::EtherNetIp) => first_frame(payload, enip_stream_step),
+        (TransportProto::Tcp, IcsProtocol::BacnetIp) => first_frame(payload, bacnet_stream_step),
+        (TransportProto::Tcp, IcsProtocol::OpcUa) => first_frame(payload, opcua_stream_step),
+        (TransportProto::Udp, IcsProtocol::Dnp3) => first_frame(payload, dnp3_stream_step),
+        (TransportProto::Udp, IcsProtocol::EtherNetIp) => {
+            if src_port == 2222 || dst_port == 2222 {
+                parse_enip_implicit_io_frame(payload)
+            } else {
+                first_frame(payload, enip_stream_step)
+            }
+        }
+        (TransportProto::Udp, IcsProtocol::BacnetIp) => first_frame(payload, bacnet_stream_step),
+        _ => None,
+    }
+}
+
 /// Lightweight single-packet probe used by metadata enrichment and tests.
 pub fn probe_ics_packet(
     transport: TransportProto,
@@ -1503,107 +1753,24 @@ pub fn probe_ics_packet(
     if payload.is_empty() {
         return None;
     }
-    let on_port = |port: u16| src_port == port || dst_port == port;
-    match transport {
-        TransportProto::Tcp => {
-            if on_port(502) {
-                let is_request = !(src_port == 502 && dst_port != 502);
-                let frames = parse_modbus_tcp_stream_dir(payload, is_request);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::ModbusTcp,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            } else if on_port(102) {
-                let frames = parse_s7comm_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::S7comm,
-                        func_code: f.function_code,
-                        unit_or_addr: None,
-                    });
-                }
-            } else if on_port(2404) {
-                let frames = parse_iec104_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::Iec104,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            } else if on_port(20000) {
-                let frames = parse_dnp3_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::Dnp3,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            } else if on_port(44818) {
-                let frames = parse_enip_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::EtherNetIp,
-                        func_code: f.function_code,
-                        unit_or_addr: None,
-                    });
-                }
-            } else if on_port(4840) {
-                let frames = parse_opcua_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::OpcUa,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            }
-            None
-        }
-        TransportProto::Udp => {
-            if on_port(20000) {
-                let frames = parse_dnp3_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::Dnp3,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            } else if on_port(2222) {
-                let frames = parse_enip_implicit_io_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::EtherNetIp,
-                        func_code: f.function_code,
-                        unit_or_addr: f.addr_u16,
-                    });
-                }
-            } else if on_port(44818) {
-                let frames = parse_enip_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::EtherNetIp,
-                        func_code: f.function_code,
-                        unit_or_addr: None,
-                    });
-                }
-            } else if on_port(47808) {
-                let frames = parse_bacnet_ip_stream(payload);
-                if let Some(f) = frames.first() {
-                    return Some(PacketIcsMatch {
-                        protocol: IcsProtocol::BacnetIp,
-                        func_code: f.function_code,
-                        unit_or_addr: None,
-                    });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
+    let protocol = match transport {
+        TransportProto::Tcp => protocol_for_tcp_ports(src_port, dst_port)?,
+        TransportProto::Udp => protocol_for_udp_ports(src_port, dst_port)?,
+        _ => return None,
+    };
+    let modbus_is_request =
+        protocol != IcsProtocol::ModbusTcp || !(src_port == 502 && dst_port != 502);
+    let frame = first_protocol_frame(
+        transport,
+        src_port,
+        dst_port,
+        payload,
+        protocol,
+        modbus_is_request,
+    )?;
+    Some(PacketIcsMatch {
+        protocol,
+        func_code: frame.function_code,
+        unit_or_addr: frame.addr_u16,
+    })
 }

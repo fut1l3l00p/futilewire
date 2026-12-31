@@ -23,9 +23,12 @@ pub const MAX_ICMP_SAMPLES: usize = 20_000;
 pub const MAX_ICMP_SAMPLE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ICMP_CONCAT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_USB_REPORTS: usize = 200_000;
+pub const MAX_USB_SCANNED_PACKETS: usize = 1_000_000;
 pub const MAX_USB_MOUSE_POINTS: usize = 200_000;
 pub const MAX_USB_KBD_BYTES: usize = 1024 * 1024;
 pub const MAX_USB_ENDPOINTS: usize = 1024;
+pub const MAX_SQL_BLIND_PROBES: usize = 50_000;
+pub const MAX_SQL_BLIND_GROUPS: usize = 2_048;
 
 // ---------------------------------------------------------------------------
 // 1. SQL Blind Injection Recovery
@@ -66,26 +69,27 @@ struct BlindProbe {
     op: String,
     val: u8,
     resp_len: usize,
-    delta_us: i64,
+    /// `None` when request/response timestamps are unavailable (unknown delay, not zero).
+    delta_us: Option<i64>,
     is_time_based: bool,
     stream_id: u32,
     frame_number: Option<u32>,
 }
 
 fn parse_blind_predicate(raw_text: &str) -> Option<(String, usize, String, u8, bool)> {
-    static ASCII_SUBSTR_RE: OnceLock<Regex> = OnceLock::new();
-    static CHAR_SUBSTR_RE: OnceLock<Regex> = OnceLock::new();
+    static ASCII_SUBSTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static CHAR_SUBSTR_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let ascii_re = ASCII_SUBSTR_RE.get_or_init(|| {
         Regex::new(
             r"(?i)(?:ascii|ord|unicode)\s*\(\s*(?:substr|substring|mid)\s*\((.+),\s*(\d+)\s*,\s*1\s*\)\s*\)\s*(>=|<=|!=|<>|==|=|>|<)\s*(\d{1,3})",
         )
-        .expect("valid ascii substr regex")
+        .ok()
     });
     let char_re = CHAR_SUBSTR_RE.get_or_init(|| {
         Regex::new(
             r#"(?i)(?:substr|substring|mid)\s*\((.+),\s*(\d+)\s*,\s*1\s*\)\s*(>=|<=|!=|<>|==|=|>|<|like)\s*(?:'([^']{1,4})'|"([^"]{1,4})"|0x([0-9a-fA-F]{2}))"#,
         )
-        .expect("valid char substr regex")
+        .ok()
     });
 
     let mut decoded = raw_text.to_string();
@@ -103,7 +107,7 @@ fn parse_blind_predicate(raw_text: &str) -> Option<(String, usize, String, u8, b
         || lower.contains("benchmark(")
         || lower.contains("waitfor delay");
 
-    if let Some(cap) = ascii_re.captures(&decoded) {
+    if let Some(cap) = ascii_re.as_ref().and_then(|re| re.captures(&decoded)) {
         let expr = cap.get(1)?.as_str().trim().to_string();
         let pos = cap.get(2)?.as_str().parse::<usize>().ok()?;
         let op = cap.get(3)?.as_str().to_string();
@@ -112,7 +116,7 @@ fn parse_blind_predicate(raw_text: &str) -> Option<(String, usize, String, u8, b
             return Some((expr, pos, op, val as u8, is_time));
         }
     }
-    if let Some(cap) = char_re.captures(&decoded) {
+    if let Some(cap) = char_re.as_ref().and_then(|re| re.captures(&decoded)) {
         let expr = cap.get(1)?.as_str().trim().to_string();
         let pos = cap.get(2)?.as_str().parse::<usize>().ok()?;
         let op = cap.get(3)?.as_str().to_ascii_lowercase();
@@ -130,23 +134,27 @@ fn parse_blind_predicate(raw_text: &str) -> Option<(String, usize, String, u8, b
     None
 }
 
-fn packet_delta_us(index: &CaptureIndex, req_frame: Option<u32>, resp_frame: Option<u32>) -> i64 {
+fn packet_delta_us(
+    index: &CaptureIndex,
+    req_frame: Option<u32>,
+    resp_frame: Option<u32>,
+) -> Option<i64> {
     let (Some(rq), Some(rs)) = (req_frame, resp_frame) else {
-        return 0;
+        return None;
     };
     let (Some(p_req), Some(p_resp)) = (
         index.packets.get(rq as usize),
         index.packets.get(rs as usize),
     ) else {
-        return 0;
+        return None;
     };
     if !index.packet_has_timestamp(rq as usize) || !index.packet_has_timestamp(rs as usize) {
-        return 0;
+        return None;
     }
-    p_resp.ts_rel_us.saturating_sub(p_req.ts_rel_us).max(0)
+    Some(p_resp.ts_rel_us.saturating_sub(p_req.ts_rel_us).max(0))
 }
 
-fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar> {
+fn infer_char_for_position(preds: &[(&BlindProbe, Option<bool>)]) -> Option<SqlBlindChar> {
     if preds.is_empty() {
         return None;
     }
@@ -154,11 +162,9 @@ fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar
     let last_frame = preds.last().and_then(|(p, _)| p.frame_number);
 
     // 1. Direct equality hit (`= val` evaluated true).
-    if let Some((p, _)) = preds
-        .iter()
-        .rev()
-        .find(|(p, is_true)| *is_true && matches!(p.op.as_str(), "=" | "==" | "like"))
-    {
+    if let Some((p, _)) = preds.iter().rev().find(|(p, is_true)| {
+        matches!(*is_true, Some(true)) && matches!(p.op.as_str(), "=" | "==" | "like")
+    }) {
         return Some(SqlBlindChar {
             position: pos,
             value: p.val,
@@ -170,11 +176,17 @@ fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar
     }
 
     // 2. Narrow `[lo, hi]` interval from binary search predicates.
+    // Unknown (`None`) evaluations contribute no constraint, never a fabricated `false`.
     let mut lo: i32 = 1;
     let mut hi: i32 = 127;
+    let mut saw_known = false;
     for (p, is_true) in preds {
+        let Some(truth) = *is_true else {
+            continue;
+        };
+        saw_known = true;
         let v = p.val as i32;
-        match (p.op.as_str(), *is_true) {
+        match (p.op.as_str(), truth) {
             (">", true) => lo = lo.max(v + 1),
             (">", false) => hi = hi.min(v),
             (">=", true) => lo = lo.max(v),
@@ -184,13 +196,13 @@ fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar
             ("<=", true) => hi = hi.min(v),
             ("<=", false) => lo = lo.max(v + 1),
             ("!=", false) | ("<>", false) => {
-                lo = v;
-                hi = v;
+                lo = lo.max(v);
+                hi = hi.min(v);
             }
             _ => {}
         }
     }
-    if lo == hi && (1..=127).contains(&lo) {
+    if saw_known && lo == hi && (1..=127).contains(&lo) {
         let b = lo as u8;
         return Some(SqlBlindChar {
             position: pos,
@@ -201,7 +213,7 @@ fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar
             frame_number: last_frame,
         });
     }
-    if lo < hi && hi - lo <= 2 && (32..=126).contains(&lo) {
+    if saw_known && lo < hi && hi - lo <= 2 && (32..=126).contains(&lo) {
         let b = lo as u8;
         return Some(SqlBlindChar {
             position: pos,
@@ -216,7 +228,7 @@ fn infer_char_for_position(preds: &[(&BlindProbe, bool)]) -> Option<SqlBlindChar
     if let Some((p, _)) = preds
         .iter()
         .rev()
-        .find(|(p, is_true)| *is_true && matches!(p.op.as_str(), ">" | ">="))
+        .find(|(p, is_true)| matches!(*is_true, Some(true)) && matches!(p.op.as_str(), ">" | ">="))
     {
         let b = if p.op == ">" {
             p.val.saturating_add(1)
@@ -245,6 +257,29 @@ fn display_byte(b: u8) -> String {
     }
 }
 
+fn ascii_contains_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn sql_blind_byte_prefilter(parts: &[&[u8]]) -> bool {
+    const NEEDLES: &[&[u8]] = &[
+        b"substr",
+        b"substring",
+        b"mid",
+        b"ascii",
+        b"ord",
+        b"like",
+        b"sleep",
+    ];
+    parts
+        .iter()
+        .any(|part| NEEDLES.iter().any(|needle| ascii_contains_ci(part, needle)))
+}
+
 /// Detect and recover SQL boolean-based and time-based blind injection strings.
 pub fn analyze_sql_blind(index: &CaptureIndex, txns: &[HttpTransaction]) -> Vec<SqlBlindResult> {
     analyze_sql_blind_cancellable(index, txns, None)
@@ -257,10 +292,21 @@ pub fn analyze_sql_blind_cancellable(
     cancel: Option<&AtomicBool>,
 ) -> Vec<SqlBlindResult> {
     let mut groups: BTreeMap<(String, String, String, String), Vec<BlindProbe>> = BTreeMap::new();
+    let mut total_probes = 0usize;
 
     for txn in txns {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Vec::new();
+        }
+        if total_probes >= MAX_SQL_BLIND_PROBES {
+            break;
+        }
+        if !sql_blind_byte_prefilter(&[
+            txn.path.as_bytes(),
+            txn.query.as_bytes(),
+            txn.req_body.as_slice(),
+        ]) {
+            continue;
         }
         let body_text = if txn.req_body.is_empty() {
             String::new()
@@ -272,6 +318,9 @@ pub fn analyze_sql_blind_cancellable(
             continue;
         };
         let key = (txn.host.clone(), txn.path.clone(), txn.method.clone(), expr);
+        if !groups.contains_key(&key) && groups.len() >= MAX_SQL_BLIND_GROUPS {
+            continue;
+        }
         groups.entry(key).or_default().push(BlindProbe {
             pos,
             op,
@@ -282,6 +331,7 @@ pub fn analyze_sql_blind_cancellable(
             stream_id: txn.stream_id,
             frame_number: txn.request_frame.map(|f| f.saturating_add(1)),
         });
+        total_probes += 1;
     }
 
     let mut results = Vec::new();
@@ -296,63 +346,75 @@ pub fn analyze_sql_blind_cancellable(
         let is_time = time_count * 2 >= probes.len();
         let mut notes = vec![format!("表达式：{expr}")];
 
-        let (kind, baseline_desc, evaluated): (&str, String, Vec<(&BlindProbe, bool)>) = if is_time
-        {
-            let mut deltas: Vec<i64> = probes.iter().map(|p| p.delta_us).collect();
-            deltas.sort_unstable();
-            let min_d = deltas[0];
-            let max_d = deltas[deltas.len() - 1];
-            let clear_gap = max_d.saturating_sub(min_d) >= 150_000
-                && max_d >= min_d.saturating_mul(3).max(150_000);
-            let floor_us = if clear_gap { 150_000 } else { 400_000 };
-            let thresh = (min_d + (max_d - min_d) / 2).max(floor_us);
-            if thresh < 400_000 {
-                notes.push("低延迟阈值（<400ms），结果可能受网络抖动影响".to_string());
-            }
-            let eval = probes.iter().map(|p| (p, p.delta_us >= thresh)).collect();
-            ("time", format!("延迟 >= {} ms", thresh / 1000), eval)
-        } else {
-            // Cluster response lengths to determine true vs false.
-            let mut len_counts: BTreeMap<usize, usize> = BTreeMap::new();
-            for p in &probes {
-                *len_counts.entry(p.resp_len).or_insert(0) += 1;
-            }
-            let min_len = *len_counts.keys().next().unwrap_or(&0);
-            let max_len = *len_counts.keys().next_back().unwrap_or(&0);
-            if max_len == min_len {
-                notes.push("所有响应长度相同，无法自动区分真假".to_string());
-                continue;
-            }
-            let mid = min_len + (max_len - min_len) / 2;
-            let low_count: usize = probes.iter().filter(|p| p.resp_len <= mid).count();
-            let high_count: usize = probes.len() - low_count;
-            // In typical equality probing, false responses outnumber true responses.
-            // In binary search, counts are balanced — prefer longer body (true page content).
-            let eq_probes = probes
-                .iter()
-                .filter(|p| matches!(p.op.as_str(), "=" | "==" | "like"))
-                .count();
-            let true_is_high = if eq_probes * 2 >= probes.len() {
-                high_count <= low_count
+        let (kind, baseline_desc, evaluated): (&str, String, Vec<(&BlindProbe, Option<bool>)>) =
+            if is_time {
+                let mut deltas: Vec<i64> = probes.iter().filter_map(|p| p.delta_us).collect();
+                deltas.sort_unstable();
+                let Some(&min_d) = deltas.first() else {
+                    notes.push(
+                        "缺少可用的请求/响应时间戳，无法区分时间盲注真假；结果保留位置空洞"
+                            .to_string(),
+                    );
+                    continue;
+                };
+                let max_d = deltas.last().copied().unwrap_or(min_d);
+                let clear_gap = max_d.saturating_sub(min_d) >= 150_000
+                    && max_d >= min_d.saturating_mul(3).max(150_000);
+                let floor_us = if clear_gap { 150_000 } else { 400_000 };
+                let thresh = (min_d + (max_d - min_d) / 2).max(floor_us);
+                if thresh < 400_000 {
+                    notes.push("低延迟阈值（<400ms），结果可能受网络抖动影响".to_string());
+                }
+                if probes.iter().any(|p| p.delta_us.is_none()) {
+                    notes.push("部分探针缺少时间戳，对应位置保留为空洞".to_string());
+                }
+                let eval: Vec<(&BlindProbe, Option<bool>)> = probes
+                    .iter()
+                    .map(|p| (p, p.delta_us.map(|d| d >= thresh)))
+                    .collect();
+                ("time", format!("延迟 >= {} ms", thresh / 1000), eval)
             } else {
-                true
+                // Cluster response lengths to determine true vs false.
+                let mut len_counts: BTreeMap<usize, usize> = BTreeMap::new();
+                for p in &probes {
+                    *len_counts.entry(p.resp_len).or_insert(0) += 1;
+                }
+                let min_len = len_counts.keys().next().copied().unwrap_or(0);
+                let max_len = len_counts.keys().next_back().copied().unwrap_or(0);
+                if max_len == min_len {
+                    notes.push("所有响应长度相同，无法自动区分真假".to_string());
+                    continue;
+                }
+                let mid = min_len + (max_len - min_len) / 2;
+                let low_count: usize = probes.iter().filter(|p| p.resp_len <= mid).count();
+                let high_count: usize = probes.len() - low_count;
+                // In typical equality probing, false responses outnumber true responses.
+                // In binary search, counts are balanced — prefer longer body (true page content).
+                let eq_probes = probes
+                    .iter()
+                    .filter(|p| matches!(p.op.as_str(), "=" | "==" | "like"))
+                    .count();
+                let true_is_high = if eq_probes * 2 >= probes.len() {
+                    high_count <= low_count
+                } else {
+                    true
+                };
+                let eval: Vec<(&BlindProbe, Option<bool>)> = probes
+                    .iter()
+                    .map(|p| {
+                        let is_high = p.resp_len > mid;
+                        (p, Some(is_high == true_is_high))
+                    })
+                    .collect();
+                let desc = if true_is_high {
+                    format!("响应长度 > {mid} B (最高 {max_len} B)")
+                } else {
+                    format!("响应长度 <= {mid} B (最低 {min_len} B)")
+                };
+                ("boolean", desc, eval)
             };
-            let eval: Vec<(&BlindProbe, bool)> = probes
-                .iter()
-                .map(|p| {
-                    let is_high = p.resp_len > mid;
-                    (p, is_high == true_is_high)
-                })
-                .collect();
-            let desc = if true_is_high {
-                format!("响应长度 > {mid} B (最高 {max_len} B)")
-            } else {
-                format!("响应长度 <= {mid} B (最低 {min_len} B)")
-            };
-            ("boolean", desc, eval)
-        };
 
-        let mut by_pos: BTreeMap<usize, Vec<(&BlindProbe, bool)>> = BTreeMap::new();
+        let mut by_pos: BTreeMap<usize, Vec<(&BlindProbe, Option<bool>)>> = BTreeMap::new();
         for (p, is_true) in evaluated {
             by_pos.entry(p.pos).or_default().push((p, is_true));
         }
@@ -365,12 +427,31 @@ pub fn analyze_sql_blind_cancellable(
         }
         positions.sort_by_key(|c| c.position);
 
-        let recovered: String = positions
-            .iter()
-            .filter(|c| (32..=126).contains(&c.value))
-            .map(|c| c.value as char)
-            .collect();
-
+        // Preserve position holes with `?` and distinguish approximate characters from
+        // confirmed exact/narrow ones instead of compacting the string and losing gaps.
+        let max_pos = positions.iter().map(|c| c.position).max().unwrap_or(0);
+        let mut recovered = String::new();
+        let mut approx_positions = Vec::new();
+        for pos in 1..=max_pos {
+            if let Some(ch) = positions.iter().find(|c| c.position == pos) {
+                if (32..=126).contains(&ch.value) && ch.confidence != "approx" {
+                    recovered.push(ch.value as char);
+                } else {
+                    recovered.push('?');
+                    if ch.confidence == "approx" {
+                        approx_positions.push(format!("{pos}≈{}", display_byte(ch.value)));
+                    }
+                }
+            } else {
+                recovered.push('?');
+            }
+        }
+        if !approx_positions.is_empty() {
+            notes.push(format!(
+                "近似推断位置（非确定字符，已用 ? 占位）：{}",
+                approx_positions.join(", ")
+            ));
+        }
         if !positions.is_empty() {
             let stream_id = probes.first().map(|p| p.stream_id);
             let first_frame = probes
@@ -493,62 +574,44 @@ fn try_decode_covert_with_alts(concat: &str) -> (&'static str, Vec<u8>, Vec<Stri
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '.')
         .collect();
+    let bytes = cleaned.as_bytes();
     let mut alts = Vec::new();
-    let hex_ok = if cleaned.len() >= 8
-        && cleaned.len().is_multiple_of(2)
-        && cleaned.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        hex_decode_lenient(cleaned.as_bytes()).ok()
-    } else {
-        None
-    };
+
+    let hex_syntax = bytes.len() >= 8
+        && bytes.len().is_multiple_of(2)
+        && bytes.iter().all(|b| b.is_ascii_hexdigit());
     let b32_has_padding = cleaned.ends_with('=');
-    let b32_has_digit = cleaned.bytes().any(|b| matches!(b, b'2'..=b'7'));
-    let b32_ok = if cleaned.len() >= 16
-        && cleaned
-            .bytes()
+    let b32_has_digit = bytes.iter().any(|b| matches!(b, b'2'..=b'7'));
+    let b32_syntax = bytes.len() >= 16
+        && bytes
+            .iter()
             .all(|b| matches!(b.to_ascii_uppercase(), b'A'..=b'Z' | b'2'..=b'7' | b'='))
-        && (b32_has_padding || (cleaned.len().is_multiple_of(8) && b32_has_digit))
-    {
-        base32_decode_lenient(cleaned.as_bytes())
-            .ok()
-            .filter(|b| is_plausible_decoded(b))
-    } else {
-        None
-    };
-    let b64_ok = if cleaned.len() >= 12
-        && cleaned
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='))
-    {
-        base64_decode_lenient(cleaned.as_bytes())
-            .ok()
-            .filter(|b| is_plausible_decoded(b))
-    } else {
-        None
-    };
-    if let Some(bytes) = hex_ok {
-        if is_plausible_decoded(&bytes) {
-            if let Some(b32_bytes) = b32_ok {
-                alts.push(format!("base32: {}", bytes_preview(&b32_bytes)));
-            }
-            if let Some(b64_bytes) = b64_ok {
-                alts.push(format!("base64: {}", bytes_preview(&b64_bytes)));
-            }
-            return ("hex", bytes, alts);
+        && (b32_has_padding || (bytes.len().is_multiple_of(8) && b32_has_digit));
+    let b64_syntax = bytes.len() >= 12
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_' | b'='));
+
+    // Decode in priority order, only attempting lower-priority encodings when needed.
+    if hex_syntax && let Ok(decoded) = hex_decode_lenient(bytes) {
+        if is_plausible_decoded(&decoded) {
+            return ("hex", decoded, alts);
         }
         // Decoded hex is neither known file magic nor readable UTF-8; keep it as an alternative
         // so ASCII hex-looking words like "deadbeefcafebabe" stay `raw` unless another encoding fits.
-        alts.push(format!("hex: {}", bytes_preview(&bytes)));
+        alts.push(format!("hex: {}", bytes_preview(&decoded)));
     }
-    if let Some(bytes) = b32_ok {
-        if let Some(b64_bytes) = b64_ok {
-            alts.push(format!("base64: {}", bytes_preview(&b64_bytes)));
-        }
-        return ("base32", bytes, alts);
+    if b32_syntax
+        && let Ok(decoded) = base32_decode_lenient(bytes)
+        && is_plausible_decoded(&decoded)
+    {
+        return ("base32", decoded, alts);
     }
-    if let Some(bytes) = b64_ok {
-        return ("base64", bytes, alts);
+    if b64_syntax
+        && let Ok(decoded) = base64_decode_lenient(bytes)
+        && is_plausible_decoded(&decoded)
+    {
+        return ("base64", decoded, alts);
     }
     ("raw", cleaned.into_bytes(), alts)
 }
@@ -566,6 +629,56 @@ fn bytes_preview(data: &[u8]) -> String {
     }
 }
 
+/// Bounded DNS covert-channel analysis report with explicit I/O diagnostics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DnsCovertReport {
+    pub channels: Vec<DnsCovertChannel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_error: Option<String>,
+    #[serde(default)]
+    pub read_errors: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl DnsCovertReport {
+    fn diagnostic_channel(&self) -> Option<DnsCovertChannel> {
+        let mut notes = self.notes.clone();
+        if self.io_error.is_none() && self.read_errors == 0 {
+            return None;
+        }
+        let mut text = String::new();
+        if let Some(err) = &self.io_error {
+            text.push_str(&format!("无法打开原始抓包文件：{err}"));
+        }
+        if self.read_errors > 0 {
+            if !text.is_empty() {
+                text.push('；');
+            }
+            text.push_str(&format!(
+                "扫描期间发生 {} 次数据包读取失败",
+                self.read_errors
+            ));
+        }
+        notes.push(text.clone());
+        Some(DnsCovertChannel {
+            base_domain: "[扫描诊断]".to_string(),
+            query_count: 0,
+            unique_labels: 0,
+            avg_entropy: 0.0,
+            encoding_guess: "error".to_string(),
+            raw_concat: text.chars().take(240).collect(),
+            decoded_preview: text,
+            detected_mime: None,
+            first_frame: None,
+            alt_candidates: notes,
+            payload_truncated: true,
+            raw_bytes: Vec::new(),
+        })
+    }
+}
+
 /// Detect potential DNS covert/exfiltration channels from subdomain queries.
 pub fn analyze_dns_covert(index: &CaptureIndex) -> Vec<DnsCovertChannel> {
     analyze_dns_covert_cancellable(index, None)
@@ -576,26 +689,70 @@ pub fn analyze_dns_covert_cancellable(
     index: &CaptureIndex,
     cancel: Option<&AtomicBool>,
 ) -> Vec<DnsCovertChannel> {
-    let Ok(mut file) = std::fs::File::open(&index.path) else {
-        return Vec::new();
+    let report = analyze_dns_covert_report_cancellable(index, cancel);
+    let diag = report.diagnostic_channel();
+    let mut out = report.channels;
+    if let Some(diag) = diag {
+        out.push(diag);
+    }
+    out
+}
+
+/// Cancellable DNS covert analysis returning a diagnostic report.
+pub fn analyze_dns_covert_report(index: &CaptureIndex) -> DnsCovertReport {
+    analyze_dns_covert_report_cancellable(index, None)
+}
+
+/// Cancellable variant of [`analyze_dns_covert_report`].
+pub fn analyze_dns_covert_report_cancellable(
+    index: &CaptureIndex,
+    cancel: Option<&AtomicBool>,
+) -> DnsCovertReport {
+    let mut report = DnsCovertReport::default();
+    let mut file = match index.open_verified_capture_file() {
+        Ok(file) => file,
+        Err(e) => {
+            report.io_error = Some(e.to_string());
+            report.truncated = true;
+            report.notes.push(format!(
+                "无法打开原始抓包文件（{}），DNS 隐蔽信道分析不可用：{e}",
+                index.path.display()
+            ));
+            return report;
+        }
     };
+    let mut scratch: Vec<u8> = Vec::new();
     let mut by_domain: HashMap<String, Vec<(u32, String)>> = HashMap::new();
     let mut total_entries = 0usize;
     for (idx, rec) in index.packets.iter().enumerate() {
         if idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Vec::new();
+            report.truncated = true;
+            report
+                .notes
+                .push("DNS 隐蔽信道扫描已按请求中断，结果可能不完整".to_string());
+            return report;
         }
         if rec.proto_flags & proto::DNS == 0 {
             continue;
         }
         if total_entries >= MAX_DNS_ENTRIES {
+            report.truncated = true;
+            report.notes.push(format!(
+                "DNS 查询条目达到上限（{MAX_DNS_ENTRIES}），后续条目已截断"
+            ));
             break;
         }
-        let Ok(raw) = index.read_packet_bytes_from(&mut file, idx) else {
+        scratch.clear();
+        if index
+            .read_packet_bytes_into(&mut file, idx, &mut scratch)
+            .is_err()
+        {
+            report.read_errors = report.read_errors.saturating_add(1);
             continue;
-        };
-        let parsed = parse_packet(&raw, rec.link_type);
-        let Some(qname) = parse_dns_query_qname(parsed.transport, parsed.l4_payload(&raw)) else {
+        }
+        let parsed = parse_packet(&scratch, rec.link_type);
+        let Some(qname) = parse_dns_query_qname(parsed.transport, parsed.l4_payload(&scratch))
+        else {
             continue;
         };
         let parts: Vec<&str> = qname.trim_end_matches('.').split('.').collect();
@@ -614,11 +771,22 @@ pub fn analyze_dns_covert_cancellable(
             .push((idx as u32 + 1, sub));
         total_entries += 1;
     }
+    if report.read_errors > 0 {
+        report.truncated = true;
+        report.notes.push(format!(
+            "DNS 隐蔽信道扫描期间发生 {} 次数据包读取失败，结果可能不完整",
+            report.read_errors
+        ));
+    }
 
     let mut out = Vec::new();
     for (domain, entries) in by_domain {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Vec::new();
+            report.truncated = true;
+            report
+                .notes
+                .push("DNS 隐蔽信道扫描已按请求中断，结果可能不完整".to_string());
+            return report;
         }
         let mut unique = BTreeSet::new();
         let mut ordered = Vec::new();
@@ -675,7 +843,8 @@ pub fn analyze_dns_covert_cancellable(
         });
     }
     out.sort_by_key(|a| std::cmp::Reverse(a.unique_labels));
-    out
+    report.channels = out;
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -717,6 +886,8 @@ struct IcmpSample {
     last_byte: Option<u8>,
     is_std_fill: bool,
     all_zero: bool,
+    /// FNV-1a 64-bit digest over the full ICMP payload (not just a short prefix).
+    payload_hash: u64,
     payload_prefix: Vec<u8>,
 }
 
@@ -776,8 +947,15 @@ fn parse_ipv4_icmp(
     let icmp_id = u16::from_be_bytes([icmp[4], icmp[5]]);
     let icmp_seq = u16::from_be_bytes([icmp[6], icmp[7]]);
     let payload = &icmp[8..];
+    // Inspect the full payload (not just a 4 KiB prefix) so data hidden after the prefix
+    // is neither misclassified as standard ping fill nor as all-zero.
     let is_std_fill = is_standard_ping_fill(payload);
     let all_zero = payload.iter().all(|&b| b == 0);
+    let mut payload_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in payload {
+        payload_hash ^= u64::from(b);
+        payload_hash = payload_hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     let payload_prefix = if is_std_fill || all_zero || payload.is_empty() {
         Vec::new()
     } else {
@@ -800,6 +978,7 @@ fn parse_ipv4_icmp(
         last_byte: payload.last().copied(),
         is_std_fill,
         all_zero,
+        payload_hash,
         payload_prefix,
     })
 }
@@ -850,36 +1029,45 @@ fn analyze_icmp_direction(
         } else {
             dir_suffix.to_string()
         };
-        // Deduplicate identical retransmits by (icmp_id, icmp_seq, payload_len, last_byte, prefix[..16])
-        // so ping restarts reusing the same (id, seq) with a new payload do not drop packets.
-        type IcmpDedupKey = (u16, u16, usize, Option<u8>, Vec<u8>);
+        // Deduplicate identical retransmits using a hash over the FULL payload (not only the
+        // first 16 captured bytes) so payloads differing after byte 16 are never collapsed.
+        type IcmpDedupKey = (u16, u16, usize, Option<u8>, u64);
         let mut dedup_seen: BTreeSet<IcmpDedupKey> = BTreeSet::new();
         let mut unique_samples: Vec<IcmpSample> = Vec::with_capacity(pair_samples.len());
         for s in pair_samples {
-            let sig_len = s.payload_prefix.len().min(16);
-            let sig = s.payload_prefix[..sig_len].to_vec();
-            if dedup_seen.insert((s.icmp_id, s.icmp_seq, s.payload_len, s.last_byte, sig)) {
+            if dedup_seen.insert((
+                s.icmp_id,
+                s.icmp_seq,
+                s.payload_len,
+                s.last_byte,
+                s.payload_hash,
+            )) {
                 unique_samples.push(s);
             }
         }
-        // Order by (first_frame_of_id, icmp_id, icmp_seq, frame_idx) so both constant-id
-        // out-of-order pings and varying-id sequential senders stay ordered.
-        let mut id_first_frame: HashMap<u16, usize> = HashMap::new();
+        // Split sessions per icmp_id only when the current session has already seen `s.icmp_seq`
+        // (i.e. a restarted ping reusing seq 1, 2, ... with different payload), preserving
+        // out-of-order arrivals (e.g. seq=2 before seq=1) within the same session.
+        let mut id_sessions: HashMap<u16, (u32, usize, std::collections::HashSet<u16>)> =
+            HashMap::new();
+        let mut tagged: Vec<(usize, u16, u32, &IcmpSample)> =
+            Vec::with_capacity(unique_samples.len());
         for s in &unique_samples {
-            id_first_frame
+            let entry = id_sessions
                 .entry(s.icmp_id)
-                .and_modify(|f| *f = (*f).min(s.frame_idx))
-                .or_insert(s.frame_idx);
+                .or_insert_with(|| (0, s.frame_idx, std::collections::HashSet::new()));
+            if entry.2.contains(&s.icmp_seq) {
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = s.frame_idx;
+                entry.2.clear();
+            }
+            entry.2.insert(s.icmp_seq);
+            tagged.push((entry.1, s.icmp_id, entry.0, s));
         }
-        let mut ordered: Vec<&IcmpSample> = unique_samples.iter().collect();
-        ordered.sort_by_key(|s| {
-            (
-                id_first_frame[&s.icmp_id],
-                s.icmp_id,
-                s.icmp_seq,
-                s.frame_idx,
-            )
+        tagged.sort_by_key(|(sess_first_frame, id, sess_idx, s)| {
+            (*sess_first_frame, *id, *sess_idx, s.icmp_seq, s.frame_idx)
         });
+        let ordered: Vec<&IcmpSample> = tagged.into_iter().map(|(_, _, _, s)| s).collect();
         let count = ordered.len();
 
         // Filter out multi-packet Windows `ping -l 1..7` short prefixes (`a`, `ab`, `abcd`, ...).
@@ -1065,6 +1253,60 @@ fn analyze_icmp_direction(
     }
 }
 
+/// Bounded ICMP covert-channel analysis report with explicit I/O diagnostics.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IcmpCovertReport {
+    pub results: Vec<IcmpCovertResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_error: Option<String>,
+    #[serde(default)]
+    pub read_errors: u64,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl IcmpCovertReport {
+    fn diagnostic_result(&self) -> Option<IcmpCovertResult> {
+        if self.io_error.is_none() && self.read_errors == 0 {
+            return None;
+        }
+        let mut text = String::new();
+        if let Some(err) = &self.io_error {
+            text.push_str(&format!("无法打开原始抓包文件：{err}"));
+        }
+        if self.read_errors > 0 {
+            if !text.is_empty() {
+                text.push('；');
+            }
+            text.push_str(&format!(
+                "扫描期间发生 {} 次数据包读取失败",
+                self.read_errors
+            ));
+        }
+        let mut alt = self.notes.clone();
+        alt.push(text.clone());
+        Some(IcmpCovertResult {
+            mode: if self.io_error.is_some() {
+                "io_error".to_string()
+            } else {
+                "read_error".to_string()
+            },
+            packet_count: 0,
+            encoding_guess: "error".to_string(),
+            raw_len: 0,
+            decoded_preview: text,
+            detected_mime: None,
+            alt_candidates: alt,
+            payload_truncated: true,
+            src_ip: None,
+            dst_ip: None,
+            first_frame: None,
+            decoded_bytes: Vec::new(),
+        })
+    }
+}
+
 /// Analyze ICMP Echo Request and Echo Reply packets separately for covert channels
 /// (payload concat skipping all-zero/standard fill, last-byte stego, length encoding, and TTL variation).
 pub fn analyze_icmp_covert(index: &CaptureIndex) -> Vec<IcmpCovertResult> {
@@ -1076,18 +1318,50 @@ pub fn analyze_icmp_covert_cancellable(
     index: &CaptureIndex,
     cancel: Option<&AtomicBool>,
 ) -> Vec<IcmpCovertResult> {
-    let Ok(mut file) = std::fs::File::open(&index.path) else {
-        return Vec::new();
+    let report = analyze_icmp_covert_report_cancellable(index, cancel);
+    let diag = report.diagnostic_result();
+    let mut out = report.results;
+    if let Some(diag) = diag {
+        out.push(diag);
+    }
+    out
+}
+
+/// Cancellable ICMP covert analysis returning a diagnostic report.
+pub fn analyze_icmp_covert_report(index: &CaptureIndex) -> IcmpCovertReport {
+    analyze_icmp_covert_report_cancellable(index, None)
+}
+
+/// Cancellable variant of [`analyze_icmp_covert_report`].
+pub fn analyze_icmp_covert_report_cancellable(
+    index: &CaptureIndex,
+    cancel: Option<&AtomicBool>,
+) -> IcmpCovertReport {
+    let mut report = IcmpCovertReport::default();
+    let mut file = match index.open_verified_capture_file() {
+        Ok(file) => file,
+        Err(e) => {
+            report.io_error = Some(e.to_string());
+            report.truncated = true;
+            report.notes.push(format!(
+                "无法打开原始抓包文件（{}），ICMP 隐蔽信道分析不可用：{e}",
+                index.path.display()
+            ));
+            return report;
+        }
     };
+    let mut scratch: Vec<u8> = Vec::new();
     let mut requests = Vec::new();
     let mut replies = Vec::new();
     let mut total_samples = 0usize;
     let mut sample_bytes_remaining = MAX_ICMP_SAMPLE_BYTES;
     let mut sample_count_hit = false;
     let mut sample_bytes_hit = false;
+    let mut cancelled = false;
     for (idx, rec) in index.packets.iter().enumerate() {
         if idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Vec::new();
+            cancelled = true;
+            break;
         }
         if rec.proto_flags & proto::ICMP == 0 {
             continue;
@@ -1096,12 +1370,17 @@ pub fn analyze_icmp_covert_cancellable(
             sample_count_hit = true;
             break;
         }
-        let Ok(raw) = index.read_packet_bytes_from(&mut file, idx) else {
+        scratch.clear();
+        if index
+            .read_packet_bytes_into(&mut file, idx, &mut scratch)
+            .is_err()
+        {
+            report.read_errors = report.read_errors.saturating_add(1);
             continue;
-        };
+        }
         if let Some(sample) = parse_ipv4_icmp(
             idx,
-            &raw,
+            &scratch,
             rec.link_type,
             &mut sample_bytes_remaining,
             &mut sample_bytes_hit,
@@ -1113,6 +1392,34 @@ pub fn analyze_icmp_covert_cancellable(
             }
             total_samples += 1;
         }
+    }
+    if cancelled {
+        report.truncated = true;
+        report
+            .notes
+            .push("ICMP 隐蔽信道扫描已按请求中断，结果可能不完整".to_string());
+    }
+    if report.read_errors > 0 {
+        report.truncated = true;
+        report.notes.push(format!(
+            "ICMP 隐蔽信道扫描期间发生 {} 次数据包读取失败，结果可能不完整",
+            report.read_errors
+        ));
+    }
+    if sample_count_hit {
+        report.truncated = true;
+        report.notes.push(format!(
+            "ICMP 采样包数达到上限（{MAX_ICMP_SAMPLES}），后续样本已截断"
+        ));
+    }
+    if sample_bytes_hit {
+        report.truncated = true;
+        report
+            .notes
+            .push("ICMP 采样载荷字节达到上限，部分样本载荷已截断".to_string());
+    }
+    if cancelled {
+        return report;
     }
     let mut global_concat_remaining = MAX_ICMP_CONCAT_BYTES;
     let mut results = Vec::new();
@@ -1132,7 +1439,9 @@ pub fn analyze_icmp_covert_cancellable(
         sample_bytes_hit,
         &mut results,
     );
-    results
+    report.truncated |= results.iter().any(|r| r.payload_truncated);
+    report.results = results;
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -1163,6 +1472,14 @@ pub struct UsbHidResult {
     pub mouse_endpoints: Vec<String>,
     #[serde(default)]
     pub endpoints_truncated: bool,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub read_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub mouse_points: Vec<MousePoint>,
     pub mouse_min_x: i32,
     pub mouse_max_x: i32,
@@ -1172,7 +1489,9 @@ pub struct UsbHidResult {
 
 type UsbEndpointKey = (u16, u16, u8);
 
-fn hid_payload_from_usb(raw: &[u8], link_type: u16) -> Option<(UsbEndpointKey, &[u8])> {
+/// Extract `(endpoint_key, payload, payload_truncated)` from a USB capture packet.
+/// Validates HID interrupt-IN direction/transfer type/status fields for each link type.
+fn hid_payload_from_usb(raw: &[u8], link_type: u16) -> Option<(UsbEndpointKey, &[u8], bool)> {
     match link_type {
         // Windows USBPcap
         249 => {
@@ -1180,40 +1499,75 @@ fn hid_payload_from_usb(raw: &[u8], link_type: u16) -> Option<(UsbEndpointKey, &
                 return None;
             }
             let header_len = u16::from_le_bytes([raw[0], raw[1]]) as usize;
+            let status = u32::from_le_bytes([raw[10], raw[11], raw[12], raw[13]]);
             let bus = u16::from_le_bytes([raw[17], raw[18]]);
             let device = u16::from_le_bytes([raw[19], raw[20]]);
             let endpoint = raw[21];
+            let transfer = raw[22];
             let data_len = u32::from_le_bytes([raw[23], raw[24], raw[25], raw[26]]) as usize;
+            // STATUS_SUCCESS only, INTERRUPT transfer (1), device-to-host IN endpoint.
+            if status != 0 || transfer != 1 || (endpoint & 0x80) == 0 {
+                return None;
+            }
             if data_len == 0 || header_len < 27 || header_len > raw.len() {
                 return None;
             }
-            let end = header_len.checked_add(data_len)?.min(raw.len());
-            (end > header_len).then_some(((bus, device, endpoint), &raw[header_len..end]))
+            let declared_end = header_len.checked_add(data_len)?;
+            let truncated = declared_end > raw.len();
+            let end = declared_end.min(raw.len());
+            (end > header_len).then_some((
+                (bus, device, endpoint),
+                &raw[header_len..end],
+                truncated,
+            ))
         }
         // Linux usbmon (64-byte mon_bin_hdr: len_cap at offset 36..40)
         220 => {
             if raw.len() < 64 {
                 return None;
             }
+            let event_type = raw[8];
+            let xfer_type = raw[9];
             let epnum = raw[10];
             let devnum = raw[11] as u16;
             let busnum = u16::from_le_bytes([raw[12], raw[13]]);
+            let status = i32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
             let len_cap = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]) as usize;
+            // Complete event ('C'), INTERRUPT transfer, IN endpoint, success status.
+            if event_type != b'C' || xfer_type != 1 || (epnum & 0x80) == 0 || status != 0 {
+                return None;
+            }
             if len_cap == 0 {
                 return None;
             }
-            let end = 64usize.checked_add(len_cap)?.min(raw.len());
-            (end > 64).then_some(((busnum, devnum, epnum), &raw[64..end]))
+            let declared_end = 64usize.checked_add(len_cap)?;
+            let truncated = declared_end > raw.len();
+            let end = declared_end.min(raw.len());
+            (end > 64).then_some(((busnum, devnum, epnum), &raw[64..end], truncated))
         }
         // Linux usbmon legacy (48-byte header)
         189 => {
             if raw.len() <= 48 {
                 return None;
             }
+            let event_type = raw[8];
+            let xfer_type = raw[9];
             let epnum = raw[10];
             let devnum = raw[11] as u16;
             let busnum = u16::from_le_bytes([raw[12], raw[13]]);
-            Some(((busnum, devnum, epnum), &raw[48..]))
+            let status = i32::from_le_bytes([raw[28], raw[29], raw[30], raw[31]]);
+            let declared_len = u32::from_le_bytes([raw[36], raw[37], raw[38], raw[39]]) as usize;
+            if event_type != b'C' || xfer_type != 1 || (epnum & 0x80) == 0 || status != 0 {
+                return None;
+            }
+            let captured = raw.len() - 48;
+            let take = if declared_len == 0 {
+                captured
+            } else {
+                declared_len.min(captured)
+            };
+            let truncated = declared_len > captured;
+            (take > 0).then_some(((busnum, devnum, epnum), &raw[48..48 + take], truncated))
         }
         _ => None,
     }
@@ -1307,32 +1661,62 @@ pub fn analyze_usb_hid_cancellable(
     index: &CaptureIndex,
     cancel: Option<&AtomicBool>,
 ) -> UsbHidResult {
-    let Ok(mut file) = std::fs::File::open(&index.path) else {
-        return UsbHidResult::default();
-    };
     let mut res = UsbHidResult::default();
+    let mut file = match index.open_verified_capture_file() {
+        Ok(file) => file,
+        Err(e) => {
+            res.io_error = Some(e.to_string());
+            res.truncated = true;
+            res.notes.push(format!(
+                "无法打开原始抓包文件（{}），USB HID 分析不可用：{e}",
+                index.path.display()
+            ));
+            return res;
+        }
+    };
+    let mut scratch: Vec<u8> = Vec::new();
     let mut kbd_state: HashMap<UsbEndpointKey, (bool, [u8; 6])> = HashMap::new();
     let mut mouse_pos: HashMap<UsbEndpointKey, (i32, i32)> = HashMap::new();
     let mut kbd_ep_set: BTreeSet<UsbEndpointKey> = BTreeSet::new();
     let mut mouse_ep_index: HashMap<UsbEndpointKey, u16> = HashMap::new();
     let mut hid_ep_set: BTreeSet<UsbEndpointKey> = BTreeSet::new();
+    let mut scanned_usb_packets = 0usize;
 
     for (idx, rec) in index.packets.iter().enumerate() {
         if idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            res.truncated = true;
+            res.notes
+                .push("USB HID 扫描已按请求中断，结果可能不完整".to_string());
             return res;
         }
         if !matches!(rec.link_type, 189 | 220 | 249) {
             continue;
         }
-        if res.hid_packet_count >= MAX_USB_REPORTS {
+        if res.hid_packet_count >= MAX_USB_REPORTS || scanned_usb_packets >= MAX_USB_SCANNED_PACKETS
+        {
+            res.truncated = true;
+            res.notes.push(format!(
+                "USB 报告/扫描包数达到上限（报告 {MAX_USB_REPORTS}，扫描 {MAX_USB_SCANNED_PACKETS}），后续数据已截断"
+            ));
             break;
         }
-        let Ok(raw) = index.read_packet_bytes_from(&mut file, idx) else {
+        scanned_usb_packets += 1;
+        scratch.clear();
+        if index
+            .read_packet_bytes_into(&mut file, idx, &mut scratch)
+            .is_err()
+        {
+            res.read_errors = res.read_errors.saturating_add(1);
+            res.truncated = true;
+            continue;
+        }
+        let Some((ep_key, hid, payload_truncated)) = hid_payload_from_usb(&scratch, rec.link_type)
+        else {
             continue;
         };
-        let Some((ep_key, hid)) = hid_payload_from_usb(&raw, rec.link_type) else {
-            continue;
-        };
+        if payload_truncated {
+            res.truncated = true;
+        }
         match hid.len() {
             // Boot keyboard report: [modifier, reserved(0x00), k1..k6]
             // Genuine boot keyboard reports pack active keycodes left-to-right from k1 (`hid[2]`);
@@ -1347,6 +1731,7 @@ pub fn analyze_usb_hid_cancellable(
                             && res.usb_endpoints.len() >= MAX_USB_ENDPOINTS)
                     {
                         res.endpoints_truncated = true;
+                        res.truncated = true;
                         continue;
                     }
                     let label = format!("{}:{}:0x{:02x}", ep_key.0, ep_key.1, ep_key.2);
@@ -1388,6 +1773,7 @@ pub fn analyze_usb_hid_cancellable(
                             && res.usb_endpoints.len() >= MAX_USB_ENDPOINTS)
                     {
                         res.endpoints_truncated = true;
+                        res.truncated = true;
                         continue;
                     }
                     let label = format!("{}:{}:0x{:02x}", ep_key.0, ep_key.1, ep_key.2);
@@ -1427,6 +1813,12 @@ pub fn analyze_usb_hid_cancellable(
             _ => {}
         }
     }
+    if res.read_errors > 0 {
+        res.notes.push(format!(
+            "USB HID 扫描期间发生 {} 次数据包读取失败，结果可能不完整",
+            res.read_errors
+        ));
+    }
     res
 }
 
@@ -1454,7 +1846,7 @@ mod tests {
             });
             buf.extend_from_slice(p);
         }
-        std::fs::write(&path, &buf).unwrap();
+        let _ = std::fs::write(&path, &buf);
         CaptureIndex {
             path,
             format: CaptureFormat::Pcap,
@@ -1473,6 +1865,7 @@ mod tests {
             btsnoop_flags: Vec::new(),
             max_global_bytes: 64 * 1024 * 1024,
             base_ts_us: 0,
+            capture_identity: None,
         }
     }
 
@@ -1540,6 +1933,8 @@ mod tests {
         let make_usbpcap = |payload: &[u8]| {
             let mut p = vec![0u8; 27];
             p[0..2].copy_from_slice(&27u16.to_le_bytes());
+            p[21] = 0x81; // IN endpoint
+            p[22] = 1; // interrupt transfer
             p[23..27].copy_from_slice(&(payload.len() as u32).to_le_bytes());
             p.extend_from_slice(payload);
             p
@@ -1738,14 +2133,17 @@ mod tests {
             index.packets[time_base_frame as usize + i].ts_rel_us = ts;
         }
         let res = analyze_sql_blind(&index, &txns);
-        let bin = res.iter().find(|r| r.path == "/bin").expect("missing bin");
-        assert_eq!(bin.recovered, "AB");
-        let tm = res
-            .iter()
-            .find(|r| r.path == "/sleep")
-            .expect("missing time");
-        assert_eq!(tm.kind, "time");
-        assert_eq!(tm.recovered, "Hi");
+        let bin = res.iter().find(|r| r.path == "/bin");
+        assert!(bin.is_some(), "missing bin");
+        if let Some(bin) = bin {
+            assert_eq!(bin.recovered, "AB");
+        }
+        let tm = res.iter().find(|r| r.path == "/sleep");
+        assert!(tm.is_some(), "missing time");
+        if let Some(tm) = tm {
+            assert_eq!(tm.kind, "time");
+            assert_eq!(tm.recovered, "Hi");
+        }
         let _ = std::fs::remove_file(&index.path);
     }
 
@@ -1783,6 +2181,8 @@ mod tests {
     fn usb_hid_isolates_endpoints_and_parses_usbmon_220_len_cap() {
         let make_usbmon_220 = |ep: u8, payload: &[u8]| {
             let mut p = vec![0u8; 64];
+            p[8] = b'C'; // complete event
+            p[9] = 1; // interrupt transfer
             p[10] = ep;
             p[11] = 2; // devnum
             p[12..14].copy_from_slice(&1u16.to_le_bytes()); // busnum
@@ -1860,12 +2260,18 @@ mod tests {
         let mut rem = 50_000usize;
         let mut hit = false;
         let p1 = make_eth_icmp_pkt([10, 0, 2, 1], [10, 0, 2, 2], 1, 1, &big);
-        let s1 = parse_ipv4_icmp(0, &p1, 1, &mut rem, &mut hit).unwrap();
-        assert_eq!(s1.payload_prefix.len(), 40_000);
+        let s1 = parse_ipv4_icmp(0, &p1, 1, &mut rem, &mut hit);
+        assert!(s1.is_some());
+        if let Some(s1) = s1 {
+            assert_eq!(s1.payload_prefix.len(), 40_000);
+        }
         assert!(!hit);
         let p2 = make_eth_icmp_pkt([10, 0, 2, 1], [10, 0, 2, 2], 1, 2, &big);
-        let s2 = parse_ipv4_icmp(1, &p2, 1, &mut rem, &mut hit).unwrap();
-        assert_eq!(s2.payload_prefix.len(), 10_000);
+        let s2 = parse_ipv4_icmp(1, &p2, 1, &mut rem, &mut hit);
+        assert!(s2.is_some());
+        if let Some(s2) = s2 {
+            assert_eq!(s2.payload_prefix.len(), 10_000);
+        }
         assert!(hit);
     }
 
@@ -1901,12 +2307,17 @@ mod tests {
         );
         let last_byte = res
             .iter()
-            .find(|r| r.mode.starts_with("payload_last_byte") && r.mode.contains("5.5.5.5"))
-            .expect("expected metadata-only payload_last_byte");
+            .find(|r| r.mode.starts_with("payload_last_byte") && r.mode.contains("5.5.5.5"));
         assert!(
-            !last_byte.payload_truncated,
-            "metadata-only mode must not inherit sample_bytes_hit: {last_byte:?}"
+            last_byte.is_some(),
+            "expected metadata-only payload_last_byte"
         );
+        if let Some(last_byte) = last_byte {
+            assert!(
+                !last_byte.payload_truncated,
+                "metadata-only mode must not inherit sample_bytes_hit: {last_byte:?}"
+            );
+        }
     }
 
     #[test]
@@ -1956,6 +2367,7 @@ mod tests {
             p[17..19].copy_from_slice(&1u16.to_le_bytes());
             p[19..21].copy_from_slice(&dev.to_le_bytes());
             p[21] = 0x82;
+            p[22] = 1; // interrupt transfer
             p[23..27].copy_from_slice(&3u32.to_le_bytes());
             p.extend_from_slice(&[0x00, 1, 1]);
             p

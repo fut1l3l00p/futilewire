@@ -295,125 +295,176 @@ fn url_decode_bytes_capped(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
     (out, truncated)
 }
 
-pub(crate) fn html_entity_decode(input: &str) -> String {
-    html_entity_decode_capped(input, usize::MAX).0
+fn push_char_bytes_capped(out: &mut Vec<u8>, ch: char, max_bytes: usize) -> bool {
+    let len = ch.len_utf8();
+    if out.len().saturating_add(len) > max_bytes {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    true
 }
 
+fn push_byte_capped(out: &mut Vec<u8>, byte: u8, max_bytes: usize) -> bool {
+    if out.len() >= max_bytes {
+        return false;
+    }
+    out.push(byte);
+    true
+}
+
+fn next_lossy_char(bytes: &[u8], i: usize) -> (char, usize) {
+    let rem = bytes.len().saturating_sub(i);
+    if rem == 0 {
+        return ('\u{FFFD}', 0);
+    }
+    if bytes[i] < 0x80 {
+        return (bytes[i] as char, 1);
+    }
+    let max_len = rem.min(4);
+    for len in 2..=max_len {
+        if let Ok(s) = std::str::from_utf8(&bytes[i..i + len])
+            && let Some(ch) = s.chars().next()
+            && ch.len_utf8() == len
+        {
+            return (ch, len);
+        }
+    }
+    let skip = match std::str::from_utf8(&bytes[i..i + max_len]) {
+        Err(err) => err.error_len().unwrap_or(max_len),
+        Ok(_) => 1,
+    }
+    .max(1);
+    ('\u{FFFD}', skip.min(rem))
+}
+
+pub(crate) fn html_entity_decode(input: &str) -> String {
+    let (bytes, _) = html_entity_decode_bytes_capped(input.as_bytes(), usize::MAX);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
 fn html_entity_decode_capped(input: &str, max_bytes: usize) -> (String, bool) {
-    let mut out = String::with_capacity(input.len().min(max_bytes));
-    let bytes = input.as_bytes();
+    let (bytes, truncated) = html_entity_decode_bytes_capped(input.as_bytes(), max_bytes);
+    (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+}
+
+fn decode_html_entity_char(entity: &str) -> Option<char> {
+    if let Some(num) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        u32::from_str_radix(num, 16).ok().and_then(char::from_u32)
+    } else if let Some(num) = entity.strip_prefix('#') {
+        num.parse::<u32>().ok().and_then(char::from_u32)
+    } else {
+        match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" | "rsquo" => Some('\''),
+            "nbsp" => Some(' '),
+            "sol" => Some('/'),
+            "bsol" => Some('\\'),
+            "lpar" => Some('('),
+            "rpar" => Some(')'),
+            _ => None,
+        }
+    }
+}
+
+fn html_entity_decode_bytes_capped(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
     let mut i = 0usize;
-    let mut truncated = false;
-    while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi_rel) = bytes[i..bytes.len().min(i + 12)]
+    while i < input.len() {
+        if input[i] == b'&'
+            && let Some(semi_rel) = input[i..input.len().min(i + 12)]
                 .iter()
                 .position(|&b| b == b';')
+            && let Ok(entity) = std::str::from_utf8(&input[i + 1..i + semi_rel])
+            && let Some(ch) = decode_html_entity_char(entity)
         {
-            let entity = &input[i + 1..i + semi_rel];
-            let decoded: Option<String> = if let Some(num) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
-                u32::from_str_radix(num, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string())
-            } else if let Some(num) = entity.strip_prefix('#') {
-                num.parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32)
-                    .map(|c| c.to_string())
-            } else {
-                match entity {
-                    "lt" => Some("<".to_string()),
-                    "gt" => Some(">".to_string()),
-                    "amp" => Some("&".to_string()),
-                    "quot" => Some("\"".to_string()),
-                    "apos" | "rsquo" => Some("'".to_string()),
-                    "nbsp" => Some(" ".to_string()),
-                    "sol" => Some("/".to_string()),
-                    "bsol" => Some("\\".to_string()),
-                    "lpar" => Some("(".to_string()),
-                    "rpar" => Some(")".to_string()),
-                    _ => None,
-                }
-            };
-            if let Some(rep) = decoded {
-                if out.len().saturating_add(rep.len()) > max_bytes {
-                    truncated = true;
-                    break;
-                }
-                out.push_str(&rep);
-                i += semi_rel + 1;
-                continue;
+            if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                return (out, true);
             }
+            i += semi_rel + 1;
+            continue;
         }
-        let ch = input[i..].chars().next().unwrap();
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-            truncated = true;
-            break;
+        let b = input[i];
+        if b < 0x80 {
+            if out.len() >= max_bytes {
+                return (out, true);
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            let (ch, step) = next_lossy_char(input, i);
+            if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                return (out, true);
+            }
+            i += step.max(1);
         }
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    (out, truncated)
+    (out, false)
 }
 
 pub(crate) fn unicode_unescape(input: &str) -> String {
-    unicode_unescape_capped(input, usize::MAX).0
+    let (bytes, _) = unicode_unescape_bytes_capped(input.as_bytes(), usize::MAX);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
+#[cfg(test)]
 fn unicode_unescape_capped(input: &str, max_bytes: usize) -> (String, bool) {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len().min(max_bytes));
+    let (bytes, truncated) = unicode_unescape_bytes_capped(input.as_bytes(), max_bytes);
+    (String::from_utf8_lossy(&bytes).into_owned(), truncated)
+}
+
+fn parse_hex_codepoint(bytes: &[u8]) -> Option<char> {
+    let s = std::str::from_utf8(bytes).ok()?;
+    u32::from_str_radix(s, 16).ok().and_then(char::from_u32)
+}
+
+fn unicode_unescape_bytes_capped(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
     let mut i = 0usize;
-    let mut truncated = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'u' if i + 6 <= bytes.len()
-                    && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit()) =>
+    while i < input.len() {
+        if input[i] == b'\\' && i + 1 < input.len() {
+            match input[i + 1] {
+                b'u' if i + 6 <= input.len()
+                    && input[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit()) =>
                 {
-                    if let Ok(code) = u32::from_str_radix(&input[i + 2..i + 6], 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-                            truncated = true;
-                            break;
+                    if let Some(ch) = parse_hex_codepoint(&input[i + 2..i + 6]) {
+                        if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                            return (out, true);
                         }
-                        out.push(ch);
                         i += 6;
                         continue;
                     }
                 }
-                b'u' if bytes.get(i + 2) == Some(&b'{') => {
-                    if let Some(end_rel) = bytes[i + 3..bytes.len().min(i + 12)]
+                b'u' if input.get(i + 2) == Some(&b'{') => {
+                    if let Some(end_rel) = input[i + 3..input.len().min(i + 12)]
                         .iter()
                         .position(|&b| b == b'}')
-                        && let Ok(code) = u32::from_str_radix(&input[i + 3..i + 3 + end_rel], 16)
-                        && let Some(ch) = char::from_u32(code)
+                        && input[i + 3..i + 3 + end_rel]
+                            .iter()
+                            .all(|b| b.is_ascii_hexdigit())
+                        && let Some(ch) = parse_hex_codepoint(&input[i + 3..i + 3 + end_rel])
                     {
-                        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-                            truncated = true;
-                            break;
+                        if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                            return (out, true);
                         }
-                        out.push(ch);
                         i += 3 + end_rel + 1;
                         continue;
                     }
                 }
-                b'x' if i + 4 <= bytes.len()
-                    && bytes[i + 2..i + 4].iter().all(|b| b.is_ascii_hexdigit()) =>
+                b'x' if i + 4 <= input.len()
+                    && input[i + 2..i + 4].iter().all(|b| b.is_ascii_hexdigit()) =>
                 {
-                    if let Ok(code) = u32::from_str_radix(&input[i + 2..i + 4], 16)
-                        && let Some(ch) = char::from_u32(code)
-                    {
-                        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-                            truncated = true;
-                            break;
+                    if let Some(ch) = parse_hex_codepoint(&input[i + 2..i + 4]) {
+                        if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                            return (out, true);
                         }
-                        out.push(ch);
                         i += 4;
                         continue;
                     }
@@ -421,15 +472,22 @@ fn unicode_unescape_capped(input: &str, max_bytes: usize) -> (String, bool) {
                 _ => {}
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        if out.len().saturating_add(ch.len_utf8()) > max_bytes {
-            truncated = true;
-            break;
+        let b = input[i];
+        if b < 0x80 {
+            if out.len() >= max_bytes {
+                return (out, true);
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            let (ch, step) = next_lossy_char(input, i);
+            if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                return (out, true);
+            }
+            i += step.max(1);
         }
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    (out, truncated)
+    (out, false)
 }
 
 pub(crate) fn base64_decode_lenient(input: &[u8]) -> Result<Vec<u8>, CoreError> {
@@ -570,25 +628,47 @@ pub(crate) fn strip_sql_comments(input: &str) -> String {
 }
 
 pub(crate) fn strip_sql_comments_impl(input: &str, replace_block_with_space: bool) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let (out, _) =
+        strip_sql_comments_bytes_capped(input.as_bytes(), replace_block_with_space, usize::MAX);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_sql_comments_bytes_capped(
+    bytes: &[u8],
+    replace_block_with_space: bool,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
+    let mut no_more_block_close = false;
 
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && i < bytes.len() {
-                let esc = input[i..].chars().next().unwrap();
-                out.push(esc);
-                i += esc.len_utf8();
-                continue;
-            }
-            if b == q {
-                quote = None;
+            if b < 0x80 {
+                if out.len() >= max_bytes {
+                    return (out, true);
+                }
+                out.push(b);
+                i += 1;
+                if b == b'\\' && i < bytes.len() {
+                    let (esc, step) = next_lossy_char(bytes, i);
+                    if !push_char_bytes_capped(&mut out, esc, max_bytes) {
+                        return (out, true);
+                    }
+                    i += step.max(1);
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                let (ch, step) = next_lossy_char(bytes, i);
+                if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                    return (out, true);
+                }
+                i += step.max(1);
             }
             continue;
         }
@@ -612,30 +692,52 @@ pub(crate) fn strip_sql_comments_impl(input: &str, replace_block_with_space: boo
             if has_close_on_line {
                 quote = Some(b);
             }
-            out.push(b as char);
+            if out.len() >= max_bytes {
+                return (out, true);
+            }
+            out.push(b);
             i += 1;
             continue;
         }
-        if b == b'/'
-            && bytes.get(i + 1) == Some(&b'*')
-            && let Some(end_rel) = bytes[i + 2..].windows(2).position(|w| w == b"*/")
-        {
-            let inner = &input[i + 2..i + 2 + end_rel];
-            if let Some(cond) = inner.strip_prefix('!') {
-                // Strip optional version digits in /*!50000select*/
-                let body = cond.trim_start_matches(|c: char| c.is_ascii_digit());
-                if replace_block_with_space {
-                    out.push(' ');
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') && !no_more_block_close {
+            match bytes[i + 2..].windows(2).position(|w| w == b"*/") {
+                Some(end_rel) => {
+                    let inner = &bytes[i + 2..i + 2 + end_rel];
+                    if let Some(cond) = inner.strip_prefix(&b"!"[..]) {
+                        // Strip optional version digits in /*!50000select*/
+                        let mut start = 0usize;
+                        while start < cond.len() && cond[start].is_ascii_digit() {
+                            start += 1;
+                        }
+                        let body = &cond[start..];
+                        if replace_block_with_space && !push_byte_capped(&mut out, b' ', max_bytes)
+                        {
+                            return (out, true);
+                        }
+                        if out.len().saturating_add(body.len()) > max_bytes {
+                            let take = max_bytes.saturating_sub(out.len());
+                            out.extend_from_slice(&body[..take]);
+                            return (out, true);
+                        }
+                        out.extend_from_slice(body);
+                        if replace_block_with_space && !push_byte_capped(&mut out, b' ', max_bytes)
+                        {
+                            return (out, true);
+                        }
+                    } else if replace_block_with_space
+                        && !push_byte_capped(&mut out, b' ', max_bytes)
+                    {
+                        return (out, true);
+                    }
+                    i += 2 + end_rel + 2;
+                    continue;
                 }
-                out.push_str(body);
-                if replace_block_with_space {
-                    out.push(' ');
+                None => {
+                    // No closing `*/` anywhere in the remaining input; remember this so
+                    // repeated `/*` sequences cannot rescan the tail quadratically.
+                    no_more_block_close = true;
                 }
-            } else if replace_block_with_space {
-                out.push(' ');
             }
-            i += 2 + end_rel + 2;
-            continue;
         }
         // `--` line comment (MySQL/standard SQL: followed by whitespace, control, or EOF).
         if b == b'-'
@@ -645,15 +747,17 @@ pub(crate) fn strip_sql_comments_impl(input: &str, replace_block_with_space: boo
                 None | Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
             )
         {
-            if replace_block_with_space {
-                out.push(' ');
+            if replace_block_with_space && !push_byte_capped(&mut out, b' ', max_bytes) {
+                return (out, true);
             }
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             if i < bytes.len() {
-                out.push('\n');
+                if !push_byte_capped(&mut out, b'\n', max_bytes) {
+                    return (out, true);
+                }
                 i += 1;
             }
             continue;
@@ -664,24 +768,36 @@ pub(crate) fn strip_sql_comments_impl(input: &str, replace_block_with_space: boo
             && !matches!(bytes.get(i + 1), Some(b'>' | b'-'))
             && !is_pg_bitwise_xor_hash(bytes, i)
         {
-            if replace_block_with_space {
-                out.push(' ');
+            if replace_block_with_space && !push_byte_capped(&mut out, b' ', max_bytes) {
+                return (out, true);
             }
             i += 1;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             if i < bytes.len() {
-                out.push('\n');
+                if !push_byte_capped(&mut out, b'\n', max_bytes) {
+                    return (out, true);
+                }
                 i += 1;
             }
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        if b < 0x80 {
+            if out.len() >= max_bytes {
+                return (out, true);
+            }
+            out.push(b);
+            i += 1;
+        } else {
+            let (ch, step) = next_lossy_char(bytes, i);
+            if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+                return (out, true);
+            }
+            i += step.max(1);
+        }
     }
-    out
+    (out, false)
 }
 
 fn is_pg_bitwise_xor_hash(bytes: &[u8], pos: usize) -> bool {
@@ -726,25 +842,76 @@ fn is_pg_bitwise_xor_hash(bytes: &[u8], pos: usize) -> bool {
 }
 
 pub(crate) fn normalize_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_space = false;
-    for ch in input.chars() {
+    let (out, _) = normalize_whitespace_bytes_capped(input.as_bytes(), usize::MAX);
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_whitespace_bytes_capped(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
+    let mut pending_space = false;
+    let mut i = 0usize;
+    while i < input.len() {
+        let (ch, step) = next_lossy_char(input, i);
+        i += step.max(1);
         if ch.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-                prev_space = true;
+            if !out.is_empty() {
+                pending_space = true;
             }
-        } else {
-            out.push(ch);
-            prev_space = false;
+            continue;
+        }
+        if pending_space {
+            if out.len() >= max_bytes {
+                return (out, true);
+            }
+            out.push(b' ');
+            pending_space = false;
+        }
+        if !push_char_bytes_capped(&mut out, ch, max_bytes) {
+            return (out, true);
         }
     }
-    out.trim().to_string()
+    (out, false)
+}
+
+fn gbk_to_utf8_capped(input: &[u8], max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut decoder = encoding_rs::GB18030.new_decoder_without_bom_handling();
+    let mut out = Vec::with_capacity(input.len().min(max_bytes));
+    let mut buf = [0u8; 8192];
+    let mut pos = 0usize;
+    let mut truncated = false;
+    loop {
+        let last = pos >= input.len();
+        let (result, read, written, _had_errors) =
+            decoder.decode_to_utf8(&input[pos..], &mut buf, last);
+        pos = pos.saturating_add(read);
+        if written > 0 {
+            let rem = max_bytes.saturating_sub(out.len());
+            if written > rem {
+                out.extend_from_slice(&buf[..rem]);
+                truncated = true;
+                break;
+            }
+            out.extend_from_slice(&buf[..written]);
+        }
+        match result {
+            encoding_rs::CoderResult::InputEmpty => {
+                if last {
+                    break;
+                }
+                if read == 0 && written == 0 {
+                    break;
+                }
+            }
+            encoding_rs::CoderResult::OutputFull => {}
+        }
+    }
+    (out, truncated)
 }
 
 fn cap_bytes(mut bytes: Vec<u8>, max_step_bytes: usize) -> (Vec<u8>, bool) {
     if bytes.len() > max_step_bytes {
         bytes.truncate(max_step_bytes);
+        bytes.shrink_to_fit();
         (bytes, true)
     } else {
         (bytes, false)
@@ -759,16 +926,8 @@ pub fn apply_decode_op(
 ) -> Result<(Vec<u8>, bool), CoreError> {
     match op {
         DecodeOp::UrlDecode => Ok(url_decode_bytes_capped(input, max_step_bytes)),
-        DecodeOp::HtmlEntityDecode => {
-            let (s, truncated) =
-                html_entity_decode_capped(&String::from_utf8_lossy(input), max_step_bytes);
-            Ok((s.into_bytes(), truncated))
-        }
-        DecodeOp::UnicodeUnescape => {
-            let (s, truncated) =
-                unicode_unescape_capped(&String::from_utf8_lossy(input), max_step_bytes);
-            Ok((s.into_bytes(), truncated))
-        }
+        DecodeOp::HtmlEntityDecode => Ok(html_entity_decode_bytes_capped(input, max_step_bytes)),
+        DecodeOp::UnicodeUnescape => Ok(unicode_unescape_bytes_capped(input, max_step_bytes)),
         DecodeOp::Base64Decode => base64_decode_capped(input, max_step_bytes),
         DecodeOp::Base32Decode => base32_decode_capped(input, max_step_bytes),
         DecodeOp::HexDecode => hex_decode_capped(input, max_step_bytes),
@@ -827,17 +986,12 @@ pub fn apply_decode_op(
                 .collect();
             Ok((out, truncated))
         }
-        DecodeOp::GbkToUtf8 => {
-            let (cow, _, _) = encoding_rs::GB18030.decode(input);
-            Ok(cap_bytes(cow.into_owned().into_bytes(), max_step_bytes))
-        }
+        DecodeOp::GbkToUtf8 => Ok(gbk_to_utf8_capped(input, max_step_bytes)),
         DecodeOp::StripSqlComments => {
-            let s = strip_sql_comments(&String::from_utf8_lossy(input));
-            Ok(cap_bytes(s.into_bytes(), max_step_bytes))
+            Ok(strip_sql_comments_bytes_capped(input, true, max_step_bytes))
         }
         DecodeOp::NormalizeWhitespace => {
-            let s = normalize_whitespace(&String::from_utf8_lossy(input));
-            Ok(cap_bytes(s.into_bytes(), max_step_bytes))
+            Ok(normalize_whitespace_bytes_capped(input, max_step_bytes))
         }
     }
 }
@@ -871,10 +1025,30 @@ pub fn run_decode_chain_cancellable(
             stopped_reason = Some("已取消解码".to_string());
             break;
         }
+        if idx >= limits.max_depth {
+            stopped_reason = Some(format!("达到最大解码深度 {}", limits.max_depth));
+            break;
+        }
         let in_len = current.len();
-        let (next, truncated) = apply_decode_op(&current, op, limits.max_step_bytes)?;
+        let expansion_limited = max_expanded <= limits.max_step_bytes;
+        let step_cap = limits.max_step_bytes.min(max_expanded);
+        let (next, truncated) = match apply_decode_op(&current, op, step_cap) {
+            Ok(result) => result,
+            Err(err) => {
+                stopped_reason = Some(format!("步骤 {}（{}）解码失败：{err}", idx + 1, op.label()));
+                break;
+            }
+        };
         let out_len = next.len();
         if out_len > max_expanded {
+            stopped_reason = Some(format!(
+                "超过最大膨胀倍率 {}x（步骤 {}，已丢弃该步结果并终止）",
+                limits.max_expansion_ratio,
+                idx + 1
+            ));
+            break;
+        }
+        if truncated && expansion_limited {
             stopped_reason = Some(format!(
                 "超过最大膨胀倍率 {}x（步骤 {}，已丢弃该步结果并终止）",
                 limits.max_expansion_ratio,
@@ -944,65 +1118,97 @@ fn is_zlib_magic(b: &[u8]) -> bool {
 }
 
 fn looks_like_hex_payload(b: &[u8]) -> bool {
-    let stripped: Vec<u8> = b
+    let mut it = b
         .iter()
         .copied()
-        .filter(|x| !x.is_ascii_whitespace() && *x != b':' && *x != b'-')
-        .collect();
-    let s = if stripped.starts_with(b"0x") || stripped.starts_with(b"0X") {
-        &stripped[2..]
-    } else {
-        &stripped[..]
+        .filter(|&raw| !(raw.is_ascii_whitespace() || raw == b':' || raw == b'-'))
+        .peekable();
+    let Some(first) = it.next() else {
+        return false;
     };
-    s.len() >= 8 && s.len().is_multiple_of(2) && s.iter().all(|c| c.is_ascii_hexdigit())
+    let mut hex_count = 0usize;
+    if first == b'0' && matches!(it.peek(), Some(b'x' | b'X')) {
+        it.next();
+    } else if first.is_ascii_hexdigit() {
+        hex_count += 1;
+    } else {
+        return false;
+    }
+    for raw in it {
+        if !raw.is_ascii_hexdigit() {
+            return false;
+        }
+        hex_count += 1;
+    }
+    hex_count >= 8 && hex_count.is_multiple_of(2)
 }
 
 fn looks_like_b64_payload(b: &[u8]) -> bool {
-    let stripped: Vec<u8> = b
-        .iter()
-        .copied()
-        .filter(|x| !x.is_ascii_whitespace())
-        .collect();
-    if stripped.len() < 8
-        || !stripped
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_' | b'='))
-    {
+    let mut stripped_len = 0usize;
+    let mut last = 0u8;
+    let mut has_padding = false;
+    let mut has_b64_sym = false;
+    let mut has_url_sym = false;
+    let mut has_upper = false;
+    let mut has_lower = false;
+    let mut has_digit = false;
+    for &c in b {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        if !(c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_' | b'=')) {
+            return false;
+        }
+        stripped_len += 1;
+        last = c;
+        match c {
+            b'+' | b'/' => has_b64_sym = true,
+            b'-' | b'_' => has_url_sym = true,
+            b'=' => has_padding = true,
+            b'A'..=b'Z' => has_upper = true,
+            b'a'..=b'z' => has_lower = true,
+            b'0'..=b'9' => has_digit = true,
+            _ => {}
+        }
+    }
+    if stripped_len < 8 {
         return false;
     }
-    let has_padding = stripped.ends_with(b"=");
-    let has_b64_sym = stripped.contains(&b'+') || stripped.contains(&b'/');
-    let has_url_sym = stripped.contains(&b'-') || stripped.contains(&b'_');
+    has_padding = has_padding && last == b'=';
     if has_padding || has_b64_sym {
         return true;
     }
-    if !stripped.len().is_multiple_of(4) || stripped.len() < 16 {
+    if !stripped_len.is_multiple_of(4) || stripped_len < 16 {
         return false;
     }
-    let has_upper = stripped.iter().any(|c| c.is_ascii_uppercase());
-    let has_lower = stripped.iter().any(|c| c.is_ascii_lowercase());
-    let has_digit = stripped.iter().any(|c| c.is_ascii_digit());
     let classes = (has_upper as u8) + (has_lower as u8) + (has_digit as u8) + (has_url_sym as u8);
     // Avoid treating plain single-case words or uniform strings as Base64.
     classes >= 2 && (has_upper || has_digit || has_url_sym)
 }
 
 fn looks_like_b32_payload(b: &[u8]) -> bool {
-    let stripped: Vec<u8> = b
-        .iter()
-        .copied()
-        .filter(|x| !x.is_ascii_whitespace())
-        .collect();
-    if stripped.len() < 16
-        || !stripped
-            .iter()
-            .all(|c| matches!(c.to_ascii_uppercase(), b'A'..=b'Z' | b'2'..=b'7' | b'='))
-    {
+    let mut stripped_len = 0usize;
+    let mut last = 0u8;
+    let mut has_digit = false;
+    for &c in b {
+        if c.is_ascii_whitespace() {
+            continue;
+        }
+        let u = c.to_ascii_uppercase();
+        if !matches!(u, b'A'..=b'Z' | b'2'..=b'7' | b'=') {
+            return false;
+        }
+        stripped_len += 1;
+        last = c;
+        if matches!(c, b'2'..=b'7') {
+            has_digit = true;
+        }
+    }
+    if stripped_len < 16 {
         return false;
     }
-    let has_padding = stripped.ends_with(b"=");
-    let has_digit = stripped.iter().any(|c| matches!(c, b'2'..=b'7'));
-    has_padding || (stripped.len().is_multiple_of(8) && has_digit)
+    let has_padding = last == b'=';
+    has_padding || (stripped_len.is_multiple_of(8) && has_digit)
 }
 
 /// Automatically detect and recursively peel layered encodings up to `limits`.
@@ -1025,6 +1231,8 @@ pub fn auto_decode_cancellable(
         input_truncated.then(|| format!("输入超过单步上限 {} 字节，已截断", limits.max_step_bytes));
     let orig_len = input.len().max(1);
     let max_expanded = orig_len.saturating_mul(limits.max_expansion_ratio.max(1));
+    let step_cap = limits.max_step_bytes.min(max_expanded);
+    let expansion_limited = max_expanded <= limits.max_step_bytes;
 
     for depth in 0..limits.max_depth {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1038,8 +1246,7 @@ pub fn auto_decode_cancellable(
 
         // 1. Binary compression magics take highest priority.
         if is_gzip_magic(&current) {
-            if let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::GzipDecompress, limits.max_step_bytes)
+            if let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::GzipDecompress, step_cap)
                 && !out.is_empty()
             {
                 let digest = sha256_digest(&out);
@@ -1048,8 +1255,7 @@ pub fn auto_decode_cancellable(
                 }
             }
         } else if is_zstd_magic(&current) {
-            if let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::ZstdDecompress, limits.max_step_bytes)
+            if let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::ZstdDecompress, step_cap)
                 && !out.is_empty()
             {
                 let digest = sha256_digest(&out);
@@ -1058,11 +1264,8 @@ pub fn auto_decode_cancellable(
                 }
             }
         } else if is_zlib_magic(&current)
-            && let Ok((out, trunc)) = apply_decode_op(
-                &current,
-                &DecodeOp::DeflateDecompress,
-                limits.max_step_bytes,
-            )
+            && let Ok((out, trunc)) =
+                apply_decode_op(&current, &DecodeOp::DeflateDecompress, step_cap)
             && !out.is_empty()
         {
             let digest = sha256_digest(&out);
@@ -1074,8 +1277,7 @@ pub fn auto_decode_cancellable(
         // 2. Escape / text encodings.
         if chosen.is_none()
             && current.contains(&b'%')
-            && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::UrlDecode, limits.max_step_bytes)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::UrlDecode, step_cap)
             && out != current
         {
             let digest = sha256_digest(&out);
@@ -1086,7 +1288,7 @@ pub fn auto_decode_cancellable(
         if chosen.is_none()
             && (current.windows(2).any(|w| w == b"\\u" || w == b"\\x"))
             && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::UnicodeUnescape, limits.max_step_bytes)
+                apply_decode_op(&current, &DecodeOp::UnicodeUnescape, step_cap)
             && out != current
         {
             let digest = sha256_digest(&out);
@@ -1098,7 +1300,7 @@ pub fn auto_decode_cancellable(
             && current.contains(&b'&')
             && current.contains(&b';')
             && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::HtmlEntityDecode, limits.max_step_bytes)
+                apply_decode_op(&current, &DecodeOp::HtmlEntityDecode, step_cap)
             && out != current
         {
             let digest = sha256_digest(&out);
@@ -1109,8 +1311,7 @@ pub fn auto_decode_cancellable(
         // 3. Whole-buffer Hex / Base64 / Base32 (require valid UTF-8 readable result or compression magic).
         if chosen.is_none()
             && looks_like_hex_payload(&current)
-            && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::HexDecode, limits.max_step_bytes)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::HexDecode, step_cap)
             && (is_mostly_readable(&out)
                 || is_gzip_magic(&out)
                 || is_zstd_magic(&out)
@@ -1123,8 +1324,7 @@ pub fn auto_decode_cancellable(
         }
         if chosen.is_none()
             && looks_like_b64_payload(&current)
-            && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::Base64Decode, limits.max_step_bytes)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::Base64Decode, step_cap)
             && (is_mostly_readable(&out)
                 || is_gzip_magic(&out)
                 || is_zstd_magic(&out)
@@ -1137,8 +1337,7 @@ pub fn auto_decode_cancellable(
         }
         if chosen.is_none()
             && looks_like_b32_payload(&current)
-            && let Ok((out, trunc)) =
-                apply_decode_op(&current, &DecodeOp::Base32Decode, limits.max_step_bytes)
+            && let Ok((out, trunc)) = apply_decode_op(&current, &DecodeOp::Base32Decode, step_cap)
             && (is_mostly_readable(&out)
                 || is_gzip_magic(&out)
                 || is_zstd_magic(&out)
@@ -1156,6 +1355,14 @@ pub fn auto_decode_cancellable(
         let in_len = current.len();
         let out_len = next.len();
         if out_len > max_expanded {
+            stopped_reason = Some(format!(
+                "超过最大膨胀倍率 {}x（深度 {}）",
+                limits.max_expansion_ratio,
+                depth + 1
+            ));
+            break;
+        }
+        if truncated && expansion_limited {
             stopped_reason = Some(format!(
                 "超过最大膨胀倍率 {}x（深度 {}）",
                 limits.max_expansion_ratio,
@@ -1218,6 +1425,7 @@ pub fn decode_stream_segments_cancellable(
             break;
         }
         let rem = DEFAULT_MAX_STREAM_TOTAL_BYTES - total_bytes;
+        let step_is_bottleneck = limits.max_step_bytes < rem;
         let cap = limits.max_step_bytes.min(rem);
         let seg_limits = DecodeLimits {
             max_depth: limits.max_depth,
@@ -1238,10 +1446,17 @@ pub fn decode_stream_segments_cancellable(
             )
         };
         if seg.data.len() > cap && res.stopped_reason.is_none() {
-            res.stopped_reason = Some(format!(
-                "受流总量预算限制，该段已截断至 {cap} 字节（原始 {} 字节）",
-                seg.data.len()
-            ));
+            res.stopped_reason = Some(if step_is_bottleneck {
+                format!(
+                    "受单步上限限制，该段已截断至 {cap} 字节（原始 {} 字节）",
+                    seg.data.len()
+                )
+            } else {
+                format!(
+                    "受流总量预算限制，该段已截断至 {cap} 字节（原始 {} 字节）",
+                    seg.data.len()
+                )
+            });
         }
         total_bytes = total_bytes.saturating_add(res.final_bytes.len());
         out.push((seg.is_b2a, res));

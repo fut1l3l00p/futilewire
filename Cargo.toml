@@ -46,3 +46,10 @@ egui = "0.38"
 egui_extras = { version = "0.38", features = ["default"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
 rfd = "0.18"
+
+[workspace.lints.clippy]
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"

@@ -6,13 +6,13 @@
 //! - Linktypes: Ethernet (1), Linux SLL (113), Linux SLL2 (276)
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::File;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{CaptureIndex, proto};
+use crate::model::{CaptureIndex, TransportProto, proto};
+use crate::protocols::parse_packet_meta;
 
 pub const MAX_ARP_IPS: usize = 16_384;
 pub const MAX_MACS_PER_IP: usize = 8;
@@ -221,54 +221,12 @@ fn parse_dhcpv6_server_duid(udp_payload: &[u8]) -> Option<(u8, Option<String>)> 
     Some((msg_type, server_duid))
 }
 
-fn parse_ipv6_l4(l3: &[u8]) -> Option<(Ipv6Addr, Ipv6Addr, u8, &[u8])> {
-    if l3.len() < 40 || (l3[0] >> 4) != 6 {
-        return None;
-    }
-    let payload_len = u16::from_be_bytes([l3[4], l3[5]]) as usize;
-    let end = 40usize.saturating_add(payload_len).min(l3.len());
-    let src_bytes: [u8; 16] = l3[8..24].try_into().ok()?;
-    let dst_bytes: [u8; 16] = l3[24..40].try_into().ok()?;
-    let src = Ipv6Addr::from(src_bytes);
-    let dst = Ipv6Addr::from(dst_bytes);
-    let mut nh = l3[6];
-    let mut off = 40usize;
-    for _ in 0..8 {
-        match nh {
-            0 | 43 | 60 => {
-                if off + 2 > end {
-                    return None;
-                }
-                let next_nh = l3[off];
-                let ext_len = (l3[off + 1] as usize + 1) * 8;
-                off = off.checked_add(ext_len)?;
-                if off > end {
-                    return None;
-                }
-                nh = next_nh;
-            }
-            44 => {
-                if off + 8 > end {
-                    return None;
-                }
-                let frag_off = u16::from_be_bytes([l3[off + 2], l3[off + 3]]) & 0xfff8;
-                if frag_off != 0 {
-                    return None;
-                }
-                nh = l3[off];
-                off += 8;
-            }
-            _ => break,
-        }
-    }
-    Some((src, dst, nh, &l3[off..end]))
-}
-
 struct ArpTrack {
     macs: Vec<[u8; 6]>,
     last_mac: [u8; 6],
     mac_changes: u64,
     gratuitous_count: u64,
+    eth_arp_mismatch_count: u64,
     first_frame: u32,
     last_frame: u32,
 }
@@ -406,16 +364,37 @@ fn analyze_lan_anomalies_with_limits(
     let mut read_errors = 0u64;
     let mut notes = Vec::new();
 
-    let needs_scan = index.packets.iter().any(|r| {
-        is_supported_linktype(r.link_type)
-            && (r.proto_flags & (proto::ARP | proto::UDP | proto::ICMP) != 0)
-    });
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return LanAnomalyReport {
+            truncated: true,
+            notes: vec!["扫描已取消，返回部分结果。".to_string()],
+            ..Default::default()
+        };
+    }
+
+    let mut needs_scan = false;
+    for (idx, rec) in index.packets.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return LanAnomalyReport {
+                truncated: true,
+                notes: vec!["扫描已取消，返回部分结果。".to_string()],
+                ..Default::default()
+            };
+        }
+        if is_supported_linktype(rec.link_type)
+            && (rec.proto_flags & (proto::ARP | proto::UDP | proto::ICMP) != 0)
+        {
+            needs_scan = true;
+            break;
+        }
+        let _ = idx;
+    }
 
     if !needs_scan {
         return LanAnomalyReport::default();
     }
 
-    let mut file = match File::open(&index.path) {
+    let mut file = match index.open_verified_capture_file() {
         Ok(f) => f,
         Err(_) => {
             return LanAnomalyReport {
@@ -426,8 +405,11 @@ fn analyze_lan_anomalies_with_limits(
         }
     };
 
+    let mut cancelled = false;
+    let mut scratch = Vec::new();
     for (idx, rec) in index.packets.iter().enumerate() {
-        if (idx & 0x3ff) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
             notes.push("扫描已取消，返回部分结果。".to_string());
             break;
         }
@@ -437,14 +419,15 @@ fn analyze_lan_anomalies_with_limits(
         if rec.proto_flags & (proto::ARP | proto::UDP | proto::ICMP) == 0 {
             continue;
         }
-        let raw = match index.read_packet_bytes_from(&mut file, idx) {
-            Ok(b) => b,
-            Err(_) => {
-                read_errors = read_errors.saturating_add(1);
-                continue;
-            }
-        };
-        let Some((eth_src_mac, ethertype, l3)) = strip_l2_and_vlans(&raw, rec.link_type) else {
+        if index
+            .read_packet_bytes_into(&mut file, idx, &mut scratch)
+            .is_err()
+        {
+            read_errors = read_errors.saturating_add(1);
+            continue;
+        }
+        let raw: &[u8] = scratch.as_slice();
+        let Some((eth_src_mac, ethertype, l3)) = strip_l2_and_vlans(raw, rec.link_type) else {
             continue;
         };
         let frame_1b = (idx as u32).saturating_add(1);
@@ -473,6 +456,9 @@ fn analyze_lan_anomalies_with_limits(
                     continue;
                 }
                 let is_gratuitous = sender_ip == target_ip;
+                // L2 Ethernet source MAC vs. ARP sender hardware address mismatch is a
+                // classic ARP spoofing indicator (e.g. crafted ARP payload with foreign MAC).
+                let eth_arp_mismatch = !is_ignored_mac(eth_src_mac) && eth_src_mac != sender_mac;
 
                 if let Some(entry) = arp_map.get_mut(&sender_ip) {
                     if entry.last_mac != sender_mac {
@@ -484,6 +470,10 @@ fn analyze_lan_anomalies_with_limits(
                     }
                     if is_gratuitous {
                         entry.gratuitous_count = entry.gratuitous_count.saturating_add(1);
+                    }
+                    if eth_arp_mismatch {
+                        entry.eth_arp_mismatch_count =
+                            entry.eth_arp_mismatch_count.saturating_add(1);
                     }
                     if frame_1b < entry.first_frame {
                         entry.first_frame = frame_1b;
@@ -499,6 +489,7 @@ fn analyze_lan_anomalies_with_limits(
                             last_mac: sender_mac,
                             mac_changes: 0,
                             gratuitous_count: u64::from(is_gratuitous),
+                            eth_arp_mismatch_count: u64::from(eth_arp_mismatch),
                             first_frame: frame_1b,
                             last_frame: frame_1b,
                         },
@@ -509,36 +500,23 @@ fn analyze_lan_anomalies_with_limits(
             }
             // IPv4
             0x0800 => {
-                if l3.len() < 20 || (l3[0] >> 4) != 4 {
+                let parsed = parse_packet_meta(raw, rec.link_type);
+                let Some(IpAddr::V4(src_ip)) = parsed.src_ip else {
                     continue;
-                }
-                let ihl = ((l3[0] & 0x0f) as usize) * 4;
-                if ihl < 20 || l3.len() < ihl {
+                };
+                let Some(IpAddr::V4(dst_ip)) = parsed.dst_ip else {
                     continue;
-                }
-                let total_len = (u16::from_be_bytes([l3[2], l3[3]]) as usize).min(l3.len());
-                if total_len < ihl {
-                    continue;
-                }
-                let src_ip = Ipv4Addr::new(l3[12], l3[13], l3[14], l3[15]);
-                let dst_ip = Ipv4Addr::new(l3[16], l3[17], l3[18], l3[19]);
-                let l4 = &l3[ihl..total_len];
-                match l3[9] {
+                };
+                match parsed.transport {
                     // UDP -> check DHCPv4 (67/68)
-                    17 => {
-                        if l4.len() < 8 {
+                    Some(TransportProto::Udp) => {
+                        let (Some(sport), Some(dport)) = (parsed.src_port, parsed.dst_port) else {
                             continue;
-                        }
-                        let sport = u16::from_be_bytes([l4[0], l4[1]]);
-                        let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                        };
                         if !matches!((sport, dport), (67, 68) | (68, 67) | (67, 67)) {
                             continue;
                         }
-                        let udp_len = (u16::from_be_bytes([l4[4], l4[5]]) as usize).min(l4.len());
-                        if udp_len < 8 {
-                            continue;
-                        }
-                        let Some(info) = parse_dhcpv4_options(&l4[8..udp_len]) else {
+                        let Some(info) = parse_dhcpv4_options(parsed.l4_payload(raw)) else {
                             continue;
                         };
                         let Some(msg_type) = info.msg_type else {
@@ -593,7 +571,19 @@ fn analyze_lan_anomalies_with_limits(
                         }
                     }
                     // ICMP Redirect (Type 5, Codes 0..=3)
-                    1 => {
+                    Some(TransportProto::Icmp) => {
+                        let Some(start) = parsed.l4_payload_offset.checked_sub(4) else {
+                            continue;
+                        };
+                        let Some(end) = start
+                            .checked_add(4)
+                            .and_then(|s| s.checked_add(parsed.l4_payload_len))
+                        else {
+                            continue;
+                        };
+                        let Some(l4) = raw.get(start..end) else {
+                            continue;
+                        };
                         if l4.len() < 8 || l4[0] != 5 || l4[1] > 3 {
                             continue;
                         }
@@ -639,26 +629,24 @@ fn analyze_lan_anomalies_with_limits(
             }
             // IPv6 (DHCPv6 + ICMPv6 Redirect)
             0x86dd => {
-                let Some((src_ip, dst_ip, nh, l4)) = parse_ipv6_l4(l3) else {
+                let parsed = parse_packet_meta(raw, rec.link_type);
+                let Some(IpAddr::V6(src_ip)) = parsed.src_ip else {
                     continue;
                 };
-                match nh {
+                let Some(IpAddr::V6(dst_ip)) = parsed.dst_ip else {
+                    continue;
+                };
+                match parsed.transport {
                     // UDP -> check DHCPv6 (546/547)
-                    17 => {
-                        if l4.len() < 8 {
+                    Some(TransportProto::Udp) => {
+                        let (Some(sport), Some(dport)) = (parsed.src_port, parsed.dst_port) else {
                             continue;
-                        }
-                        let sport = u16::from_be_bytes([l4[0], l4[1]]);
-                        let dport = u16::from_be_bytes([l4[2], l4[3]]);
+                        };
                         if !matches!((sport, dport), (547, 546) | (546, 547) | (547, 547)) {
                             continue;
                         }
-                        let udp_len = (u16::from_be_bytes([l4[4], l4[5]]) as usize).min(l4.len());
-                        if udp_len < 12 {
-                            continue;
-                        }
                         let Some((msg_type, server_duid)) =
-                            parse_dhcpv6_server_duid(&l4[8..udp_len])
+                            parse_dhcpv6_server_duid(parsed.l4_payload(raw))
                         else {
                             continue;
                         };
@@ -694,7 +682,19 @@ fn analyze_lan_anomalies_with_limits(
                         }
                     }
                     // ICMPv6 Redirect (Type 137, Code 0)
-                    58 => {
+                    Some(TransportProto::Icmp) => {
+                        let Some(start) = parsed.l4_payload_offset.checked_sub(4) else {
+                            continue;
+                        };
+                        let Some(end) = start
+                            .checked_add(4)
+                            .and_then(|s| s.checked_add(parsed.l4_payload_len))
+                        else {
+                            continue;
+                        };
+                        let Some(l4) = raw.get(start..end) else {
+                            continue;
+                        };
                         if l4.len() < 40 || l4[0] != 137 || l4[1] != 0 {
                             continue;
                         }
@@ -744,8 +744,9 @@ fn analyze_lan_anomalies_with_limits(
         .into_iter()
         .filter_map(|(ip, track)| {
             let is_gateway_hint = dhcp_routers.contains(&ip) || is_default_gateway_heuristic(ip);
-            let is_spoof_suspected =
-                track.macs.len() >= 2 || track.gratuitous_count >= GRATUITOUS_ARP_FLOOD_THRESHOLD;
+            let is_spoof_suspected = track.macs.len() >= 2
+                || track.gratuitous_count >= GRATUITOUS_ARP_FLOOD_THRESHOLD
+                || track.eth_arp_mismatch_count > 0;
             if is_spoof_suspected {
                 Some(ArpAnomalyEntry {
                     ip: ip.to_string(),
@@ -820,8 +821,12 @@ fn analyze_lan_anomalies_with_limits(
             .then_with(|| a.first_frame.cmp(&b.first_frame))
     });
 
-    let truncated =
-        arp_truncated || dhcp_truncated || dhcpv6_truncated || icmp_truncated || icmpv6_truncated;
+    let truncated = cancelled
+        || arp_truncated
+        || dhcp_truncated
+        || dhcpv6_truncated
+        || icmp_truncated
+        || icmpv6_truncated;
     if arp_truncated {
         notes.push(format!(
             "ARP 跟踪 IP 达到上限 {MAX_ARP_IPS}，部分新 IP 已截断。"

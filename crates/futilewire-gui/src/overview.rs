@@ -470,6 +470,32 @@ pub fn paint_interactive_timeline(
     action
 }
 
+#[derive(Default)]
+struct EndpointAcc {
+    tx_pkts: u64,
+    tx_bytes: u64,
+    rx_pkts: u64,
+    rx_bytes: u64,
+    flows: u32,
+    peers: HashSet<IpAddr>,
+}
+
+fn endpoint_index(
+    ip_to_idx: &mut HashMap<IpAddr, usize>,
+    ep_ips: &mut Vec<IpAddr>,
+    ep_accs: &mut Vec<EndpointAcc>,
+    ip: IpAddr,
+) -> usize {
+    if let Some(&idx) = ip_to_idx.get(&ip) {
+        return idx;
+    }
+    let idx = ep_accs.len();
+    ip_to_idx.insert(ip, idx);
+    ep_ips.push(ip);
+    ep_accs.push(EndpointAcc::default());
+    idx
+}
+
 impl OverviewStats {
     pub fn compute(index: &CaptureIndex) -> Self {
         let total_packets = index.packets.len() as u64;
@@ -503,23 +529,22 @@ impl OverviewStats {
             "1515+ B",
         ];
 
-        // Stream wire byte accumulator & per-endpoint accumulator
+        // Stream wire byte accumulator & per-endpoint accumulator. Endpoints are
+        // registered once and addressed by dense index so the per-packet hot loop
+        // avoids repeated default-hash lookups.
         let mut stream_wire_bytes: Vec<u64> = vec![0; index.streams.len()];
         let mut stream_id_to_pos: HashMap<u32, usize> = HashMap::with_capacity(index.streams.len());
+        let mut ip_to_idx: HashMap<IpAddr, usize> =
+            HashMap::with_capacity(index.streams.len().saturating_mul(2).min(1_048_576));
+        let mut ep_ips: Vec<IpAddr> = Vec::new();
+        let mut ep_accs: Vec<EndpointAcc> = Vec::new();
+        let mut stream_ep_idx: Vec<(usize, usize)> = Vec::with_capacity(index.streams.len());
         for (pos, s) in index.streams.iter().enumerate() {
             stream_id_to_pos.insert(s.id, pos);
+            let src_idx = endpoint_index(&mut ip_to_idx, &mut ep_ips, &mut ep_accs, s.src_ip);
+            let dst_idx = endpoint_index(&mut ip_to_idx, &mut ep_ips, &mut ep_accs, s.dst_ip);
+            stream_ep_idx.push((src_idx, dst_idx));
         }
-
-        #[derive(Default)]
-        struct EpAcc {
-            tx_pkts: u64,
-            tx_bytes: u64,
-            rx_pkts: u64,
-            rx_bytes: u64,
-            flows: HashSet<u32>,
-            peers: HashSet<IpAddr>,
-        }
-        let mut ep_map: HashMap<IpAddr, EpAcc> = HashMap::new();
 
         for (idx, rec) in index.packets.iter().enumerate() {
             let b = rec.origlen as u64;
@@ -605,34 +630,64 @@ impl OverviewStats {
                 && let Some(&pos) = stream_id_to_pos.get(&rec.stream_id)
             {
                 stream_wire_bytes[pos] += b;
-                let s = &index.streams[pos];
                 let is_b2a = index.packet_is_b2a_fast(idx);
-                let (src, dst) = if is_b2a {
-                    (s.dst_ip, s.src_ip)
+                let (a_idx, b_idx) = stream_ep_idx[pos];
+                let (src_idx, dst_idx) = if is_b2a {
+                    (b_idx, a_idx)
                 } else {
-                    (s.src_ip, s.dst_ip)
+                    (a_idx, b_idx)
                 };
-                let src_acc = ep_map.entry(src).or_default();
-                src_acc.tx_pkts += 1;
-                src_acc.tx_bytes += b;
-                src_acc.flows.insert(s.id);
-                src_acc.peers.insert(dst);
+                if src_idx == dst_idx {
+                    // Self-loop (src == dst): count the packet once instead of as both tx and rx.
+                    let acc = &mut ep_accs[src_idx];
+                    acc.tx_pkts += 1;
+                    acc.tx_bytes += b;
+                } else {
+                    let src_acc = &mut ep_accs[src_idx];
+                    src_acc.tx_pkts += 1;
+                    src_acc.tx_bytes += b;
 
-                let dst_acc = ep_map.entry(dst).or_default();
-                dst_acc.rx_pkts += 1;
-                dst_acc.rx_bytes += b;
-                dst_acc.flows.insert(s.id);
-                dst_acc.peers.insert(src);
+                    let dst_acc = &mut ep_accs[dst_idx];
+                    dst_acc.rx_pkts += 1;
+                    dst_acc.rx_bytes += b;
+                }
             } else if let Some(&(src, dst)) = index.non_stream_endpoints.get(&(idx as u32)) {
-                let src_acc = ep_map.entry(src).or_default();
-                src_acc.tx_pkts += 1;
-                src_acc.tx_bytes += b;
-                src_acc.peers.insert(dst);
+                let src_idx = endpoint_index(&mut ip_to_idx, &mut ep_ips, &mut ep_accs, src);
+                let dst_idx = endpoint_index(&mut ip_to_idx, &mut ep_ips, &mut ep_accs, dst);
+                if src_idx == dst_idx {
+                    let acc = &mut ep_accs[src_idx];
+                    acc.tx_pkts += 1;
+                    acc.tx_bytes += b;
+                    acc.peers.insert(dst);
+                } else {
+                    let src_acc = &mut ep_accs[src_idx];
+                    src_acc.tx_pkts += 1;
+                    src_acc.tx_bytes += b;
+                    src_acc.peers.insert(dst);
 
-                let dst_acc = ep_map.entry(dst).or_default();
-                dst_acc.rx_pkts += 1;
-                dst_acc.rx_bytes += b;
-                dst_acc.peers.insert(src);
+                    let dst_acc = &mut ep_accs[dst_idx];
+                    dst_acc.rx_pkts += 1;
+                    dst_acc.rx_bytes += b;
+                    dst_acc.peers.insert(src);
+                }
+            }
+        }
+
+        // Aggregate per-endpoint flow and peer counts once per stream instead of
+        // inserting into HashSets for every packet (millions of packets scale).
+        for (s, &(src_idx, dst_idx)) in index.streams.iter().zip(stream_ep_idx.iter()) {
+            if src_idx == dst_idx {
+                let acc = &mut ep_accs[src_idx];
+                acc.flows = acc.flows.saturating_add(1);
+                acc.peers.insert(s.dst_ip);
+            } else {
+                let src_acc = &mut ep_accs[src_idx];
+                src_acc.flows = src_acc.flows.saturating_add(1);
+                src_acc.peers.insert(s.dst_ip);
+
+                let dst_acc = &mut ep_accs[dst_idx];
+                dst_acc.flows = dst_acc.flows.saturating_add(1);
+                dst_acc.peers.insert(s.src_ip);
             }
         }
 
@@ -672,15 +727,8 @@ impl OverviewStats {
         push_h(&mut hierarchy, 1, "USB 捕获", "USB", "", usb_c);
         push_h(&mut hierarchy, 1, "IEEE 802.11", "802.11", "", wifi_c);
         push_h(&mut hierarchy, 1, "Bluetooth HCI", "Bluetooth", "", bt_c);
-        push_h(
-            &mut hierarchy,
-            2,
-            "IPv4",
-            "IPv4",
-            "ip.addr != 0.0.0.0",
-            ipv4_c,
-        );
-        push_h(&mut hierarchy, 2, "IPv6", "IPv6", "", ipv6_c);
+        push_h(&mut hierarchy, 2, "IPv4", "IPv4", "ip", ipv4_c);
+        push_h(&mut hierarchy, 2, "IPv6", "IPv6", "ipv6", ipv6_c);
         push_h(&mut hierarchy, 2, "ARP", "ARP", "arp", arp_c);
         push_h(&mut hierarchy, 3, "TCP", "TCP", "tcp", tcp_c);
         push_h(&mut hierarchy, 4, "HTTP", "HTTP", "http", http_c);
@@ -692,8 +740,9 @@ impl OverviewStats {
         push_h(&mut hierarchy, 3, "ICMP", "ICMP", "icmp", icmp_c);
 
         // Endpoints table
-        let mut endpoints: Vec<EndpointRow> = ep_map
+        let mut endpoints: Vec<EndpointRow> = ep_ips
             .into_iter()
+            .zip(ep_accs)
             .map(|(ip, acc)| {
                 let packets = acc.tx_pkts + acc.rx_pkts;
                 let total_bytes = acc.tx_bytes + acc.rx_bytes;
@@ -715,7 +764,7 @@ impl OverviewStats {
                     rx_packets: acc.rx_pkts,
                     rx_bytes: acc.rx_bytes,
                     tx_rx_ratio: ratio,
-                    flow_count: acc.flows.len() as u32,
+                    flow_count: acc.flows,
                     peer_count: acc.peers.len() as u32,
                 }
             })
@@ -841,30 +890,42 @@ impl OverviewStats {
     }
 }
 
+fn classify_ipv4_scope(v4: std::net::Ipv4Addr) -> IpScope {
+    let o = v4.octets();
+    if v4.is_loopback() {
+        IpScope::Loopback
+    } else if v4.is_multicast() || v4.is_broadcast() || o[0] >= 240 {
+        IpScope::Multicast
+    } else if (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+    {
+        IpScope::TestNet
+    } else if v4.is_private()
+        || v4.is_link_local()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0xc0) == 0x40)
+    {
+        IpScope::Private
+    } else {
+        IpScope::Public
+    }
+}
+
 fn classify_ip_scope(ip: IpAddr) -> IpScope {
     match ip {
-        IpAddr::V4(v4) => {
-            let o = v4.octets();
-            if v4.is_loopback() {
-                IpScope::Loopback
-            } else if v4.is_multicast() || v4.is_broadcast() {
-                IpScope::Multicast
-            } else if (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-            {
-                IpScope::TestNet
-            } else if v4.is_private() || v4.is_link_local() {
-                IpScope::Private
-            } else {
-                IpScope::Public
-            }
-        }
+        IpAddr::V4(v4) => classify_ipv4_scope(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_ipv4_scope(v4);
+            }
+            let seg = v6.segments();
             if v6.is_loopback() {
                 IpScope::Loopback
             } else if v6.is_multicast() {
                 IpScope::Multicast
+            } else if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                IpScope::TestNet
             } else if v6.is_unique_local() || v6.is_unicast_link_local() {
                 IpScope::Private
             } else {
@@ -899,6 +960,95 @@ fn well_known_service(port: u16) -> &'static str {
     }
 }
 
+struct FilterSortKey<Sort> {
+    ptr: usize,
+    len: usize,
+    search: String,
+    sort: Sort,
+    desc: bool,
+}
+
+struct FilterSortCache<Sort: Copy + Eq> {
+    hay_key: Option<(usize, usize)>,
+    hay: Vec<String>,
+    key: Option<FilterSortKey<Sort>>,
+    indices: Vec<usize>,
+}
+
+impl<Sort: Copy + Eq> Default for FilterSortCache<Sort> {
+    fn default() -> Self {
+        Self {
+            hay_key: None,
+            hay: Vec::new(),
+            key: None,
+            indices: Vec::new(),
+        }
+    }
+}
+
+impl<Sort: Copy + Eq> FilterSortCache<Sort> {
+    fn reset(&mut self) {
+        self.hay_key = None;
+        self.hay.clear();
+        self.key = None;
+        self.indices.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rows(
+        &mut self,
+        ptr: usize,
+        len: usize,
+        search: &str,
+        sort: Sort,
+        desc: bool,
+        build_hay: impl FnOnce() -> Vec<String>,
+        mut compare: impl FnMut(usize, usize, Sort) -> std::cmp::Ordering,
+    ) -> &[usize] {
+        if self.hay_key != Some((ptr, len)) {
+            self.hay = build_hay();
+            self.hay_key = Some((ptr, len));
+            self.key = None;
+        }
+        let stale = match &self.key {
+            Some(key) => {
+                key.ptr != ptr
+                    || key.len != len
+                    || key.search != search
+                    || key.sort != sort
+                    || key.desc != desc
+            }
+            None => true,
+        };
+        if stale {
+            let needle = search.trim().to_ascii_lowercase();
+            let mut indices: Vec<usize> = if needle.is_empty() {
+                (0..len).collect()
+            } else {
+                self.hay
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, hay)| *idx < len && hay.contains(&needle))
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
+            indices.sort_by(|&a, &b| {
+                let ord = compare(a, b, sort);
+                if desc { ord.reverse() } else { ord }
+            });
+            self.indices = indices;
+            self.key = Some(FilterSortKey {
+                ptr,
+                len,
+                search: search.to_string(),
+                sort,
+                desc,
+            });
+        }
+        &self.indices
+    }
+}
+
 pub struct OverviewUiState {
     pub stats_tab: StatsSubTab,
     pub search: String,
@@ -908,12 +1058,9 @@ pub struct OverviewUiState {
     pub conv_desc: bool,
     pub port_sort: PortSort,
     pub port_desc: bool,
-    ep_cache_key: Option<(u64, u64, usize, String, EndpointSort, bool)>,
-    ep_cache: Vec<usize>,
-    conv_cache_key: Option<(u64, u64, usize, String, ConvSort, bool)>,
-    conv_cache: Vec<usize>,
-    port_cache_key: Option<(u64, u64, usize, String, PortSort, bool)>,
-    port_cache: Vec<usize>,
+    ep_cache: FilterSortCache<EndpointSort>,
+    conv_cache: FilterSortCache<ConvSort>,
+    port_cache: FilterSortCache<PortSort>,
 }
 
 impl Default for OverviewUiState {
@@ -927,24 +1074,18 @@ impl Default for OverviewUiState {
             conv_desc: true,
             port_sort: PortSort::Bytes,
             port_desc: true,
-            ep_cache_key: None,
-            ep_cache: Vec::new(),
-            conv_cache_key: None,
-            conv_cache: Vec::new(),
-            port_cache_key: None,
-            port_cache: Vec::new(),
+            ep_cache: FilterSortCache::default(),
+            conv_cache: FilterSortCache::default(),
+            port_cache: FilterSortCache::default(),
         }
     }
 }
 
 impl OverviewUiState {
     pub fn reset_caches(&mut self) {
-        self.ep_cache_key = None;
-        self.ep_cache.clear();
-        self.conv_cache_key = None;
-        self.conv_cache.clear();
-        self.port_cache_key = None;
-        self.port_cache.clear();
+        self.ep_cache.reset();
+        self.conv_cache.reset();
+        self.port_cache.reset();
     }
 }
 
@@ -1478,34 +1619,33 @@ pub fn show_overview_dashboard(
                         });
                         ui.separator();
 
-                        let needle = state.search.trim().to_ascii_lowercase();
                         let table_h = 260.0;
                         ui.allocate_ui(vec2(ui.available_width(), table_h), |ui| match state.stats_tab {
                             StatsSubTab::Endpoints => {
-                                let key = (
-                                    stats.total_packets,
-                                    stats.total_wire_bytes,
-                                    stats.endpoints.len(),
-                                    needle.clone(),
-                                    state.ep_sort,
-                                    state.ep_desc,
-                                );
-                                if state.ep_cache_key.as_ref() != Some(&key) {
-                                    let mut indices: Vec<usize> = stats
-                                        .endpoints
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, e)| {
-                                            needle.is_empty()
-                                                || e.ip_str.to_ascii_lowercase().contains(&needle)
-                                                || e.scope.label().contains(&needle)
-                                        })
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                    indices.sort_by(|&ia, &ib| {
+                                let ep_sort = state.ep_sort;
+                                let ep_desc = state.ep_desc;
+                                let ep_ptr = stats.endpoints.as_ptr() as usize;
+                                let ep_len = stats.endpoints.len();
+                                let rows = state.ep_cache.rows(
+                                    ep_ptr,
+                                    ep_len,
+                                    &state.search,
+                                    ep_sort,
+                                    ep_desc,
+                                    || {
+                                        stats
+                                            .endpoints
+                                            .iter()
+                                            .map(|e| {
+                                                format!("{}\n{}", e.ip_str, e.scope.label())
+                                                    .to_ascii_lowercase()
+                                            })
+                                            .collect()
+                                    },
+                                    |ia, ib, sort| {
                                         let a = &stats.endpoints[ia];
                                         let b = &stats.endpoints[ib];
-                                        let ord = match state.ep_sort {
+                                        match sort {
                                             EndpointSort::Bytes => a.total_bytes.cmp(&b.total_bytes),
                                             EndpointSort::Packets => a.packets.cmp(&b.packets),
                                             EndpointSort::TxBytes => a.tx_bytes.cmp(&b.tx_bytes),
@@ -1516,13 +1656,9 @@ pub fn show_overview_dashboard(
                                                 .unwrap_or(std::cmp::Ordering::Equal),
                                             EndpointSort::Flows => a.flow_count.cmp(&b.flow_count),
                                             EndpointSort::Peers => a.peer_count.cmp(&b.peer_count),
-                                        };
-                                        if state.ep_desc { ord.reverse() } else { ord }
-                                    });
-                                    state.ep_cache = indices;
-                                    state.ep_cache_key = Some(key);
-                                }
-                                let rows = &state.ep_cache;
+                                        }
+                                    },
+                                );
 
                                 TableBuilder::new(ui)
                                     .id_salt("ep_virt_table")
@@ -1605,46 +1741,42 @@ pub fn show_overview_dashboard(
                                     });
                             }
                             StatsSubTab::Conversations => {
-                                let key = (
-                                    stats.total_packets,
-                                    stats.total_wire_bytes,
-                                    stats.conversations.len(),
-                                    needle.clone(),
-                                    state.conv_sort,
-                                    state.conv_desc,
-                                );
-                                if state.conv_cache_key.as_ref() != Some(&key) {
-                                    let mut indices: Vec<usize> = stats
-                                        .conversations
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, c)| {
-                                            needle.is_empty()
-                                                || c.src.to_ascii_lowercase().contains(&needle)
-                                                || c.dst.to_ascii_lowercase().contains(&needle)
-                                                || c.proto_label
-                                                    .to_ascii_lowercase()
-                                                    .contains(&needle)
-                                        })
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                    indices.sort_by(|&ia, &ib| {
+                                let conv_sort = state.conv_sort;
+                                let conv_desc = state.conv_desc;
+                                let conv_ptr = stats.conversations.as_ptr() as usize;
+                                let conv_len = stats.conversations.len();
+                                let rows = state.conv_cache.rows(
+                                    conv_ptr,
+                                    conv_len,
+                                    &state.search,
+                                    conv_sort,
+                                    conv_desc,
+                                    || {
+                                        stats
+                                            .conversations
+                                            .iter()
+                                            .map(|c| {
+                                                format!(
+                                                    "{}\n{}\n{}",
+                                                    c.src, c.dst, c.proto_label
+                                                )
+                                                .to_ascii_lowercase()
+                                            })
+                                            .collect()
+                                    },
+                                    |ia, ib, sort| {
                                         let a = &stats.conversations[ia];
                                         let b = &stats.conversations[ib];
-                                        let ord = match state.conv_sort {
+                                        match sort {
                                             ConvSort::WireBytes => a.wire_bytes.cmp(&b.wire_bytes),
                                             ConvSort::Packets => a.packets.cmp(&b.packets),
                                             ConvSort::A2b => a.a2b_payload.cmp(&b.a2b_payload),
                                             ConvSort::B2a => a.b2a_payload.cmp(&b.b2a_payload),
                                             ConvSort::Duration => a.duration_ms.cmp(&b.duration_ms),
                                             ConvSort::Id => a.id.cmp(&b.id),
-                                        };
-                                        if state.conv_desc { ord.reverse() } else { ord }
-                                    });
-                                    state.conv_cache = indices;
-                                    state.conv_cache_key = Some(key);
-                                }
-                                let rows = &state.conv_cache;
+                                        }
+                                    },
+                                );
 
                                 TableBuilder::new(ui)
                                     .id_salt("conv_virt_table")
@@ -1712,46 +1844,40 @@ pub fn show_overview_dashboard(
                                     });
                             }
                             StatsSubTab::Ports => {
-                                let key = (
-                                    stats.total_packets,
-                                    stats.total_wire_bytes,
-                                    stats.ports.len(),
-                                    needle.clone(),
-                                    state.port_sort,
-                                    state.port_desc,
-                                );
-                                if state.port_cache_key.as_ref() != Some(&key) {
-                                    let mut indices: Vec<usize> = stats
-                                        .ports
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(_, p)| {
-                                            needle.is_empty()
-                                                || p.port.to_string().contains(&needle)
-                                                || p.guess_service
-                                                    .to_ascii_lowercase()
-                                                    .contains(&needle)
-                                                || p.transport
-                                                    .to_ascii_lowercase()
-                                                    .contains(&needle)
-                                        })
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                    indices.sort_by(|&ia, &ib| {
+                                let port_sort = state.port_sort;
+                                let port_desc = state.port_desc;
+                                let port_ptr = stats.ports.as_ptr() as usize;
+                                let port_len = stats.ports.len();
+                                let rows = state.port_cache.rows(
+                                    port_ptr,
+                                    port_len,
+                                    &state.search,
+                                    port_sort,
+                                    port_desc,
+                                    || {
+                                        stats
+                                            .ports
+                                            .iter()
+                                            .map(|p| {
+                                                format!(
+                                                    "{}\n{}\n{}",
+                                                    p.port, p.guess_service, p.transport
+                                                )
+                                                .to_ascii_lowercase()
+                                            })
+                                            .collect()
+                                    },
+                                    |ia, ib, sort| {
                                         let a = &stats.ports[ia];
                                         let b = &stats.ports[ib];
-                                        let ord = match state.port_sort {
+                                        match sort {
                                             PortSort::Bytes => a.bytes.cmp(&b.bytes),
                                             PortSort::Packets => a.packets.cmp(&b.packets),
                                             PortSort::Streams => a.stream_count.cmp(&b.stream_count),
                                             PortSort::Port => a.port.cmp(&b.port),
-                                        };
-                                        if state.port_desc { ord.reverse() } else { ord }
-                                    });
-                                    state.port_cache = indices;
-                                    state.port_cache_key = Some(key);
-                                }
-                                let rows = &state.port_cache;
+                                        }
+                                    },
+                                );
 
                                 TableBuilder::new(ui)
                                     .id_salt("port_virt_table")

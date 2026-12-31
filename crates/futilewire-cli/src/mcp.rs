@@ -6,18 +6,26 @@
 //! - Bounded output payload size (`MAX_MCP_RESULT_BYTES = 256 KiB`) with UTF-8 safe truncation.
 //! - All diagnostics and errors go to stderr ONLY; stdout carries newline-delimited JSON-RPC.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
+use futilewire_core::fs_safe::{
+    FileIdentity, file_identity_from_file, open_readonly_regular_no_follow,
+};
 use futilewire_core::{
-    FilterError, MAX_IOC_RULE_FILES, ReassemblyConfig, Redactor, WebshellKeyConfig,
-    analyze_auth_lateral, analyze_dns_covert, analyze_dns_deep, analyze_icmp_covert, analyze_ics,
-    analyze_intel, analyze_iov, analyze_lan_anomalies, analyze_mail, analyze_proxy_tunnels,
-    analyze_sql_blind, analyze_tls_summary, analyze_webshells, analyze_websocket,
-    audit_http_transactions, build_storyline, diff_captures_cancellable, extend_storyline_with_m4,
-    extract_artifacts, extract_http_transactions, filter_packets, find_default_clues,
-    index_capture, is_yara_enabled, load_dbc_file, load_ioc_rule_files, load_noise_whitelist_file,
-    match_ioc_rules_cancellable, redact_storyline_report, search_clues, search_clues_decoded,
+    CaptureIndex, FilterError, HttpTransaction, MAX_IOC_RULE_FILES, ReassemblyConfig, Redactor,
+    WebshellKeyConfig, analyze_auth_lateral, analyze_dns_covert, analyze_dns_deep,
+    analyze_icmp_covert, analyze_ics, analyze_intel, analyze_iov, analyze_lan_anomalies,
+    analyze_mail, analyze_proxy_tunnels, analyze_sql_blind, analyze_tls_summary, analyze_webshells,
+    analyze_websocket, audit_http_transactions, build_storyline, diff_captures_cancellable,
+    extend_storyline_with_ics_iov, extend_storyline_with_m4, extract_artifacts,
+    extract_http_transactions, filter_packets, find_default_clues, index_capture, is_yara_enabled,
+    load_dbc_file, load_ioc_rule_files, load_noise_whitelist_file, match_ioc_rules_cancellable,
+    redact_storyline_report, search_clues, search_clues_decoded,
 };
 use serde_json::{Map, Value, json};
 
@@ -35,6 +43,11 @@ const DEFAULT_STREAM_MAX_BYTES: usize = 32 * 1024;
 const MAX_STREAM_MAX_BYTES: usize = 256 * 1024;
 const MCP_HTTP_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 const MCP_ARTIFACT_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_OVERSIZED_LINE_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+const CAPTURE_CACHE_CAPACITY: usize = 4;
+const MAX_PATH_LITERALS_PER_MESSAGE: usize = 64;
+const MAX_PATH_LITERAL_LEN: usize = 4096;
+const MAX_ANCESTOR_VARIANTS: usize = 8;
 
 enum BoundedLine {
     Eof,
@@ -42,17 +55,40 @@ enum BoundedLine {
     TooLong,
 }
 
+/// Stream-discard the remainder of an oversized physical line through its
+/// terminating `\n` (or EOF) without allocating. Returns `Eof` only when a
+/// hostile/unbounded stream exceeds the drain budget, forcing the server to
+/// disconnect instead of consuming input forever.
+fn drain_oversized_line(reader: &mut impl BufRead) -> io::Result<BoundedLine> {
+    let mut drained = 0usize;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(BoundedLine::TooLong);
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            reader.consume(pos + 1);
+            return Ok(BoundedLine::TooLong);
+        }
+        let chunk_len = avail.len();
+        reader.consume(chunk_len);
+        drained = drained.saturating_add(chunk_len);
+        if drained > MAX_OVERSIZED_LINE_DRAIN_BYTES {
+            return Ok(BoundedLine::Eof);
+        }
+    }
+}
+
 fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<BoundedLine> {
     let mut buf = Vec::new();
     let mut has_any = false;
-    let mut too_long = false;
     // Allow up to 2 extra bytes for trailing CRLF before enforcing the payload cap.
     let hard_cap = max_bytes.saturating_add(2);
 
     loop {
         let avail = reader.fill_buf()?;
         if avail.is_empty() {
-            if !has_any && !too_long {
+            if !has_any {
                 return Ok(BoundedLine::Eof);
             }
             break;
@@ -60,32 +96,25 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<
         has_any = true;
         if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
             let chunk_len = nl_pos + 1;
-            if !too_long {
-                if buf.len().saturating_add(chunk_len) > hard_cap {
-                    too_long = true;
-                    buf.clear();
-                } else {
-                    buf.extend_from_slice(&avail[..chunk_len]);
-                }
+            if buf.len().saturating_add(chunk_len) > hard_cap {
+                // Consume through the newline so the same physical line's tail
+                // can never be parsed as a fresh JSON-RPC request.
+                reader.consume(chunk_len);
+                return Ok(BoundedLine::TooLong);
             }
+            buf.extend_from_slice(&avail[..chunk_len]);
             reader.consume(chunk_len);
             break;
         }
         let chunk_len = avail.len();
-        if !too_long {
-            if buf.len().saturating_add(chunk_len) > hard_cap {
-                too_long = true;
-                buf.clear();
-            } else {
-                buf.extend_from_slice(avail);
-            }
+        if buf.len().saturating_add(chunk_len) > hard_cap {
+            buf.clear();
+            return drain_oversized_line(reader);
         }
+        buf.extend_from_slice(avail);
         reader.consume(chunk_len);
     }
 
-    if too_long {
-        return Ok(BoundedLine::TooLong);
-    }
     if buf.last() == Some(&b'\n') {
         buf.pop();
         if buf.last() == Some(&b'\r') {
@@ -98,6 +127,161 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<
         return Ok(BoundedLine::TooLong);
     }
     Ok(BoundedLine::Line(buf))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptureCacheKey {
+    canonical_path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    file_identity: FileIdentity,
+}
+
+type CaptureCacheValue = (Arc<CaptureIndex>, Option<Arc<Vec<HttpTransaction>>>);
+
+struct CaptureCacheEntry {
+    key: CaptureCacheKey,
+    index: Arc<CaptureIndex>,
+    http_txns: Option<Arc<Vec<HttpTransaction>>>,
+}
+
+struct CaptureIndexCache {
+    entries: Vec<CaptureCacheEntry>,
+}
+
+impl CaptureIndexCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(CAPTURE_CACHE_CAPACITY),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn get(&mut self, key: &CaptureCacheKey) -> Option<CaptureCacheValue> {
+        let pos = self.entries.iter().position(|entry| &entry.key == key)?;
+        let entry = self.entries.remove(pos);
+        let index = Arc::clone(&entry.index);
+        let http_txns = entry.http_txns.clone();
+        self.entries.insert(0, entry);
+        Some((index, http_txns))
+    }
+
+    fn insert(&mut self, key: CaptureCacheKey, index: Arc<CaptureIndex>) {
+        self.entries
+            .retain(|entry| entry.key != key && entry.key.canonical_path != key.canonical_path);
+        self.entries.insert(
+            0,
+            CaptureCacheEntry {
+                key,
+                index,
+                http_txns: None,
+            },
+        );
+        self.entries.truncate(CAPTURE_CACHE_CAPACITY);
+    }
+
+    fn store_http_txns(&mut self, key: &CaptureCacheKey, txns: &Arc<Vec<HttpTransaction>>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| &entry.key == key) {
+            entry.http_txns = Some(Arc::clone(txns));
+        }
+    }
+}
+
+thread_local! {
+    static CAPTURE_CACHE: RefCell<CaptureIndexCache> =
+        RefCell::new(CaptureIndexCache::new());
+}
+
+/// A capture whose path was opened and identity-verified through `fs_safe`,
+/// together with its index and lazily cached HTTP transaction derivation.
+struct LoadedCapture {
+    key: CaptureCacheKey,
+    index: Arc<CaptureIndex>,
+    cached_txns: Option<Arc<Vec<HttpTransaction>>>,
+}
+
+impl LoadedCapture {
+    fn http_transactions(&self) -> Arc<Vec<HttpTransaction>> {
+        if let Some(txns) = &self.cached_txns {
+            return Arc::clone(txns);
+        }
+        let txns = Arc::new(extract_http_transactions(
+            self.index.as_ref(),
+            MCP_HTTP_BUDGET_BYTES,
+        ));
+        CAPTURE_CACHE.with(|cache| {
+            cache.borrow_mut().store_http_txns(&self.key, &txns);
+        });
+        txns
+    }
+}
+
+fn capture_cache_key(path: &Path) -> Result<CaptureCacheKey, ToolError> {
+    let file = open_readonly_regular_no_follow(path, None, "抓包文件")
+        .map_err(|e| ToolError::failed(format!("无法安全打开抓包文件：{e}")))?;
+    let file_identity = file_identity_from_file(&file)
+        .map_err(|e| ToolError::failed(format!("无法获取抓包文件身份：{e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| ToolError::failed(format!("无法读取抓包文件状态：{e}")))?;
+    let canonical_path = std::fs::canonicalize(path)
+        .map_err(|e| ToolError::failed(format!("无法规范化抓包文件路径：{e}")))?;
+    drop(file);
+    Ok(CaptureCacheKey {
+        canonical_path,
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        file_identity,
+    })
+}
+
+fn load_capture(path: &Path) -> Result<LoadedCapture, ToolError> {
+    // Open and derive identity from the live handle before consulting or
+    // binding the cache, preventing stale index reuse after file replacement.
+    let key = capture_cache_key(path)?;
+    if let Some((index, cached_txns)) = CAPTURE_CACHE.with(|cache| cache.borrow_mut().get(&key)) {
+        return Ok(LoadedCapture {
+            key,
+            index,
+            cached_txns,
+        });
+    }
+
+    let index = Arc::new(
+        index_capture(path, &ReassemblyConfig::default(), |_| {})
+            .map_err(|e| ToolError::failed(format!("索引抓包失败：{e}")))?,
+    );
+
+    // Re-open and verify identity after indexing; refuse to bind an index that
+    // may describe a different file than the caller validated.
+    let key_after = capture_cache_key(path)?;
+    if key_after != key {
+        return Err(ToolError::failed(
+            "抓包文件在索引期间发生变化，请重试".to_string(),
+        ));
+    }
+    let verified_handle = index
+        .open_verified_capture_file()
+        .map_err(|e| ToolError::failed(format!("无法复核抓包文件索引身份：{e}")))?;
+    let verified_identity = file_identity_from_file(&verified_handle)
+        .map_err(|e| ToolError::failed(format!("无法复核抓包文件身份：{e}")))?;
+    if verified_identity != key.file_identity {
+        return Err(ToolError::failed(
+            "抓包文件索引身份与当前文件不一致，请重试".to_string(),
+        ));
+    }
+
+    CAPTURE_CACHE.with(|cache| {
+        cache.borrow_mut().insert(key.clone(), Arc::clone(&index));
+    });
+    Ok(LoadedCapture {
+        key,
+        index,
+        cached_txns: None,
+    })
 }
 
 fn write_json_line(out: &mut impl Write, val: &Value) -> io::Result<()> {
@@ -227,87 +411,324 @@ fn redact_json_strings(val: &mut Value, redactor: &mut Redactor) {
     }
 }
 
-#[cfg(windows)]
-fn is_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+#[derive(Debug)]
+enum ToolError {
+    /// Input / parameter validation failure (JSON-RPC `-32602`).
+    InvalidParams(String),
+    /// Bounded tool execution failure (reported as MCP tool error result).
+    Failed(String),
 }
 
-#[cfg(not(windows))]
-fn is_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
-    false
+impl ToolError {
+    fn invalid_params(message: impl Into<String>) -> Self {
+        Self::InvalidParams(message.into())
+    }
+
+    fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
 }
 
-fn validate_readonly_file(raw: &str, label: &str) -> Result<PathBuf, String> {
+impl From<String> for ToolError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+const PATH_PLACEHOLDER: &str = "[PATH]";
+
+fn resolve_readonly_file(raw: &str, label: &str) -> Result<PathBuf, ToolError> {
     if raw.is_empty() {
-        return Err(format!("{label} 路径不能为空"));
+        return Err(ToolError::failed(format!("{label} 路径不能为空")));
     }
     if raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
-        return Err(format!("安全拒绝：{label} 路径包含非法控制字符"));
+        return Err(ToolError::failed(format!(
+            "安全拒绝：{label} 路径包含非法控制字符"
+        )));
     }
     let path = Path::new(raw);
-    let check_path = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| format!("无法获取当前工作目录以校验 {label} 祖先路径：{e}"))?
-            .join(path)
-    };
-    for anc in check_path.ancestors() {
-        if anc.as_os_str().is_empty() {
+    let file = open_readonly_regular_no_follow(path, None, label)
+        .map_err(|e| ToolError::failed(format!("无法安全打开 {label}：{e}")))?;
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| ToolError::failed(format!("无法规范化 {label} 路径：{e}")))?;
+    drop(file);
+    Ok(canonical)
+}
+
+struct PathLiteralSet {
+    out: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl PathLiteralSet {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            seen: HashSet::new(),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.out.len() >= MAX_PATH_LITERALS_PER_MESSAGE
+    }
+
+    fn push(&mut self, candidate: String) {
+        if self.is_full() || candidate.len() < 3 {
+            return;
+        }
+        let key = candidate.to_ascii_lowercase();
+        if self.seen.insert(key) {
+            self.out.push(candidate);
+        }
+    }
+
+    fn into_sorted_vec(mut self) -> Vec<String> {
+        self.out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.out
+    }
+}
+
+fn push_path_variants(literals: &mut PathLiteralSet, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    if raw.len() > MAX_PATH_LITERAL_LEN {
+        let (prefix, _) = truncate_utf8(raw, MAX_PATH_LITERAL_LEN);
+        literals.push(prefix.to_string());
+        return;
+    }
+    literals.push(raw.to_string());
+    literals.push(raw.replace('\\', "/"));
+    literals.push(raw.replace('/', "\\"));
+    if let Some(name) = Path::new(raw).file_name().and_then(|n| n.to_str()) {
+        literals.push(name.to_string());
+    }
+    if let Ok(canon) = std::fs::canonicalize(raw) {
+        let canon_str = canon.display().to_string();
+        if canon_str.len() > MAX_PATH_LITERAL_LEN {
+            let (prefix, _) = truncate_utf8(&canon_str, MAX_PATH_LITERAL_LEN);
+            literals.push(prefix.to_string());
+        } else {
+            literals.push(canon_str.clone());
+            literals.push(canon_str.replace('\\', "/"));
+            literals.push(canon_str.replace('/', "\\"));
+            if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
+                literals.push(name.to_string());
+            }
+        }
+    }
+}
+
+fn build_path_literals(paths: &[&Path]) -> Vec<String> {
+    let mut literals = PathLiteralSet::new();
+    for path in paths {
+        if literals.is_full() {
+            break;
+        }
+        push_path_variants(&mut literals, &path.display().to_string());
+    }
+    literals.into_sorted_vec()
+}
+
+fn arg_path_strings(args: &Map<String, Value>) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in ["path", "baseline", "target", "noise_rules_path", "dbc_path"] {
+        if let Some(Value::String(s)) = args.get(key) {
+            out.push(s.clone());
+        }
+    }
+    if let Some(Value::Array(items)) = args.get("rules") {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn push_ancestor_variants(literals: &mut PathLiteralSet, path: &Path) {
+    let mut level = 0usize;
+    for ancestor in path.ancestors().skip(1) {
+        if level >= MAX_ANCESTOR_VARIANTS || literals.is_full() {
+            break;
+        }
+        if ancestor.as_os_str().is_empty() {
             continue;
         }
-        match std::fs::symlink_metadata(anc) {
-            Ok(anc_meta) => {
-                if anc_meta.file_type().is_symlink() || is_windows_reparse_point(&anc_meta) {
-                    return Err(format!(
-                        "安全拒绝：{label} 路径或其祖先不得为符号链接或重解析点（{}）",
-                        anc.display()
-                    ));
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                return Err(format!(
-                    "无法校验 {label} 祖先路径（{}）：{e}",
-                    anc.display()
-                ));
-            }
+        let text = ancestor.display().to_string();
+        if text.len() > MAX_PATH_LITERAL_LEN {
+            let (prefix, _) = truncate_utf8(&text, MAX_PATH_LITERAL_LEN);
+            literals.push(prefix.to_string());
+            level += 1;
+            continue;
+        }
+        literals.push(text.clone());
+        literals.push(text.replace('\\', "/"));
+        literals.push(text.replace('/', "\\"));
+        level += 1;
+    }
+}
+
+fn build_path_literals_from_args(args: &Map<String, Value>) -> Vec<String> {
+    let mut literals = PathLiteralSet::new();
+    for raw in arg_path_strings(args) {
+        if literals.is_full() {
+            break;
+        }
+        let oversized = raw.len() > MAX_PATH_LITERAL_LEN;
+        push_path_variants(&mut literals, &raw);
+        if oversized {
+            // Oversized paths only scrub the truncated raw prefix; skip
+            // ancestor expansion and canonicalization entirely.
+            continue;
+        }
+        let path = Path::new(&raw);
+        push_ancestor_variants(&mut literals, path);
+        if let Ok(canon) = std::fs::canonicalize(path)
+            && canon.as_os_str().len() <= MAX_PATH_LITERAL_LEN
+        {
+            push_ancestor_variants(&mut literals, &canon);
         }
     }
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("无法访问 {label}（{}）：{e}", path.display()))?;
-    if meta.file_type().is_symlink() || is_windows_reparse_point(&meta) {
-        return Err(format!("安全拒绝：{label} 不得为符号链接或重解析点"));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("安全拒绝：{label} 必须是常规文件"));
-    }
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| format!("无法规范化 {label} 路径（{}）：{e}", path.display()))?;
-    let canon_meta = std::fs::symlink_metadata(&canon)
-        .map_err(|e| format!("无法校验规范化 {label}（{}）：{e}", canon.display()))?;
-    if canon_meta.file_type().is_symlink()
-        || is_windows_reparse_point(&canon_meta)
-        || !canon_meta.file_type().is_file()
-    {
-        return Err(format!("安全拒绝：{label} 规范路径不是常规文件"));
-    }
-    Ok(canon)
+    literals.into_sorted_vec()
 }
 
-fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
-    args.get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("缺少必需字符串参数 `{key}`"))
+fn replace_literal_case_insensitive(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+) -> Option<String> {
+    if needle.is_empty() {
+        return None;
+    }
+    let hay = haystack.as_bytes();
+    let needle_lower: Vec<u8> = needle.bytes().map(|b| b.to_ascii_lowercase()).collect();
+    if needle_lower.len() > hay.len() {
+        return None;
+    }
+    let mut out = String::with_capacity(haystack.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+    let mut changed = false;
+    while i + needle_lower.len() <= hay.len() {
+        let matches = hay[i..i + needle_lower.len()]
+            .iter()
+            .zip(&needle_lower)
+            .all(|(a, b)| a.to_ascii_lowercase() == *b);
+        if matches {
+            out.push_str(&haystack[last..i]);
+            out.push_str(replacement);
+            i += needle_lower.len();
+            last = i;
+            changed = true;
+        } else {
+            i += 1;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&haystack[last..]);
+    Some(out)
 }
 
-fn opt_bool(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String> {
+fn scrub_literals_in_text(mut text: String, literals: &[String]) -> String {
+    for literal in literals {
+        if let Some(updated) = replace_literal_case_insensitive(&text, literal, PATH_PLACEHOLDER) {
+            text = updated;
+        }
+    }
+    text
+}
+
+fn scrub_literals_in_value(value: &mut Value, literals: &[String]) {
+    match value {
+        Value::String(s) => {
+            *s = scrub_literals_in_text(s.clone(), literals);
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_literals_in_value(item, literals);
+            }
+        }
+        Value::Object(map) => {
+            for (_, item) in map.iter_mut() {
+                scrub_literals_in_value(item, literals);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn make_redactor_for_paths(enabled: bool, paths: &[&Path]) -> Option<Redactor> {
+    if !enabled {
+        return None;
+    }
+    let mut redactor = Redactor::new();
+    for path in paths {
+        redactor.redact_capture_path(path);
+    }
+    Some(redactor)
+}
+
+fn finalize_tool_value(mut value: Value, redact: bool, paths: &[&Path]) -> String {
+    let literals = build_path_literals(paths);
+    if !literals.is_empty() {
+        scrub_literals_in_value(&mut value, &literals);
+    }
+    let mut redactor = make_redactor_for_paths(redact, paths);
+    format_bounded_value(value, redactor.as_mut())
+}
+
+fn sanitize_error_message(message: &str, args: &Map<String, Value>) -> String {
+    let literals = build_path_literals_from_args(args);
+    let mut text = scrub_literals_in_text(message.to_string(), &literals);
+    if args.get("redact").and_then(Value::as_bool).unwrap_or(false) {
+        let mut redactor = Redactor::new();
+        for raw in arg_path_strings(args) {
+            let path = PathBuf::from(&raw);
+            redactor.redact_capture_path(&path);
+            if let Ok(canon) = std::fs::canonicalize(&path)
+                && canon != path
+            {
+                redactor.redact_capture_path(&canon);
+            }
+        }
+        text = redactor.redact_text(&text);
+    }
+    text
+}
+
+fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Err(ToolError::invalid_params(format!(
+            "缺少必需字符串参数 `{key}`"
+        ))),
+        Some(Value::String(s)) => Ok(s.as_str()),
+        Some(_) => Err(ToolError::invalid_params(format!(
+            "参数 `{key}` 必须是字符串"
+        ))),
+    }
+}
+
+fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(ToolError::invalid_params(format!(
+            "参数 `{key}` 必须是字符串"
+        ))),
+    }
+}
+
+fn opt_bool(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(format!("参数 `{key}` 必须是布尔值")),
+        Some(_) => Err(ToolError::invalid_params(format!(
+            "参数 `{key}` 必须是布尔值"
+        ))),
     }
 }
 
@@ -317,25 +738,18 @@ fn opt_usize_clamped(
     default: usize,
     min: usize,
     max: usize,
-) -> Result<usize, String> {
+) -> Result<usize, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Number(n)) => n
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
             .map(|v| v.clamp(min, max))
-            .ok_or_else(|| format!("参数 `{key}` 必须是非负整数")),
-        Some(_) => Err(format!("参数 `{key}` 必须是整数")),
+            .ok_or_else(|| ToolError::invalid_params(format!("参数 `{key}` 必须是非负整数"))),
+        Some(_) => Err(ToolError::invalid_params(format!(
+            "参数 `{key}` 必须是整数"
+        ))),
     }
-}
-
-fn make_redactor_for_capture(enabled: bool, capture_path: &Path) -> Option<Redactor> {
-    if !enabled {
-        return None;
-    }
-    let mut r = Redactor::new();
-    r.redact_capture_path(capture_path);
-    Some(r)
 }
 
 fn tool_definitions() -> Value {
@@ -372,7 +786,8 @@ fn tool_definitions() -> Value {
                     "properties": {
                         "path": { "type": "string", "description": "抓包文件路径" },
                         "expr": { "type": "string", "description": "Wireshark 风格过滤表达式" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path", "expr"],
                     "additionalProperties": false
@@ -414,7 +829,8 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "抓包文件路径" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -427,7 +843,8 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "抓包文件路径" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -440,7 +857,8 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "抓包文件路径" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -453,7 +871,8 @@ fn tool_definitions() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "抓包文件路径" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -468,7 +887,8 @@ fn tool_definitions() -> Value {
                         "path": { "type": "string", "description": "抓包文件路径" },
                         "regex": { "type": "string", "description": "可选自定义正则表达式" },
                         "decoded": { "type": "boolean", "default": false, "description": "是否同时检索 URL/Base64/Hex 解码文本" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path"],
                     "additionalProperties": false
@@ -482,7 +902,8 @@ fn tool_definitions() -> Value {
                     "properties": {
                         "baseline": { "type": "string", "description": "基线抓包文件路径" },
                         "target": { "type": "string", "description": "目标抓包文件路径" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["baseline", "target"],
                     "additionalProperties": false
@@ -502,7 +923,8 @@ fn tool_definitions() -> Value {
                             "maxItems": 32,
                             "description": "IOC/Sigma/EVE 规则文件路径列表"
                         },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 100 },
+                        "redact": { "type": "boolean", "default": false, "description": "是否对输出执行确定性脱敏" }
                     },
                     "required": ["path", "rules"],
                     "additionalProperties": false
@@ -541,39 +963,43 @@ fn tool_definitions() -> Value {
     })
 }
 
-fn call_env_status() -> Result<String, String> {
+fn call_env_status() -> Result<String, ToolError> {
     let tshark_path = futilewire_tshark::discover_tshark(None);
+    // Never expose local absolute paths; report only the discovered binary name.
+    let tshark_name = tshark_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_string());
     let val = json!({
         "server": "futilewire-mcp",
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": true,
         "yara_enabled": is_yara_enabled(),
         "tshark_discovered": tshark_path.is_some(),
-        "tshark_path": tshark_path.map(|p| p.display().to_string()),
+        "tshark_path": tshark_name,
         "max_line_bytes": MAX_MCP_LINE_BYTES,
         "max_result_bytes": MAX_MCP_RESULT_BYTES,
     });
     Ok(format_bounded_value(val, None))
 }
 
-fn call_triage_capture(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_triage_capture(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let redact = opt_bool(args, "redact", false)?;
-    let noise_path = match args.get("noise_rules_path") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(validate_readonly_file(s, "noise_rules_path")?),
-        Some(_) => return Err("参数 `noise_rules_path` 必须是字符串".to_string()),
-    };
+    let noise_path = opt_str(args, "noise_rules_path")?
+        .map(|raw| resolve_readonly_file(raw, "降噪规则"))
+        .transpose()?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
 
     let noise_summary = if let Some(ref np) = noise_path {
         let wl = load_noise_whitelist_file(np).map_err(|e| format!("加载降噪规则失败：{e}"))?;
-        let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
+        let txns = capture.http_transactions();
         let mut http_suppressed = 0usize;
         let mut http_exempt = 0usize;
-        for txn in &txns {
+        for txn in txns.as_slice() {
             let (src_ip, dst_ip) = index
                 .streams
                 .get(txn.stream_id as usize)
@@ -604,27 +1030,40 @@ fn call_triage_capture(args: &Map<String, Value>) -> Result<String, String> {
         "tshark_discovered": futilewire_tshark::discover_tshark(None).is_some(),
         "noise_summary": noise_summary,
     });
-    let mut redactor = make_redactor_for_capture(redact, &path);
-    Ok(format_bounded_value(val, redactor.as_mut()))
+    let mut paths: Vec<&Path> = vec![path.as_path()];
+    if let Some(np) = noise_path.as_deref() {
+        paths.push(np);
+    }
+    Ok(finalize_tool_value(val, redact, &paths))
 }
 
-fn call_filter_packets(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_filter_packets(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let expr = req_str(args, "expr")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_FILTER_LIMIT, 1, MAX_QUERY_LIMIT)?;
+    let redact = opt_bool(args, "redact", false)?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let matched = match filter_packets(&index, expr) {
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let matched = match filter_packets(index, expr) {
         Ok(idxs) => idxs,
         Err(FilterError::NeedsTshark(field)) => {
-            return Err(format!(
+            return Err(ToolError::invalid_params(format!(
                 "MCP 服务运行于严格离线只读模式（禁止派生外部进程），不支持需 tshark 的字段 `{field}`"
-            ));
+            )));
         }
-        Err(e) => return Err(e.to_string()),
+        Err(FilterError::Syntax(msg)) => {
+            return Err(ToolError::invalid_params(format!(
+                "过滤表达式语法错误：{msg}"
+            )));
+        }
+        Err(FilterError::UnknownField(field)) => {
+            return Err(ToolError::invalid_params(format!("未知过滤字段：{field}")));
+        }
+        Err(e) => return Err(ToolError::failed(e.to_string())),
     };
-
+    let total_matches = matched.len();
+    let truncated = total_matches > limit;
     let sample: Vec<Value> = matched
         .iter()
         .take(limit)
@@ -639,24 +1078,34 @@ fn call_filter_packets(args: &Map<String, Value>) -> Result<String, String> {
             })
         })
         .collect();
+    drop(matched);
 
     let val = json!({
         "engine": "rust-core",
         "expr": expr,
-        "match_count": matched.len(),
-        "truncated": matched.len() > limit,
+        "match_count": total_matches,
+        "truncated": truncated,
         "packets": sample,
     });
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_follow_stream(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
-    let stream_id = args
-        .get("stream_id")
-        .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .ok_or_else(|| "缺少或无效的非负整数参数 `stream_id`".to_string())?;
+fn call_follow_stream(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
+    let stream_id = match args.get("stream_id") {
+        None | Some(Value::Null) => {
+            return Err(ToolError::invalid_params(
+                "缺少必需非负整数参数 `stream_id`",
+            ));
+        }
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| ToolError::invalid_params("参数 `stream_id` 必须是非负 32 位整数"))?,
+        Some(_) => {
+            return Err(ToolError::invalid_params("参数 `stream_id` 必须是整数"));
+        }
+    };
     let max_bytes = opt_usize_clamped(
         args,
         "max_bytes",
@@ -666,11 +1115,11 @@ fn call_follow_stream(args: &Map<String, Value>) -> Result<String, String> {
     )?;
     let redact = opt_bool(args, "redact", false)?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
     let payload = index
         .follow_stream(stream_id, max_bytes)
-        .map_err(|e| format!("重组流 {stream_id} 失败：{e}"))?;
+        .map_err(|e| ToolError::failed(format!("重组流 {stream_id} 失败：{e}")))?;
 
     let mut remaining = max_bytes;
     let mut segs_json = Vec::new();
@@ -714,41 +1163,41 @@ fn call_follow_stream(args: &Map<String, Value>) -> Result<String, String> {
         "truncated": truncated,
         "segments": segs_json,
     });
-    let mut redactor = make_redactor_for_capture(redact, &path);
-    Ok(format_bounded_value(val, redactor.as_mut()))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_query_storyline(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_query_storyline(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let with_m4 = opt_bool(args, "with_m4", true)?;
     let redact = opt_bool(args, "redact", false)?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
-    let artifacts = extract_artifacts(&index, &txns, MCP_ARTIFACT_BUDGET_BYTES);
-    let clues = find_default_clues(&index, &txns, 200);
-    let web_findings = if txns.is_empty() {
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let txns = capture.http_transactions();
+    let txns_slice = txns.as_slice();
+    let artifacts = extract_artifacts(index, txns_slice, MCP_ARTIFACT_BUDGET_BYTES);
+    let clues = find_default_clues(index, txns_slice, 200);
+    let web_findings = if txns_slice.is_empty() {
         Vec::new()
     } else {
-        audit_http_transactions(&txns, 500)
+        audit_http_transactions(txns_slice, 500)
     };
-    let webshell_findings = if txns.is_empty() {
+    let webshell_findings = if txns_slice.is_empty() {
         Vec::new()
     } else {
-        analyze_webshells(&txns, &WebshellKeyConfig::default())
+        analyze_webshells(txns_slice, &WebshellKeyConfig::default())
     };
-    let tunnel_findings = analyze_proxy_tunnels(&index, &txns);
-    let sql_blinds = if txns.is_empty() {
+    let tunnel_findings = analyze_proxy_tunnels(index, txns_slice);
+    let sql_blinds = if txns_slice.is_empty() {
         Vec::new()
     } else {
-        analyze_sql_blind(&index, &txns)
+        analyze_sql_blind(index, txns_slice)
     };
-    let dns_coverts = analyze_dns_covert(&index);
-    let icmp_coverts = analyze_icmp_covert(&index);
+    let dns_coverts = analyze_dns_covert(index);
+    let icmp_coverts = analyze_icmp_covert(index);
     let intel = analyze_intel(
-        &index,
-        &txns,
+        index,
+        txns_slice,
         &web_findings,
         &webshell_findings,
         &tunnel_findings,
@@ -758,7 +1207,7 @@ fn call_query_storyline(args: &Map<String, Value>) -> Result<String, String> {
     );
     let mut report = build_storyline(
         path.display().to_string(),
-        &index,
+        index,
         &intel,
         &web_findings,
         &webshell_findings,
@@ -770,9 +1219,12 @@ fn call_query_storyline(args: &Map<String, Value>) -> Result<String, String> {
         &clues,
     );
     let (auth_report, lan_report) = if with_m4 {
-        let ar = analyze_auth_lateral(&index, &txns, None);
-        let lr = analyze_lan_anomalies(&index, None);
+        let ar = analyze_auth_lateral(index, txns_slice, None);
+        let lr = analyze_lan_anomalies(index, None);
         extend_storyline_with_m4(&mut report, &ar, &lr);
+        let ics = analyze_ics(index).map_err(|e| format!("ICS 分析失败：{e}"))?;
+        let iov = analyze_iov(index, None).map_err(|e| format!("IoV 分析失败：{e}"))?;
+        extend_storyline_with_ics_iov(&mut report, index, Some(&ics), Some(&iov));
         (Some(ar), Some(lr))
     } else {
         (None, None)
@@ -789,15 +1241,16 @@ fn call_query_storyline(args: &Map<String, Value>) -> Result<String, String> {
         );
     }
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, false, &[path.as_path()]))
 }
 
-fn call_query_tls(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_query_tls(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let mut summary = analyze_tls_summary(&index);
+    let redact = opt_bool(args, "redact", false)?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let mut summary = analyze_tls_summary(index);
     let truncated = summary.truncated
         || summary.version_top.len() > limit
         || summary.sni_top.len() > limit
@@ -811,16 +1264,17 @@ fn call_query_tls(args: &Map<String, Value>) -> Result<String, String> {
     summary.ja3s_top.truncate(limit);
     summary.truncated = truncated;
     let val = serde_json::to_value(&summary).map_err(|e| e.to_string())?;
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_query_dns_deep(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_query_dns_deep(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
-    let mut report = analyze_dns_deep(&index, &txns);
+    let redact = opt_bool(args, "redact", false)?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let txns = capture.http_transactions();
+    let mut report = analyze_dns_deep(index, txns.as_slice());
     let truncated = report.truncated
         || report.nxdomain_bursts.len() > limit
         || report.dga_candidates.len() > limit
@@ -832,17 +1286,18 @@ fn call_query_dns_deep(args: &Map<String, Value>) -> Result<String, String> {
     report.fast_flux_domains.truncate(limit);
     report.truncated = truncated;
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_query_auth_lan(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_query_auth_lan(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
-    let mut auth = analyze_auth_lateral(&index, &txns, None);
-    let mut lan = analyze_lan_anomalies(&index, None);
+    let redact = opt_bool(args, "redact", false)?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let txns = capture.http_transactions();
+    let mut auth = analyze_auth_lateral(index, txns.as_slice(), None);
+    let mut lan = analyze_lan_anomalies(index, None);
     let mut auth_truncated =
         auth.events_truncated || auth.groups_truncated || auth.lateral_truncated;
     if auth.events.len() > limit {
@@ -898,15 +1353,16 @@ fn call_query_auth_lan(args: &Map<String, Value>) -> Result<String, String> {
         "lan_anomaly": lan,
         "truncated": truncated,
     });
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_query_websocket_mail(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_query_websocket_mail(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let mut ws = analyze_websocket(&index);
+    let redact = opt_bool(args, "redact", false)?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let mut ws = analyze_websocket(index);
     let mut any_session_messages_truncated = false;
     for s in &mut ws.sessions {
         if s.messages.len() > limit {
@@ -922,7 +1378,7 @@ fn call_query_websocket_mail(args: &Map<String, Value>) -> Result<String, String
         ws.sessions.truncate(limit);
         ws.truncated = true;
     }
-    let mut mail = analyze_mail(&index);
+    let mut mail = analyze_mail(index);
     if mail.messages.len() > limit {
         mail.messages.truncate(limit);
         mail.truncated = true;
@@ -931,44 +1387,67 @@ fn call_query_websocket_mail(args: &Map<String, Value>) -> Result<String, String
         "websocket": ws,
         "mail": mail,
     });
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_search_clues(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+const DEFAULT_DECODED_CLUE_REGEX: &str = r"(?i)(flag|ctf)\{[^}\r\n]{1,200}\}";
+
+fn call_search_clues(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let decoded = opt_bool(args, "decoded", false)?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let regex_opt = match args.get("regex") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return Err("参数 `regex` 必须是字符串".to_string()),
-    };
+    let redact = opt_bool(args, "redact", false)?;
+    let regex_opt = opt_str(args, "regex")?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let txns = capture.http_transactions();
+    let txns_slice = txns.as_slice();
+    // Always ask for one extra hit past the clamped client limit so truncation
+    // is detected without unbounded memory/CPU amplification.
+    let max_hits = limit.min(MAX_QUERY_LIMIT).saturating_add(1);
     let hits = match regex_opt {
-        Some(pat) if decoded => search_clues_decoded(&index, &txns, pat, limit)
+        Some(pat) if decoded => search_clues_decoded(index, txns_slice, pat, max_hits)
             .map_err(|e| format!("线索搜索失败：{e}"))?,
-        Some(pat) => {
-            search_clues(&index, &txns, pat, limit).map_err(|e| format!("线索搜索失败：{e}"))?
+        Some(pat) => search_clues(index, txns_slice, pat, max_hits)
+            .map_err(|e| format!("线索搜索失败：{e}"))?,
+        None if decoded => {
+            let mut combined = find_default_clues(index, txns_slice, max_hits);
+            if let Ok(extra) =
+                search_clues_decoded(index, txns_slice, DEFAULT_DECODED_CLUE_REGEX, max_hits)
+            {
+                let mut seen: std::collections::HashSet<String> =
+                    combined.iter().map(|h| h.matched.clone()).collect();
+                for hit in extra {
+                    if seen.insert(hit.matched.clone()) {
+                        combined.push(hit);
+                    }
+                }
+            }
+            combined.truncate(max_hits);
+            combined
         }
-        None if decoded => crate::search_default_clues_with_decoded(&index, &txns, limit),
-        None => find_default_clues(&index, &txns, limit),
+        None => find_default_clues(index, txns_slice, max_hits),
     };
+    let total_matches = hits.len();
+    let truncated = total_matches > limit;
+    let hits: Vec<_> = hits.into_iter().take(limit).collect();
     let val = json!({
         "count": hits.len(),
+        "total_matches": total_matches,
+        "truncated": truncated,
         "decoded": decoded,
         "regex": regex_opt,
         "hits": hits,
     });
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_diff_pcaps(args: &Map<String, Value>) -> Result<String, String> {
-    let baseline = validate_readonly_file(req_str(args, "baseline")?, "baseline")?;
-    let target = validate_readonly_file(req_str(args, "target")?, "target")?;
+fn call_diff_pcaps(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let baseline = resolve_readonly_file(req_str(args, "baseline")?, "基线抓包文件")?;
+    let target = resolve_readonly_file(req_str(args, "target")?, "目标抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
+    let redact = opt_bool(args, "redact", false)?;
     let report = diff_captures_cancellable(
         &baseline,
         &target,
@@ -978,41 +1457,54 @@ fn call_diff_pcaps(args: &Map<String, Value>) -> Result<String, String> {
     )
     .map_err(|e| format!("双包对比失败：{e}"))?;
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    Ok(format_bounded_value(val, None))
+    Ok(finalize_tool_value(
+        val,
+        redact,
+        &[baseline.as_path(), target.as_path()],
+    ))
 }
 
-fn call_match_ioc(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "capture")?;
+fn call_match_ioc(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
-    let raw_rules = args
-        .get("rules")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "缺少必需数组参数 `rules`".to_string())?;
-    if raw_rules.is_empty() {
-        return Err("参数 `rules` 不能为空".to_string());
-    }
+    let redact = opt_bool(args, "redact", false)?;
+    let raw_rules = match args.get("rules") {
+        None | Some(Value::Null) => {
+            return Err(ToolError::invalid_params("缺少必需数组参数 `rules`"));
+        }
+        Some(Value::Array(arr)) if arr.is_empty() => {
+            return Err(ToolError::invalid_params("参数 `rules` 不能为空"));
+        }
+        Some(Value::Array(arr)) => arr,
+        Some(_) => {
+            return Err(ToolError::invalid_params("参数 `rules` 必须是字符串数组"));
+        }
+    };
     if raw_rules.len() > MAX_IOC_RULE_FILES {
-        return Err(format!("规则文件数量超过上限 {MAX_IOC_RULE_FILES}"));
+        return Err(ToolError::invalid_params(format!(
+            "规则文件数量超过上限 {MAX_IOC_RULE_FILES}"
+        )));
     }
     let mut rule_paths = Vec::with_capacity(raw_rules.len());
     for (i, item) in raw_rules.iter().enumerate() {
         let s = item
             .as_str()
-            .ok_or_else(|| format!("rules[{i}] 必须是字符串路径"))?;
-        rule_paths.push(validate_readonly_file(s, &format!("rules[{i}]"))?);
+            .ok_or_else(|| ToolError::invalid_params(format!("rules[{i}] 必须是字符串路径")))?;
+        rule_paths.push(resolve_readonly_file(s, &format!("rules[{i}]"))?);
     }
 
     let ruleset = load_ioc_rule_files(&rule_paths).map_err(|e| format!("加载规则失败：{e}"))?;
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let txns = extract_http_transactions(&index, MCP_HTTP_BUDGET_BYTES);
-    let artifacts = extract_artifacts(&index, &txns, MCP_ARTIFACT_BUDGET_BYTES);
-    let tls = analyze_tls_summary(&index);
-    let dns_deep = analyze_dns_deep(&index, &txns);
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let txns = capture.http_transactions();
+    let txns_slice = txns.as_slice();
+    let artifacts = extract_artifacts(index, txns_slice, MCP_ARTIFACT_BUDGET_BYTES);
+    let tls = analyze_tls_summary(index);
+    let dns_deep = analyze_dns_deep(index, txns_slice);
     let mut report = match_ioc_rules_cancellable(
         &ruleset,
-        &index,
-        &txns,
+        index,
+        txns_slice,
         &artifacts,
         &tls,
         Some(&dns_deep),
@@ -1023,17 +1515,22 @@ fn call_match_ioc(args: &Map<String, Value>) -> Result<String, String> {
         report.truncated = true;
     }
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    Ok(format_bounded_value(val, None))
+    let mut paths: Vec<&Path> = Vec::with_capacity(rule_paths.len() + 1);
+    paths.push(path.as_path());
+    for rule_path in &rule_paths {
+        paths.push(rule_path.as_path());
+    }
+    Ok(finalize_tool_value(val, redact, &paths))
 }
 
-fn call_query_ics(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "抓包文件")?;
+fn call_query_ics(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
     let redact = opt_bool(args, "redact", false)?;
 
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let mut report = analyze_ics(&index).map_err(|e| format!("ICS 分析失败：{e}"))?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let mut report = analyze_ics(index).map_err(|e| format!("ICS 分析失败：{e}"))?;
     if report.events.len() > limit {
         report.events.truncate(limit);
         report.events_truncated = true;
@@ -1047,17 +1544,14 @@ fn call_query_ics(args: &Map<String, Value>) -> Result<String, String> {
         report.devices_truncated = true;
     }
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    let mut redactor = make_redactor_for_capture(redact, &path);
-    Ok(format_bounded_value(val, redactor.as_mut()))
+    Ok(finalize_tool_value(val, redact, &[path.as_path()]))
 }
 
-fn call_query_iov(args: &Map<String, Value>) -> Result<String, String> {
-    let path = validate_readonly_file(req_str(args, "path")?, "抓包文件")?;
-    let dbc_path = match args.get("dbc_path") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(validate_readonly_file(s, "DBC 文件")?),
-        Some(_) => return Err("参数 `dbc_path` 必须是字符串".to_string()),
-    };
+fn call_query_iov(args: &Map<String, Value>) -> Result<String, ToolError> {
+    let path = resolve_readonly_file(req_str(args, "path")?, "抓包文件")?;
+    let dbc_path = opt_str(args, "dbc_path")?
+        .map(|raw| resolve_readonly_file(raw, "DBC 文件"))
+        .transpose()?;
     let limit = opt_usize_clamped(args, "limit", DEFAULT_QUERY_LIMIT, 1, MAX_QUERY_LIMIT)?;
     let redact = opt_bool(args, "redact", false)?;
 
@@ -1065,9 +1559,9 @@ fn call_query_iov(args: &Map<String, Value>) -> Result<String, String> {
         Some(p) => Some(load_dbc_file(p).map_err(|e| format!("加载 DBC 文件失败：{e}"))?),
         None => None,
     };
-    let index = index_capture(&path, &ReassemblyConfig::default(), |_| {})
-        .map_err(|e| format!("索引抓包失败：{e}"))?;
-    let mut report = analyze_iov(&index, dbc.as_ref()).map_err(|e| format!("IoV 分析失败：{e}"))?;
+    let capture = load_capture(&path)?;
+    let index = capture.index.as_ref();
+    let mut report = analyze_iov(index, dbc.as_ref()).map_err(|e| format!("IoV 分析失败：{e}"))?;
     if report.events.len() > limit {
         report.events.truncate(limit);
         report.events_truncated = true;
@@ -1085,12 +1579,58 @@ fn call_query_iov(args: &Map<String, Value>) -> Result<String, String> {
         report.dbc_series_truncated = true;
     }
     let val = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-    let mut redactor = make_redactor_for_capture(redact, &path);
-    Ok(format_bounded_value(val, redactor.as_mut()))
+    let mut paths: Vec<&Path> = vec![path.as_path()];
+    if let Some(dbc_path) = dbc_path.as_deref() {
+        paths.push(dbc_path);
+    }
+    Ok(finalize_tool_value(val, redact, &paths))
+}
+
+fn allowed_tool_args(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "env_status" => &[],
+        "triage_capture" => &["path", "redact", "noise_rules_path"],
+        "filter_packets" => &["path", "expr", "limit", "redact"],
+        "follow_stream" => &["path", "stream_id", "max_bytes", "redact"],
+        "query_storyline" => &["path", "with_m4", "redact"],
+        "query_tls" => &["path", "limit", "redact"],
+        "query_dns_deep" => &["path", "limit", "redact"],
+        "query_auth_lan" => &["path", "limit", "redact"],
+        "query_websocket_mail" => &["path", "limit", "redact"],
+        "search_clues" => &["path", "regex", "decoded", "limit", "redact"],
+        "diff_pcaps" => &["baseline", "target", "limit", "redact"],
+        "match_ioc" => &["path", "rules", "limit", "redact"],
+        "query_ics" => &["path", "limit", "redact"],
+        "query_iov" => &["path", "dbc_path", "limit", "redact"],
+        _ => return None,
+    })
 }
 
 fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, (i64, String)> {
-    let res = match name {
+    let Some(allowed) = allowed_tool_args(name) else {
+        let echo = truncate_utf8_owned(name, MAX_MCP_ERROR_ECHO_BYTES);
+        return Err((
+            -32602,
+            sanitize_error_message(&format!("未知工具：{echo}"), args),
+        ));
+    };
+    let mut unknown: Vec<&str> = args
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        let joined = unknown.join("`, `");
+        return Err((
+            -32602,
+            sanitize_error_message(
+                &format!("参数错误：工具 `{name}` 不支持未声明参数 `{joined}`"),
+                args,
+            ),
+        ));
+    }
+    let res: Result<String, ToolError> = match name {
         "env_status" => call_env_status(),
         "triage_capture" => call_triage_capture(args),
         "filter_packets" => call_filter_packets(args),
@@ -1105,15 +1645,16 @@ fn dispatch_tool(name: &str, args: &Map<String, Value>) -> Result<Value, (i64, S
         "match_ioc" => call_match_ioc(args),
         "query_ics" => call_query_ics(args),
         "query_iov" => call_query_iov(args),
-        _ => {
-            let echo = truncate_utf8_owned(name, MAX_MCP_ERROR_ECHO_BYTES);
-            return Err((-32602, format!("未知工具：{echo}")));
-        }
+        _ => Err(ToolError::invalid_params(format!(
+            "未知工具：{}",
+            truncate_utf8_owned(name, MAX_MCP_ERROR_ECHO_BYTES)
+        ))),
     };
-    Ok(match res {
-        Ok(text) => tool_text_ok(text),
-        Err(msg) => tool_text_err(msg),
-    })
+    match res {
+        Ok(text) => Ok(tool_text_ok(text)),
+        Err(ToolError::InvalidParams(msg)) => Err((-32602, sanitize_error_message(&msg, args))),
+        Err(ToolError::Failed(msg)) => Ok(tool_text_err(sanitize_error_message(&msg, args))),
+    }
 }
 
 fn handle_request_line(line: &[u8]) -> Option<Value> {
@@ -1137,7 +1678,17 @@ fn handle_request_line(line: &[u8]) -> Option<Value> {
             "Invalid Request: expected JSON object",
         ));
     };
-    let id_opt = obj.get("id").cloned();
+    let id_opt = match obj.get("id") {
+        None => None,
+        Some(v) if v.is_string() || v.is_number() || v.is_null() => Some(v.clone()),
+        Some(_) => {
+            return Some(jsonrpc_err(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
+    };
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(jsonrpc_err(
             id_opt.unwrap_or(Value::Null),
@@ -1206,6 +1757,7 @@ fn handle_request_line(line: &[u8]) -> Option<Value> {
 /// Run the read-only stdio JSON-RPC 2.0 / MCP server until EOF.
 #[inline(never)]
 pub fn run_mcp_stdio() -> Result<(), String> {
+    CAPTURE_CACHE.with(|cache| cache.borrow_mut().clear());
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -1326,7 +1878,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn validate_readonly_file_rejects_symlinked_parent_dir() {
+    fn resolve_readonly_file_rejects_symlinked_parent_dir() {
         let base = std::env::temp_dir().join(format!(
             "futilewire_mcp_sym_parent_{}_{}",
             std::process::id(),
@@ -1342,11 +1894,11 @@ mod tests {
         std::fs::write(&file_path, b"pcap").unwrap();
         std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
 
-        let via_real = validate_readonly_file(file_path.to_str().unwrap(), "capture");
+        let via_real = resolve_readonly_file(file_path.to_str().unwrap(), "capture");
         assert!(via_real.is_ok(), "expected real path to pass: {via_real:?}");
 
         let via_link_path = link_dir.join("sample.pcap");
-        let via_link = validate_readonly_file(via_link_path.to_str().unwrap(), "capture");
+        let via_link = resolve_readonly_file(via_link_path.to_str().unwrap(), "capture");
         let _ = std::fs::remove_dir_all(&base);
         assert!(
             via_link.is_err(),
@@ -1356,7 +1908,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn validate_readonly_file_rejects_reparse_parent_dir() {
+    fn resolve_readonly_file_rejects_reparse_parent_dir() {
         let base = std::env::temp_dir().join(format!(
             "futilewire_mcp_junc_parent_{}_{}",
             std::process::id(),
@@ -1383,11 +1935,11 @@ mod tests {
             .expect("spawn mklink /J");
         assert!(status.success(), "mklink /J failed: {status}");
 
-        let via_real = validate_readonly_file(file_path.to_str().unwrap(), "capture");
+        let via_real = resolve_readonly_file(file_path.to_str().unwrap(), "capture");
         assert!(via_real.is_ok(), "expected real path to pass: {via_real:?}");
 
         let via_junc_path = junc_dir.join("sample.pcap");
-        let via_junc = validate_readonly_file(via_junc_path.to_str().unwrap(), "capture");
+        let via_junc = resolve_readonly_file(via_junc_path.to_str().unwrap(), "capture");
         let _ = std::fs::remove_dir(&junc_dir);
         let _ = std::fs::remove_dir_all(&base);
         assert!(

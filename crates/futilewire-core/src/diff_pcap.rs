@@ -1,6 +1,7 @@
 //! Read-only dual-capture baseline comparison (`diff-pcap`).
 
-use std::collections::BTreeMap;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,7 +142,7 @@ pub struct PcapDiffReport {
 
 struct CaptureSnapshot {
     overview: DiffCaptureOverview,
-    endpoints: BTreeMap<String, (u64, u64)>,
+    endpoints: BTreeMap<IpAddr, (u64, u64)>,
     domains: BTreeMap<String, u64>,
     ja3: BTreeMap<String, u64>,
     ja3s: BTreeMap<String, u64>,
@@ -197,7 +198,6 @@ fn bounded_insert_high_alert(
     category: &str,
     severity: &str,
     summary: String,
-    raw_truncated: &mut bool,
     high_alerts_truncated: &mut bool,
 ) {
     let clean = sanitize_terminal_inline(&summary);
@@ -206,7 +206,6 @@ fn bounded_insert_high_alert(
         return;
     }
     if high_alerts.len() >= MAX_DIFF_RAW_KEYS {
-        *raw_truncated = true;
         *high_alerts_truncated = true;
         return;
     }
@@ -218,6 +217,16 @@ fn bounded_insert_high_alert(
             summary: clean,
         },
     );
+}
+
+fn severity_priority(severity: &str) -> u8 {
+    match severity {
+        "危急" | "确认" | "Critical" | "Confirmed" => 4,
+        "高" | "High" => 3,
+        "中" | "Medium" => 2,
+        "低" | "Low" => 1,
+        _ => 0,
+    }
 }
 
 fn normalize_domain(raw: &str) -> Option<String> {
@@ -265,7 +274,7 @@ fn collect_snapshot(
         ..DiffCaptureOverview::default()
     };
 
-    let mut endpoints: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut endpoints: BTreeMap<IpAddr, (u64, u64)> = BTreeMap::new();
     let mut domains: BTreeMap<String, u64> = BTreeMap::new();
     let mut ja3: BTreeMap<String, u64> = BTreeMap::new();
     let mut ja3s: BTreeMap<String, u64> = BTreeMap::new();
@@ -309,12 +318,11 @@ fn collect_snapshot(
 
         if let Some((src, dst)) = index.packet_endpoints_with_fallback(i) {
             for ip in [src, dst] {
-                let k = ip.to_string();
-                if let Some(entry) = endpoints.get_mut(&k) {
+                if let Some(entry) = endpoints.get_mut(&ip) {
                     entry.0 = entry.0.saturating_add(1);
                     entry.1 = entry.1.saturating_add(b);
                 } else if endpoints.len() < MAX_DIFF_RAW_KEYS {
-                    endpoints.insert(k, (1, b));
+                    endpoints.insert(ip, (1, b));
                 } else {
                     raw_truncated = true;
                 }
@@ -425,7 +433,9 @@ fn collect_snapshot(
     let lan_alert_count = lan_report
         .arp_spoof_count
         .saturating_add(usize::from(lan_report.rogue_dhcp_suspected))
-        .saturating_add(lan_report.icmp_redirects.len());
+        .saturating_add(usize::from(lan_report.rogue_dhcpv6_suspected))
+        .saturating_add(lan_report.icmp_redirects.len())
+        .saturating_add(lan_report.icmpv6_redirects.len());
     let dns_alert_count = dns_deep
         .nxdomain_bursts
         .len()
@@ -449,7 +459,6 @@ fn collect_snapshot(
             category,
             severity,
             summary,
-            &mut raw_truncated,
             &mut high_alerts_truncated,
         );
     };
@@ -523,6 +532,23 @@ fn collect_snapshot(
             format!("多 DHCP 服务器 ({} 台)", lan_report.dhcp_servers.len()),
         );
     }
+    if lan_report.rogue_dhcpv6_suspected {
+        record_high(
+            "LAN",
+            "高",
+            format!("多 DHCPv6 服务器 ({} 台)", lan_report.dhcpv6_servers.len()),
+        );
+    }
+    for r in &lan_report.icmpv6_redirects {
+        record_high(
+            "LAN",
+            "高",
+            format!(
+                "ICMPv6 重定向 {} -> {} via {}",
+                r.src_ip, r.dst_ip, r.target_ip
+            ),
+        );
+    }
     for nx in &dns_deep.nxdomain_bursts {
         record_high(
             "Deep DNS",
@@ -560,36 +586,176 @@ fn collect_snapshot(
     })
 }
 
+/// Bounded Top-K selector: items use "worse compares greater" ordering so the
+/// `BinaryHeap` exposes the current worst retained item at `peek()`.
+struct TopK<T> {
+    limit: usize,
+    heap: BinaryHeap<T>,
+}
+
+impl<T: Ord> TopK<T> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn push(&mut self, item: T) {
+        if self.heap.len() < self.limit {
+            self.heap.push(item);
+        } else {
+            let replace = self
+                .heap
+                .peek()
+                .is_some_and(|worst| item.cmp(worst) == CmpOrdering::Less);
+            if replace {
+                self.heap.pop();
+                self.heap.push(item);
+            }
+        }
+    }
+
+    fn into_sorted_vec(self) -> Vec<T> {
+        self.heap.into_sorted_vec()
+    }
+}
+
+/// Ranking wrapper for bounded Top-K selection: a "worse" item compares greater
+/// so that `BinaryHeap` exposes the current worst retained item at `peek()`.
+struct EndpointRank {
+    ip: IpAddr,
+    packets: u64,
+    bytes: u64,
+}
+
+impl PartialEq for EndpointRank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for EndpointRank {}
+
+impl PartialOrd for EndpointRank {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EndpointRank {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .bytes
+            .cmp(&self.bytes)
+            .then_with(|| self.ip.cmp(&other.ip))
+    }
+}
+
+struct StringRank<'a> {
+    value: &'a str,
+    count: u64,
+}
+
+impl PartialEq for StringRank<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for StringRank<'_> {}
+
+impl PartialOrd for StringRank<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for StringRank<'_> {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .count
+            .cmp(&self.count)
+            .then_with(|| self.value.cmp(other.value))
+    }
+}
+
+struct PortRank<'a> {
+    proto: &'a str,
+    port: u16,
+    stream_count: u64,
+    packets: u64,
+    bytes: u64,
+}
+
+impl PartialEq for PortRank<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == CmpOrdering::Equal
+    }
+}
+
+impl Eq for PortRank<'_> {}
+
+impl PartialOrd for PortRank<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PortRank<'_> {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .bytes
+            .cmp(&self.bytes)
+            .then_with(|| self.proto.cmp(other.proto))
+            .then_with(|| self.port.cmp(&other.port))
+    }
+}
+
 fn diff_endpoints(
-    base: &BTreeMap<String, (u64, u64)>,
-    target: &BTreeMap<String, (u64, u64)>,
+    base: &BTreeMap<IpAddr, (u64, u64)>,
+    target: &BTreeMap<IpAddr, (u64, u64)>,
     limit: usize,
 ) -> DiffSection<DiffEndpointItem> {
-    let mut added: Vec<DiffEndpointItem> = target
-        .iter()
-        .filter(|(k, _)| !base.contains_key(*k))
-        .map(|(ip, &(packets, bytes))| DiffEndpointItem {
-            ip: ip.clone(),
-            packets,
-            bytes,
+    let mut added = TopK::new(limit);
+    let mut total_added = 0usize;
+    for (&ip, &(packets, bytes)) in target {
+        if base.contains_key(&ip) {
+            continue;
+        }
+        total_added += 1;
+        added.push(EndpointRank { ip, packets, bytes });
+    }
+    let added: Vec<DiffEndpointItem> = added
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffEndpointItem {
+            ip: r.ip.to_string(),
+            packets: r.packets,
+            bytes: r.bytes,
         })
         .collect();
-    added.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ip.cmp(&b.ip)));
-    let mut removed: Vec<DiffEndpointItem> = base
-        .iter()
-        .filter(|(k, _)| !target.contains_key(*k))
-        .map(|(ip, &(packets, bytes))| DiffEndpointItem {
-            ip: ip.clone(),
-            packets,
-            bytes,
+
+    let mut removed = TopK::new(limit);
+    let mut total_removed = 0usize;
+    for (&ip, &(packets, bytes)) in base {
+        if target.contains_key(&ip) {
+            continue;
+        }
+        total_removed += 1;
+        removed.push(EndpointRank { ip, packets, bytes });
+    }
+    let removed: Vec<DiffEndpointItem> = removed
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffEndpointItem {
+            ip: r.ip.to_string(),
+            packets: r.packets,
+            bytes: r.bytes,
         })
         .collect();
-    removed.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.ip.cmp(&b.ip)));
-    let total_added = added.len();
-    let total_removed = removed.len();
+
     let truncated = total_added > limit || total_removed > limit;
-    added.truncate(limit);
-    removed.truncate(limit);
     DiffSection {
         added,
         removed,
@@ -604,29 +770,49 @@ fn diff_strings(
     target: &BTreeMap<String, u64>,
     limit: usize,
 ) -> DiffSection<DiffStringItem> {
-    let mut added: Vec<DiffStringItem> = target
-        .iter()
-        .filter(|(k, _)| !base.contains_key(*k))
-        .map(|(value, &count)| DiffStringItem {
-            value: value.clone(),
+    let mut added = TopK::new(limit);
+    let mut total_added = 0usize;
+    for (value, &count) in target {
+        if base.contains_key(value) {
+            continue;
+        }
+        total_added += 1;
+        added.push(StringRank {
+            value: value.as_str(),
             count,
+        });
+    }
+    let added: Vec<DiffStringItem> = added
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffStringItem {
+            value: r.value.to_string(),
+            count: r.count,
         })
         .collect();
-    added.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
-    let mut removed: Vec<DiffStringItem> = base
-        .iter()
-        .filter(|(k, _)| !target.contains_key(*k))
-        .map(|(value, &count)| DiffStringItem {
-            value: value.clone(),
+
+    let mut removed = TopK::new(limit);
+    let mut total_removed = 0usize;
+    for (value, &count) in base {
+        if target.contains_key(value) {
+            continue;
+        }
+        total_removed += 1;
+        removed.push(StringRank {
+            value: value.as_str(),
             count,
+        });
+    }
+    let removed: Vec<DiffStringItem> = removed
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffStringItem {
+            value: r.value.to_string(),
+            count: r.count,
         })
         .collect();
-    removed.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.cmp(&b.value)));
-    let total_added = added.len();
-    let total_removed = removed.len();
+
     let truncated = total_added > limit || total_removed > limit;
-    added.truncate(limit);
-    removed.truncate(limit);
     DiffSection {
         added,
         removed,
@@ -641,49 +827,93 @@ fn diff_ports(
     target: &BTreeMap<(String, u16), (u64, u64, u64)>,
     limit: usize,
 ) -> DiffSection<DiffPortItem> {
-    let mut added: Vec<DiffPortItem> = target
-        .iter()
-        .filter(|(k, _)| !base.contains_key(*k))
-        .map(
-            |((proto, port), &(stream_count, packets, bytes))| DiffPortItem {
-                proto: proto.clone(),
-                port: *port,
-                stream_count,
-                packets,
-                bytes,
-            },
-        )
+    let mut added = TopK::new(limit);
+    let mut total_added = 0usize;
+    let mut base_keys = base.keys().peekable();
+    for ((proto, port), &(stream_count, packets, bytes)) in target {
+        let probe = (proto.as_str(), *port);
+        let mut exists_in_base = false;
+        while let Some(&base_key) = base_keys.peek() {
+            match (base_key.0.as_str(), base_key.1).cmp(&probe) {
+                CmpOrdering::Less => {
+                    base_keys.next();
+                }
+                CmpOrdering::Equal => {
+                    exists_in_base = true;
+                    base_keys.next();
+                    break;
+                }
+                CmpOrdering::Greater => break,
+            }
+        }
+        if exists_in_base {
+            continue;
+        }
+        total_added += 1;
+        added.push(PortRank {
+            proto: proto.as_str(),
+            port: *port,
+            stream_count,
+            packets,
+            bytes,
+        });
+    }
+    let added: Vec<DiffPortItem> = added
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffPortItem {
+            proto: r.proto.to_string(),
+            port: r.port,
+            stream_count: r.stream_count,
+            packets: r.packets,
+            bytes: r.bytes,
+        })
         .collect();
-    added.sort_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| a.proto.cmp(&b.proto))
-            .then_with(|| a.port.cmp(&b.port))
-    });
-    let mut removed: Vec<DiffPortItem> = base
-        .iter()
-        .filter(|(k, _)| !target.contains_key(*k))
-        .map(
-            |((proto, port), &(stream_count, packets, bytes))| DiffPortItem {
-                proto: proto.clone(),
-                port: *port,
-                stream_count,
-                packets,
-                bytes,
-            },
-        )
+
+    let mut removed = TopK::new(limit);
+    let mut total_removed = 0usize;
+    let mut target_keys = target.keys().peekable();
+    for (key, &(stream_count, packets, bytes)) in base {
+        let probe = (key.0.as_str(), key.1);
+        let mut exists_in_target = false;
+        while let Some(&target_key) = target_keys.peek() {
+            match (target_key.0.as_str(), target_key.1).cmp(&probe) {
+                CmpOrdering::Less => {
+                    target_keys.next();
+                }
+                CmpOrdering::Equal => {
+                    exists_in_target = true;
+                    target_keys.next();
+                    break;
+                }
+                CmpOrdering::Greater => break,
+            }
+        }
+        if exists_in_target {
+            continue;
+        }
+        total_removed += 1;
+        removed.push(PortRank {
+            proto: key.0.as_str(),
+            port: key.1,
+            stream_count,
+            packets,
+            bytes,
+        });
+    }
+    let removed: Vec<DiffPortItem> = removed
+        .into_sorted_vec()
+        .into_iter()
+        .map(|r| DiffPortItem {
+            proto: r.proto.to_string(),
+            port: r.port,
+            stream_count: r.stream_count,
+            packets: r.packets,
+            bytes: r.bytes,
+        })
         .collect();
-    removed.sort_by(|a, b| {
-        b.bytes
-            .cmp(&a.bytes)
-            .then_with(|| a.proto.cmp(&b.proto))
-            .then_with(|| a.port.cmp(&b.port))
-    });
-    let total_added = added.len();
-    let total_removed = removed.len();
+
     let truncated = total_added > limit || total_removed > limit;
-    added.truncate(limit);
-    removed.truncate(limit);
     DiffSection {
         added,
         removed,
@@ -752,13 +982,22 @@ pub fn diff_captures_cancellable(
     let mut new_high_alerts: Vec<DiffNewAlert> = tgt
         .high_alerts
         .into_iter()
-        .filter(|(k, _)| !base.high_alerts.contains_key(k))
-        .map(|(_, v)| v)
+        .filter(|(key, _)| !base.high_alerts.contains_key(key))
+        .map(|(_, alert)| alert)
         .collect();
-    let new_high_alerts_truncated = new_high_alerts.len() > clamped_limit
-        || base.high_alerts_truncated
-        || tgt.high_alerts_truncated;
-    new_high_alerts.truncate(clamped_limit);
+    let new_high_total = new_high_alerts.len();
+    new_high_alerts.sort_by(|a, b| {
+        severity_priority(&b.severity)
+            .cmp(&severity_priority(&a.severity))
+            .then_with(|| a.category.cmp(&b.category))
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.summary.cmp(&b.summary))
+    });
+    if new_high_alerts.len() > clamped_limit {
+        new_high_alerts.truncate(clamped_limit);
+    }
+    let new_high_alerts_truncated =
+        new_high_total > clamped_limit || base.high_alerts_truncated || tgt.high_alerts_truncated;
 
     let raw_keys_truncated = base.raw_truncated || tgt.raw_truncated;
     let mut notes = Vec::new();
@@ -1002,7 +1241,6 @@ mod tests {
     #[test]
     fn duplicate_high_alert_at_capacity_does_not_mark_truncated() {
         let mut high_alerts = BTreeMap::new();
-        let mut raw_truncated = false;
         let mut high_alerts_truncated = false;
 
         for i in 0..MAX_DIFF_RAW_KEYS {
@@ -1011,38 +1249,32 @@ mod tests {
                 "WebAudit",
                 "High",
                 format!("rule-{i}"),
-                &mut raw_truncated,
                 &mut high_alerts_truncated,
             );
         }
         assert_eq!(high_alerts.len(), MAX_DIFF_RAW_KEYS);
-        assert!(!raw_truncated);
         assert!(!high_alerts_truncated);
 
-        // Duplicate existing key at capacity must not set truncation flags.
+        // Duplicate existing key at capacity must not set the truncation flag.
         bounded_insert_high_alert(
             &mut high_alerts,
             "WebAudit",
             "High",
             "rule-0".to_string(),
-            &mut raw_truncated,
             &mut high_alerts_truncated,
         );
         assert_eq!(high_alerts.len(), MAX_DIFF_RAW_KEYS);
-        assert!(!raw_truncated);
         assert!(!high_alerts_truncated);
 
-        // A genuinely new key at capacity must set both truncation flags.
+        // A genuinely new key at capacity must set the truncation flag.
         bounded_insert_high_alert(
             &mut high_alerts,
             "WebAudit",
             "High",
             "rule-overflow".to_string(),
-            &mut raw_truncated,
             &mut high_alerts_truncated,
         );
         assert_eq!(high_alerts.len(), MAX_DIFF_RAW_KEYS);
-        assert!(raw_truncated);
         assert!(high_alerts_truncated);
     }
 }

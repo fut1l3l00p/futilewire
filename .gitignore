@@ -29,3 +29,14 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Local-only agent, architecture, planning & audit docs (never commit)
+AGENTS.md
+DESIGN.md
+docs/REQUIREMENTS.md
+docs/00-source.md
+docs/PLAN.md
+docs/PROGRESS.md
+docs/roadmap.md
+docs/*audit*
+docs/*Issue*

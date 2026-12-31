@@ -181,6 +181,48 @@ fn uuid128_string(bytes: &[u8]) -> String {
     )
 }
 
+/// Recognize a 16-bit Bluetooth SIG assigned UUID expanded into the 128-bit
+/// Bluetooth Base UUID (`0000xxxx-0000-1000-8000-00805f9b34fb`), accepting
+/// both wire little-endian order and big-endian textual order.
+fn uuid_is_base16(uuid: &[u8], short: u16) -> bool {
+    if uuid.len() != 16 {
+        return false;
+    }
+    let base_be: [u8; 16] = [
+        0x00,
+        0x00,
+        (short >> 8) as u8,
+        short as u8,
+        0x00,
+        0x00,
+        0x10,
+        0x00,
+        0x80,
+        0x00,
+        0x00,
+        0x80,
+        0x5f,
+        0x9b,
+        0x34,
+        0xfb,
+    ];
+    if uuid == &base_be[..] {
+        return true;
+    }
+    if uuid.iter().rev().copied().eq(base_be.iter().copied()) {
+        return true;
+    }
+    uuid[0..4] == [(short & 0xff) as u8, (short >> 8) as u8, 0, 0] && uuid[4..] == base_be[4..]
+}
+
+fn is_char_decl_uuid(uuid: &[u8]) -> bool {
+    uuid == [0x03, 0x28] || uuid == [0x28, 0x03] || uuid_is_base16(uuid, 0x2803)
+}
+
+fn is_hid_report_uuid(uuid: &[u8]) -> bool {
+    uuid == [0x4d, 0x2a] || uuid == [0x2a, 0x4d] || uuid_is_base16(uuid, 0x2a4d)
+}
+
 #[derive(Default)]
 struct AdvData {
     local_name: Option<String>,
@@ -446,6 +488,7 @@ impl<'a> Analyzer<'a> {
         if self.att_hid_handles.len() >= 4096
             && !self.att_hid_handles.contains(&(conn_handle, handle))
         {
+            self.report.att_truncated = true;
             return;
         }
         if self.att_hid_handles.insert((conn_handle, handle)) {
@@ -568,6 +611,7 @@ impl<'a> Analyzer<'a> {
         rssi: i8,
     ) {
         let adv = parse_ad_structures(data);
+        let mut list_truncated = false;
         if let Some(idx) = self.ensure_device(&address, true, pkt)
             && let Some(d) = self.report.devices.get_mut(idx)
         {
@@ -578,6 +622,7 @@ impl<'a> Analyzer<'a> {
             const MAX_DEVICE_LIST_ITEMS: usize = 256;
             for u in &adv.service_uuids {
                 if d.service_uuids.len() >= MAX_DEVICE_LIST_ITEMS {
+                    list_truncated = true;
                     break;
                 }
                 if !d.service_uuids.contains(u) {
@@ -586,6 +631,7 @@ impl<'a> Analyzer<'a> {
             }
             for m in &adv.manufacturer_ids {
                 if d.manufacturer_ids.len() >= MAX_DEVICE_LIST_ITEMS {
+                    list_truncated = true;
                     break;
                 }
                 if !d.manufacturer_ids.contains(m) {
@@ -598,6 +644,9 @@ impl<'a> Analyzer<'a> {
             d.adv_count = d.adv_count.saturating_add(1);
             d.first_packet = d.first_packet.min(pkt);
             d.last_packet = d.last_packet.max(pkt);
+        }
+        if list_truncated {
+            self.report.adv_truncated = true;
         }
         if self.report.adv_reports.len() < MAX_BT_ADV_REPORTS {
             self.report.adv_reports.push(BtAdvReport {
@@ -614,14 +663,14 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn handle_event(&mut self, hci: &[u8], pkt: u32) {
-        if hci.len() < 3 {
+    fn handle_event(&mut self, body: &[u8], pkt: u32) {
+        if body.len() < 2 {
             return;
         }
-        let event = hci[1];
-        let plen = hci[2] as usize;
-        let end = 3usize.saturating_add(plen).min(hci.len());
-        let params = &hci[3..end];
+        let event = body[0];
+        let plen = body[1] as usize;
+        let end = 2usize.saturating_add(plen).min(body.len());
+        let params = &body[2..end];
         match event {
             0x03 => {
                 if params.len() >= 11 {
@@ -728,19 +777,19 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn handle_acl(&mut self, hci: &[u8], pkt: u32, is_rx: bool) {
-        if hci.len() < 5 {
+    fn handle_acl(&mut self, body: &[u8], pkt: u32, is_rx: bool) {
+        if body.len() < 4 {
             return;
         }
-        let hdr = u16::from_le_bytes([hci[1], hci[2]]);
+        let hdr = u16::from_le_bytes([body[0], body[1]]);
         let conn_handle = hdr & 0x0fff;
         let pb = (hdr >> 12) & 0x03;
-        let dlen = u16::from_le_bytes([hci[3], hci[4]]) as usize;
-        let end = 5usize.saturating_add(dlen).min(hci.len());
-        if end <= 5 {
+        let dlen = u16::from_le_bytes([body[2], body[3]]) as usize;
+        let end = 4usize.saturating_add(dlen).min(body.len());
+        if end <= 4 {
             return;
         }
-        let data = &hci[5..end];
+        let data = &body[4..end];
         let key = (conn_handle, is_rx);
         match pb {
             0x00 | 0x02 => {
@@ -976,7 +1025,10 @@ impl<'a> Analyzer<'a> {
                     break;
                 }
                 let l0 = avail[2];
-                let (plen, lbytes) = if l0 & 1 != 0 {
+                // TS 27.010 Length field: EA=1 ends a single octet (7-bit length),
+                // EA=0 means a second octet follows (extended 2-octet length).
+                let ea_one_octet = l0 & 1 != 0;
+                let (plen, lbytes) = if ea_one_octet {
                     ((l0 >> 1) as usize, 1usize)
                 } else {
                     if avail.len() < 4 {
@@ -1079,8 +1131,19 @@ impl<'a> Analyzer<'a> {
                 }
             }
             if let Some(idx) = self.rfcomm_index.remove(&(conn_handle, dlci)) {
+                if let Some(ch) = self.report.rfcomm_channels.get_mut(idx) {
+                    if ch.peer_addr.is_none() {
+                        ch.peer_addr = self.conn_addr.get(&conn_handle).cloned();
+                    }
+                    if let Some(preview) = self.rfcomm_previews.remove(&(conn_handle, dlci)) {
+                        let n = preview.len().min(64);
+                        ch.sample_hex = hex::encode(&preview[..n]);
+                        ch.ascii_preview = ascii_preview(&preview);
+                    }
+                } else {
+                    self.rfcomm_previews.remove(&(conn_handle, dlci));
+                }
                 self.sealed_rfcomm_rows.insert(idx);
-                self.rfcomm_previews.remove(&(conn_handle, dlci));
             }
         }
         for (dlci, data) in frames {
@@ -1153,18 +1216,31 @@ impl<'a> Analyzer<'a> {
             }
         }
         if let Some(preview) = self.rfcomm_previews.get_mut(&key) {
+            let mut overflowed = false;
             if preview.len() < 256 {
                 let take = (256 - preview.len()).min(data.len());
                 preview.extend_from_slice(&data[..take]);
+                if take < data.len() {
+                    overflowed = true;
+                }
+            } else if !data.is_empty() {
+                overflowed = true;
             }
-            if preview.len() >= 256
-                && let Some(ch) = self.report.rfcomm_channels.get_mut(idx)
-            {
-                ch.truncated = true;
+            if overflowed {
+                if let Some(ch) = self.report.rfcomm_channels.get_mut(idx) {
+                    ch.truncated = true;
+                }
+                self.report.rfcomm_truncated = true;
             }
         } else {
-            self.rfcomm_previews
-                .insert(key, data[..data.len().min(256)].to_vec());
+            let take = data.len().min(256);
+            if take < data.len() {
+                if let Some(ch) = self.report.rfcomm_channels.get_mut(idx) {
+                    ch.truncated = true;
+                }
+                self.report.rfcomm_truncated = true;
+            }
+            self.rfcomm_previews.insert(key, data[..take].to_vec());
         }
     }
 
@@ -1201,7 +1277,8 @@ impl<'a> Analyzer<'a> {
         let mut buf_delta_add = 0usize;
         let mut buf_delta_sub = 0usize;
         if let Some(st) = self.obex_streams.get_mut(&key) {
-            let buf = &mut st.dir_mut(is_rx).buf;
+            let dir = st.dir_mut(is_rx);
+            let buf = &mut dir.buf;
             let before = buf.len();
             let avail_global_buf =
                 MAX_BT_OBEX_STREAM_BUFFER_GLOBAL_BYTES.saturating_sub(self.obex_stream_buf_bytes);
@@ -1223,19 +1300,26 @@ impl<'a> Analyzer<'a> {
             if take > 0 {
                 buf.extend_from_slice(&data[..take]);
             }
+            if buffer_truncated {
+                dir.truncated = true;
+            }
             let mut guard = 0usize;
-            while guard < 64 && buf.len() >= 3 {
+            let mut pos = 0usize;
+            while guard < 64 && buf.len().saturating_sub(pos) >= 3 {
                 guard += 1;
-                let total = u16::from_be_bytes([buf[1], buf[2]]) as usize;
+                let total = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
                 if total < 3 {
-                    buf.drain(..1);
+                    pos += 1;
                     continue;
                 }
-                if buf.len() < total {
+                if buf.len().saturating_sub(pos) < total {
                     break;
                 }
-                completed.push(buf[..total].to_vec());
-                buf.drain(..total);
+                completed.push(buf[pos..pos + total].to_vec());
+                pos += total;
+            }
+            if pos > 0 {
+                buf.drain(..pos);
             }
             let after = buf.len();
             if after >= before {
@@ -1272,17 +1356,19 @@ impl<'a> Analyzer<'a> {
         let is_put = opcode == 0x02 || opcode == 0x82;
         let mut new_name: Option<String> = None;
         let mut new_mime: Option<String> = None;
-        let mut append: Vec<u8> = Vec::new();
         let mut exceeded = false;
         let mut exceeded_global = false;
         let mut end_of_body = false;
-        let body_used = self
+        let mut used = self
             .obex_streams
             .get(&key)
             .map_or(0, |st| st.dir_ref(is_rx).body.len());
-        let mut used = body_used;
         let global_available = self.obex_budget.saturating_sub(self.obex_global_bytes);
         let mut global_taken = 0usize;
+        let Some(st) = self.obex_streams.get_mut(&key) else {
+            return;
+        };
+        let dir = st.dir_mut(is_rx);
         let mut pos = 3usize;
         let mut guard = 0usize;
         while pos < packet.len() && guard < 256 {
@@ -1325,7 +1411,7 @@ impl<'a> Analyzer<'a> {
                             let per_scope = val.len().min(file_room);
                             let take = per_scope.min(global_room);
                             if take > 0 {
-                                append.extend_from_slice(&val[..take]);
+                                dir.body.extend_from_slice(&val[..take]);
                                 used += take;
                                 global_taken += take;
                             }
@@ -1358,20 +1444,14 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
-        if let Some(st) = self.obex_streams.get_mut(&key) {
-            let dir = st.dir_mut(is_rx);
-            if let Some(name) = new_name {
-                dir.filename = Some(name);
-            }
-            if let Some(mime) = new_mime {
-                dir.declared_mime = mime;
-            }
-            if is_put {
-                dir.body.extend_from_slice(&append);
-                if exceeded || exceeded_global {
-                    dir.truncated = true;
-                }
-            }
+        if let Some(name) = new_name {
+            dir.filename = Some(name);
+        }
+        if let Some(mime) = new_mime {
+            dir.declared_mime = mime;
+        }
+        if is_put && (exceeded || exceeded_global) {
+            dir.truncated = true;
         }
         self.obex_global_bytes = self.obex_global_bytes.saturating_add(global_taken);
         if exceeded || exceeded_global {
@@ -1475,13 +1555,13 @@ impl<'a> Analyzer<'a> {
         if data.is_empty() {
             return;
         }
+        self.report.hid_packets = self.report.hid_packets.saturating_add(1);
         if self.report.hid_reports.len() >= MAX_BT_HID_REPORTS {
             self.report.hid_truncated = true;
             return;
         }
         const MAX_HID_HEX_SRC_BYTES: usize = 256;
         let preview_len = data.len().min(MAX_HID_HEX_SRC_BYTES);
-        self.report.hid_packets = self.report.hid_packets.saturating_add(1);
         self.report.hid_reports.push(BtHidReport {
             packet_number: pkt,
             conn_handle,
@@ -1537,9 +1617,9 @@ impl<'a> Analyzer<'a> {
             0x08 => {
                 if payload.len() >= 7 {
                     let uuid = &payload[5..];
-                    let kind = if uuid == [0x03, 0x28] || uuid == [0x28, 0x03] {
+                    let kind = if is_char_decl_uuid(uuid) {
                         1u8
-                    } else if uuid == [0x4d, 0x2a] || uuid == [0x2a, 0x4d] {
+                    } else if is_hid_report_uuid(uuid) {
                         2u8
                     } else {
                         0u8
@@ -1560,7 +1640,7 @@ impl<'a> Analyzer<'a> {
                                 // Characteristic declaration (0x2803): [props(1), value_handle(2), uuid(2|16)]
                                 let value_handle = u16::from_le_bytes([value[1], value[2]]);
                                 let char_uuid = &value[3..];
-                                if char_uuid == [0x4d, 0x2a] || char_uuid == [0x2a, 0x4d] {
+                                if is_hid_report_uuid(char_uuid) {
                                     self.track_hid_handle(conn, value_handle);
                                 }
                                 self.att_append(conn, handle, value, 0, pkt);
@@ -1594,7 +1674,7 @@ impl<'a> Analyzer<'a> {
                     while pos + step <= payload.len() {
                         let handle = u16::from_le_bytes([payload[pos], payload[pos + 1]]);
                         let uuid = &payload[pos + 2..pos + 2 + uuid_len];
-                        if uuid.len() == 2 && (uuid == [0x4d, 0x2a] || uuid == [0x2a, 0x4d]) {
+                        if is_hid_report_uuid(uuid) {
                             self.track_hid_handle(conn, handle);
                         }
                         self.att_append(conn, handle, uuid, 0, pkt);
@@ -1617,34 +1697,17 @@ impl<'a> Analyzer<'a> {
         self.push_hid_report(pkt, conn, "classic_hid", report);
     }
 
-    fn process_packet(&mut self, file: &mut Option<std::fs::File>, idx: usize) {
+    fn process_packet(&mut self, file: &mut std::fs::File, scratch: &mut Vec<u8>, idx: usize) {
         let Some(rec) = self.index.packets.get(idx) else {
             return;
         };
         let link_type = rec.link_type;
+        let file_offset = rec.file_offset;
         if !linktype::is_bluetooth(link_type) {
             return;
         }
-        let bytes = if let Some(f) = file.as_mut() {
-            match self.index.read_packet_bytes_from(f, idx) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.report.read_errors = self.report.read_errors.saturating_add(1);
-                    return;
-                }
-            }
-        } else {
-            match self.index.read_packet_bytes(idx) {
-                Ok(b) => b,
-                Err(_) => {
-                    self.report.read_errors = self.report.read_errors.saturating_add(1);
-                    return;
-                }
-            }
-        };
-        let pkt = (idx as u32).saturating_add(1);
-        self.report.total_bt_packets = self.report.total_bt_packets.saturating_add(1);
         if link_type == linktype::BLUETOOTH_LE_LL {
+            self.report.total_bt_packets = self.report.total_bt_packets.saturating_add(1);
             if !self.note_251 {
                 self.note_251 = true;
                 self.report
@@ -1653,25 +1716,37 @@ impl<'a> Analyzer<'a> {
             }
             return;
         }
-        let wrapped_owned: Vec<u8>;
-        let (hci, is_rx) = match link_type {
+        if let Err(err) = self.index.read_packet_bytes_into(file, idx, scratch) {
+            self.report.read_errors = self.report.read_errors.saturating_add(1);
+            if self.report.io_error.is_none() {
+                self.report.io_error = Some(err.to_string());
+            }
+            return;
+        }
+        let bytes: &[u8] = scratch.as_slice();
+        let pkt = (idx as u32).saturating_add(1);
+        self.report.total_bt_packets = self.report.total_bt_packets.saturating_add(1);
+        let (ptype, body, is_rx) = match link_type {
             linktype::BLUETOOTH_HCI_H4_WITH_PHDR => {
-                if bytes.len() < 4 {
+                if bytes.len() < 5 {
                     return;
                 }
                 let dir = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                (&bytes[4..], dir & 1 != 0)
+                (bytes[4], &bytes[5..], dir & 1 != 0)
             }
             linktype::BLUETOOTH_LINUX_MONITOR if self.btsnoop_datalink == Some(2001) => {
                 // BlueZ btmon btsnoop (datalink 2001) stores opcode in record flags (low 16 bits)
                 // and raw HCI bytes in the record payload with no 4-byte pseudo-header.
                 let flags = match self.index.btsnoop_flags.get(idx).copied() {
                     Some(fl) => fl,
-                    None => match read_btsnoop_record_flags_from(file, self.index, rec.file_offset)
-                    {
+                    None => match read_btsnoop_record_flags_from(&mut *file, file_offset) {
                         Some((fl, _)) => fl,
                         None => {
                             self.report.read_errors = self.report.read_errors.saturating_add(1);
+                            if self.report.io_error.is_none() {
+                                self.report.io_error =
+                                    Some("btsnoop 记录 flags 读取失败".to_string());
+                            }
                             return;
                         }
                     },
@@ -1686,11 +1761,7 @@ impl<'a> Analyzer<'a> {
                     0x0007 => (0x03u8, true),
                     _ => return,
                 };
-                let mut buf = Vec::with_capacity(1 + bytes.len());
-                buf.push(ptype);
-                buf.extend_from_slice(&bytes);
-                wrapped_owned = buf;
-                (&wrapped_owned[..], rx)
+                (ptype, bytes, rx)
             }
             linktype::BLUETOOTH_LINUX_MONITOR => {
                 if bytes.len() < 4 {
@@ -1706,11 +1777,7 @@ impl<'a> Analyzer<'a> {
                     0x0007 => (0x03u8, true),
                     _ => return,
                 };
-                let mut buf = Vec::with_capacity(1 + bytes.len() - 4);
-                buf.push(ptype);
-                buf.extend_from_slice(&bytes[4..]);
-                wrapped_owned = buf;
-                (&wrapped_owned[..], rx)
+                (ptype, &bytes[4..], rx)
             }
             linktype::BLUETOOTH_HCI_H4 if self.btsnoop_datalink == Some(1001) => {
                 let flags_pair = self
@@ -1719,28 +1786,28 @@ impl<'a> Analyzer<'a> {
                     .get(idx)
                     .copied()
                     .map(|fl| (fl, fl & 0x01 != 0))
-                    .or_else(|| read_btsnoop_record_flags_from(file, self.index, rec.file_offset));
-                if let Some((flags, rx)) = flags_pair {
-                    let cmd_or_event = flags & 0x02 != 0;
-                    let ptype = if cmd_or_event {
-                        if rx { 0x04u8 } else { 0x01u8 }
-                    } else {
-                        0x02u8
-                    };
-                    let mut buf = Vec::with_capacity(1 + bytes.len());
-                    buf.push(ptype);
-                    buf.extend_from_slice(&bytes);
-                    wrapped_owned = buf;
-                    (&wrapped_owned[..], rx)
-                } else {
+                    .or_else(|| read_btsnoop_record_flags_from(&mut *file, file_offset));
+                let Some((flags, rx)) = flags_pair else {
                     self.report.read_errors = self.report.read_errors.saturating_add(1);
+                    if self.report.io_error.is_none() {
+                        self.report.io_error = Some("btsnoop 记录 flags 读取失败".to_string());
+                    }
                     return;
-                }
+                };
+                let cmd_or_event = flags & 0x02 != 0;
+                let ptype = if cmd_or_event {
+                    if rx { 0x04u8 } else { 0x01u8 }
+                } else {
+                    0x02u8
+                };
+                (ptype, bytes, rx)
             }
-            _ => (&bytes[..], self.index.packet_is_b2a_fast(idx)),
-        };
-        let Some(&ptype) = hci.first() else {
-            return;
+            _ => {
+                let Some(&ptype) = bytes.first() else {
+                    return;
+                };
+                (ptype, &bytes[1..], self.index.packet_is_b2a_fast(idx))
+            }
         };
         match ptype {
             0x01 => {
@@ -1748,11 +1815,11 @@ impl<'a> Analyzer<'a> {
             }
             0x04 => {
                 self.report.hci_event_packets = self.report.hci_event_packets.saturating_add(1);
-                self.handle_event(hci, pkt);
+                self.handle_event(body, pkt);
             }
             0x02 => {
                 self.report.hci_acl_packets = self.report.hci_acl_packets.saturating_add(1);
-                self.handle_acl(hci, pkt, is_rx);
+                self.handle_acl(body, pkt, is_rx);
             }
             0x03 => {
                 self.report.hci_sco_packets = self.report.hci_sco_packets.saturating_add(1);
@@ -1806,17 +1873,37 @@ fn ascii_preview(data: &[u8]) -> String {
 }
 
 fn decode_utf16be(bytes: &[u8]) -> String {
-    let mut units = Vec::new();
-    for chunk in bytes.as_chunks::<2>().0 {
-        let u = u16::from_be_bytes(*chunk);
+    let chunks = bytes.as_chunks::<2>().0;
+    let mut out = String::with_capacity(chunks.len());
+    let mut i = 0usize;
+    while i < chunks.len() {
+        let u = u16::from_be_bytes(chunks[i]);
+        i += 1;
         if u == 0 {
             break;
         }
-        units.push(u);
+        if (0xd800..=0xdbff).contains(&u) {
+            if i < chunks.len() {
+                let low = u16::from_be_bytes(chunks[i]);
+                if low == 0 {
+                    out.push('\u{fffd}');
+                    break;
+                }
+                if (0xdc00..=0xdfff).contains(&low) {
+                    i += 1;
+                    let cp = 0x1_0000 + (((u as u32 - 0xd800) << 10) | (low as u32 - 0xdc00));
+                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    continue;
+                }
+            }
+            out.push('\u{fffd}');
+        } else if (0xdc00..=0xdfff).contains(&u) {
+            out.push('\u{fffd}');
+        } else {
+            out.push(char::from_u32(u as u32).unwrap_or('\u{fffd}'));
+        }
     }
-    char::decode_utf16(units)
-        .map(|r| r.unwrap_or('\u{fffd}'))
-        .collect()
+    out
 }
 
 fn is_rfcomm_control(raw_ctrl: u8) -> bool {
@@ -1876,7 +1963,7 @@ fn read_btsnoop_datalink(index: &CaptureIndex) -> Option<u32> {
     if index.format != CaptureFormat::Btsnoop {
         return None;
     }
-    let mut f = std::fs::File::open(&index.path).ok()?;
+    let mut f = index.open_verified_capture_file().ok()?;
     let mut header = [0u8; 16];
     if f.read_exact(&mut header).is_err() || &header[..8] != b"btsnoop\0" {
         return None;
@@ -1887,24 +1974,16 @@ fn read_btsnoop_datalink(index: &CaptureIndex) -> Option<u32> {
 }
 
 fn read_btsnoop_record_flags_from(
-    cached: &mut Option<std::fs::File>,
-    index: &CaptureIndex,
+    file: &mut std::fs::File,
     file_offset: u64,
 ) -> Option<(u32, bool)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
     if file_offset < 24 {
         return None;
     }
-    let f = match cached.as_mut() {
-        Some(f) => f,
-        None => {
-            *cached = std::fs::File::open(&index.path).ok();
-            cached.as_mut()?
-        }
-    };
-    f.seek(SeekFrom::Start(file_offset - 24)).ok()?;
+    file.seek(SeekFrom::Start(file_offset - 24)).ok()?;
     let mut rh = [0u8; 24];
-    f.read_exact(&mut rh).ok()?;
+    file.read_exact(&mut rh).ok()?;
     let flags = u32::from_be_bytes([rh[8], rh[9], rh[10], rh[11]]);
     Some((flags, flags & 0x01 != 0))
 }
@@ -1942,20 +2021,19 @@ fn analyze_bluetooth_with_budget_cancellable(
         });
     }
     let mut analyzer = Analyzer::new(index, cancel, max_obex_global_bytes);
-    let has_bt = index
-        .packets
-        .iter()
-        .any(|p| linktype::is_bluetooth(p.link_type));
-    let mut cap_file = if has_bt {
-        Some(std::fs::File::open(&index.path)?)
-    } else {
-        std::fs::File::open(&index.path).ok()
+    let mut cap_file = match index.open_verified_capture_file() {
+        Ok(file) => file,
+        Err(err) => {
+            analyzer.report.io_error = Some(err.to_string());
+            return Err(CoreError::Io(err));
+        }
     };
+    let mut scratch: Vec<u8> = Vec::new();
     for idx in 0..index.packets.len() {
         if idx & 63 == 0 && analyzer.cancelled() {
             break;
         }
-        analyzer.process_packet(&mut cap_file, idx);
+        analyzer.process_packet(&mut cap_file, &mut scratch, idx);
     }
     Ok(analyzer.finalize())
 }
@@ -2013,6 +2091,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: ReassemblyConfig::default().max_global_bytes,
+            capture_identity: None,
         }
     }
 

@@ -125,16 +125,16 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32)
             }
         }
         IconKind::Wireless => {
-            painter.circle_filled(pos2(c.x, c.y + r * 0.55), r * 0.22, color);
+            let center = pos2(c.x, c.y + r * 0.55);
+            painter.circle_filled(center, r * 0.22, color);
             for scale in [0.55, 0.95] {
                 let rad = r * scale;
-                let pts: Vec<Pos2> = (0..=10)
-                    .map(|i| {
-                        let a = -std::f32::consts::FRAC_PI_4 * 3.0
-                            + (std::f32::consts::FRAC_PI_2 * i as f32 / 10.0);
-                        pos2(c.x + a.cos() * rad, c.y + r * 0.55 + a.sin() * rad)
-                    })
-                    .collect();
+                let mut pts = [pos2(0.0, 0.0); 11];
+                for (i, pt) in pts.iter_mut().enumerate() {
+                    let a = -std::f32::consts::FRAC_PI_4 * 3.0
+                        + (std::f32::consts::FRAC_PI_2 * i as f32 / 10.0);
+                    *pt = pos2(center.x + a.cos() * rad, center.y + a.sin() * rad);
+                }
                 for w in pts.windows(2) {
                     painter.line_segment([w[0], w[1]], stroke);
                 }

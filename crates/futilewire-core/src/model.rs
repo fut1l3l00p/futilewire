@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -77,6 +78,12 @@ pub mod linktype {
 
 /// Sentinel used in [`PacketRecord::stream_id`] when a packet belongs to no stream.
 pub const NO_STREAM: u32 = u32::MAX;
+
+/// Hard cap on metadata segments emitted by stream-follow helpers.
+const MAX_FOLLOW_SEGMENTS: usize = 16_384;
+
+/// Hard cap on bytes returned by public stream-follow helpers.
+const MAX_FOLLOW_STREAM_BYTES: usize = 64 * 1024 * 1024;
 
 /// Compact, fixed-size per-packet index entry. Must stay exactly 32 bytes.
 #[repr(C)]
@@ -292,6 +299,7 @@ pub struct CaptureIndex {
     /// Per-packet btsnoop record flags (empty for non-btsnoop captures).
     pub btsnoop_flags: Vec<u32>,
     pub max_global_bytes: usize,
+    pub(crate) capture_identity: Option<CaptureIdentityRecord>,
 }
 
 /// Marker stored in [`CaptureIndex::tcp_flags_per_pkt`] to remember that a
@@ -305,6 +313,8 @@ const MAX_TRACKED_CAPTURE_IDENTITIES: usize = 4096;
 pub(crate) struct FileIdentity {
     dev: u64,
     ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 #[cfg(windows)]
@@ -312,16 +322,21 @@ pub(crate) struct FileIdentity {
 pub(crate) struct FileIdentity {
     volume_serial: u32,
     file_index: u64,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 #[cfg(not(any(unix, windows)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct FileIdentity;
+pub(crate) struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+}
 
 #[derive(Clone, Debug)]
-struct CaptureIdentityRecord {
-    canonical: PathBuf,
-    identity: FileIdentity,
+pub(crate) struct CaptureIdentityRecord {
+    pub(crate) canonical: PathBuf,
+    pub(crate) identity: FileIdentity,
 }
 
 fn capture_identity_registry() -> &'static Mutex<HashMap<PathBuf, CaptureIdentityRecord>> {
@@ -348,6 +363,8 @@ fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
     Ok(FileIdentity {
         dev: meta.dev(),
         ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
     })
 }
 
@@ -434,9 +451,12 @@ fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
         ));
     }
     let file_index = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    let meta = file.metadata()?;
     Ok(FileIdentity {
         volume_serial: info.volume_serial_number,
         file_index,
+        len: meta.len(),
+        modified: meta.modified().ok(),
     })
 }
 
@@ -446,14 +466,25 @@ fn open_readonly_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn file_identity(_file: &std::fs::File) -> std::io::Result<FileIdentity> {
-    Ok(FileIdentity)
+fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
+    let meta = file.metadata()?;
+    Ok(FileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }
 
 /// Open a capture read-only while rejecting symlinks / reparse points and
 /// capture the underlying file identity at open time.
 pub(crate) fn open_capture_readonly(path: &Path) -> std::io::Result<(std::fs::File, FileIdentity)> {
     let file = open_readonly_no_follow(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "拒绝打开非普通文件形式的抓包文件（FIFO/设备/目录）",
+        ));
+    }
     let identity = file_identity(&file)?;
     Ok((file, identity))
 }
@@ -472,18 +503,18 @@ pub(crate) fn register_capture_identity(
     let mut registry = capture_identity_registry()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if registry.len() >= MAX_TRACKED_CAPTURE_IDENTITIES {
-        let evict = registry
-            .keys()
-            .find(|key| key.as_path() != canonical_path)
-            .cloned();
-        if let Some(key) = evict {
-            registry.remove(&key);
+    // Keep existing active records intact instead of evicting arbitrary
+    // captures. New paths are only registered while capacity remains, and
+    // existing entries for the same record are always refreshed.
+    let entries: Vec<PathBuf> = if input_path != canonical_path {
+        vec![canonical_path.to_path_buf(), input_path.to_path_buf()]
+    } else {
+        vec![canonical_path.to_path_buf()]
+    };
+    for key in entries {
+        if registry.contains_key(&key) || registry.len() < MAX_TRACKED_CAPTURE_IDENTITIES {
+            registry.insert(key, record.clone());
         }
-    }
-    registry.insert(canonical_path.to_path_buf(), record.clone());
-    if input_path != canonical_path {
-        registry.insert(input_path.to_path_buf(), record);
     }
 }
 
@@ -511,8 +542,18 @@ impl CaptureIndex {
     /// manually constructed test indexes without a recorded identity, this
     /// falls back to a plain read-only open.
     pub fn open_verified_capture_file(&self) -> std::io::Result<std::fs::File> {
-        let Some(record) = lookup_capture_identity(&self.path) else {
-            return std::fs::File::open(&self.path);
+        let record = self
+            .capture_identity
+            .clone()
+            .or_else(|| lookup_capture_identity(&self.path));
+        let Some(record) = record else {
+            return crate::fs_safe::open_readonly_regular_no_follow(&self.path, None, "抓包文件")
+                .map_err(|e| match e {
+                    CoreError::Io(io_err) => io_err,
+                    other => {
+                        std::io::Error::new(std::io::ErrorKind::PermissionDenied, other.to_string())
+                    }
+                });
         };
         let (file, identity) = open_capture_readonly(&record.canonical)?;
         if identity != record.identity {
@@ -528,12 +569,14 @@ impl CaptureIndex {
     pub fn warnings(&self) -> &[String] {
         &self.stats.warnings
     }
-    /// Read payload bytes using an already-open read-only file handle.
-    pub(crate) fn read_packet_bytes_from(
+    /// Read payload bytes into a caller-provided buffer using an already-open
+    /// read-only file handle, reusing the buffer allocation across calls.
+    pub fn read_packet_bytes_into(
         &self,
         file: &mut std::fs::File,
         index: usize,
-    ) -> Result<Vec<u8>, CoreError> {
+        buf: &mut Vec<u8>,
+    ) -> Result<(), CoreError> {
         use std::io::{Read, Seek, SeekFrom};
 
         let rec = self
@@ -541,9 +584,63 @@ impl CaptureIndex {
             .get(index)
             .ok_or(CoreError::OutOfBounds(index))?;
         file.seek(SeekFrom::Start(rec.file_offset))?;
-        let mut buf = vec![0u8; rec.caplen as usize];
-        file.read_exact(&mut buf)?;
+        let caplen = usize::try_from(rec.caplen).map_err(|_| CoreError::OutOfBounds(index))?;
+        buf.resize(caplen, 0);
+        file.read_exact(buf)?;
+        Ok(())
+    }
+
+    /// Read payload bytes using an already-open read-only file handle.
+    pub(crate) fn read_packet_bytes_from(
+        &self,
+        file: &mut std::fs::File,
+        index: usize,
+    ) -> Result<Vec<u8>, CoreError> {
+        let mut buf = Vec::new();
+        self.read_packet_bytes_into(file, index, &mut buf)?;
         Ok(buf)
+    }
+
+    /// Shared follow-stream packet pipeline:
+    /// `read_packet_bytes_into -> normalize_btsnoop_bytes -> parse_packet ->
+    /// reparse_reassembled -> l4_payload`.
+    ///
+    /// Returns `Ok(true)` when processing should continue, or the callback's
+    /// `Ok(false)` to stop early.
+    fn visit_stream_payload_with_scratch<F>(
+        &self,
+        file: &mut std::fs::File,
+        scratch: &mut Vec<u8>,
+        index: usize,
+        expected: TransportProto,
+        mut visit: F,
+    ) -> Result<bool, CoreError>
+    where
+        F: FnMut(&protocols::ParsedPacket, &[u8]) -> Result<bool, CoreError>,
+    {
+        let Some(rec) = self.packets.get(index) else {
+            return Ok(true);
+        };
+        self.read_packet_bytes_into(file, index, scratch)?;
+        let normalized = self.normalize_btsnoop_bytes(index, rec, scratch);
+        let mut parsed = protocols::parse_packet(normalized.as_ref(), rec.link_type);
+        if let Some((proto_num, full)) = self.reassembled_frags.get(&(index as u32)) {
+            protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+            if parsed.transport != Some(expected) {
+                return Ok(true);
+            }
+            let start = parsed.l4_payload_offset.min(full.len());
+            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
+            let Some(payload) = full.get(start..end) else {
+                return Ok(true);
+            };
+            return visit(&parsed, payload);
+        }
+        if parsed.transport != Some(expected) {
+            return Ok(true);
+        }
+        let payload = parsed.l4_payload(normalized.as_ref());
+        visit(&parsed, payload)
     }
 
     /// Read the original captured payload bytes for a packet, strictly read-only.
@@ -583,12 +680,7 @@ impl CaptureIndex {
             ),
         ];
         if rec.stream_id != NO_STREAM {
-            if let Some(s) = self
-                .streams
-                .get(rec.stream_id as usize)
-                .filter(|s| s.id == rec.stream_id)
-                .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))
-            {
+            if let Some(s) = self.stream_by_id(rec.stream_id) {
                 let key = match s.proto {
                     TransportProto::Tcp => "tcp.stream",
                     TransportProto::Udp => "udp.stream",
@@ -614,10 +706,17 @@ impl CaptureIndex {
             let s = self.packet_summary(index);
             if s.is_empty() { parsed.summary } else { s }
         };
+        let timestamp_us = if self.packet_has_timestamp(index) {
+            self.base_ts_us.saturating_add(rec.ts_rel_us)
+        } else {
+            // PCAPNG SPB packets carry no timestamp; do not forge one from
+            // the capture base time.
+            0
+        };
 
         Ok(PacketDetail {
             frame_number: index as u32 + 1,
-            timestamp_us: self.base_ts_us.saturating_add(rec.ts_rel_us),
+            timestamp_us,
             caplen: rec.caplen,
             origlen: rec.origlen,
             stream_id: if rec.stream_id == NO_STREAM {
@@ -638,45 +737,50 @@ impl CaptureIndex {
         stream_id: u32,
         max_bytes: usize,
     ) -> Result<StreamPayload, CoreError> {
-        let summary = self
-            .streams
-            .get(stream_id as usize)
-            .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
-
+        if self.stream_by_id(stream_id).is_none() {
+            return Err(CoreError::OutOfBounds(stream_id as usize));
+        }
         let mut file = self.open_verified_capture_file()?;
+        let mut scratch = Vec::new();
+        self.follow_stream_from(&mut file, &mut scratch, stream_id, max_bytes)
+    }
+
+    /// Re-read only packets belonging to a stream using an already-open
+    /// read-only file handle and a reusable scratch buffer.
+    pub fn follow_stream_from(
+        &self,
+        file: &mut std::fs::File,
+        scratch: &mut Vec<u8>,
+        stream_id: u32,
+        max_bytes: usize,
+    ) -> Result<StreamPayload, CoreError> {
+        let max_bytes = max_bytes.min(MAX_FOLLOW_STREAM_BYTES);
+        let summary = self
+            .stream_by_id(stream_id)
+            .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
 
         match summary.proto {
             TransportProto::Tcp => {
                 let mut assembler = TcpStreamAssembler::new(max_bytes);
                 for &idx_u32 in self.packets_for_stream(stream_id) {
                     let idx = idx_u32 as usize;
-                    let Some(rec) = self.packets.get(idx) else {
-                        continue;
-                    };
-                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
-                    let mut parsed =
-                        protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
-                    if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
-                        protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+                    let keep_going = self.visit_stream_payload_with_scratch(
+                        file,
+                        scratch,
+                        idx,
+                        TransportProto::Tcp,
+                        |parsed, payload| {
+                            let Some(seq) = parsed.tcp_seq else {
+                                return Ok(true);
+                            };
+                            let is_b2a = packet_is_b2a(summary, parsed);
+                            assembler.push(is_b2a, seq, payload);
+                            Ok(true)
+                        },
+                    )?;
+                    if !keep_going {
+                        break;
                     }
-                    if parsed.transport != Some(TransportProto::Tcp) {
-                        continue;
-                    }
-                    if parsed.tcp_seq.is_none() {
-                        continue;
-                    }
-                    let payload: &[u8] =
-                        if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32)) {
-                            let start = parsed.l4_payload_offset.min(full.len());
-                            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
-                            &full[start..end]
-                        } else {
-                            parsed.l4_payload(&bytes)
-                        };
-                    let is_b2a = packet_is_b2a(summary, &parsed);
-                    let seq = parsed.tcp_seq.unwrap_or(0);
-                    assembler.push(is_b2a, seq, payload);
                 }
                 let truncated = assembler.is_truncated() || summary.truncated;
                 Ok(StreamPayload {
@@ -691,45 +795,44 @@ impl CaptureIndex {
                 let mut truncated = summary.truncated;
                 for &idx_u32 in self.packets_for_stream(stream_id) {
                     let idx = idx_u32 as usize;
-                    let Some(rec) = self.packets.get(idx) else {
-                        continue;
-                    };
-                    let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-                    let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
-                    let mut parsed =
-                        protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
-                    if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
-                        protocols::reparse_reassembled(&mut parsed, *proto_num, full);
+                    let keep_going = self.visit_stream_payload_with_scratch(
+                        file,
+                        scratch,
+                        idx,
+                        TransportProto::Udp,
+                        |parsed, payload| {
+                            if payload.is_empty() {
+                                return Ok(true);
+                            }
+                            let remaining = max_bytes.saturating_sub(used);
+                            if remaining == 0 {
+                                truncated = true;
+                                return Ok(false);
+                            }
+                            if segments.len() >= MAX_FOLLOW_SEGMENTS {
+                                truncated = true;
+                                return Ok(false);
+                            }
+                            let take = payload.len().min(remaining);
+                            if take < payload.len() {
+                                truncated = true;
+                            }
+                            let is_b2a = packet_is_b2a(summary, parsed);
+                            let Some(data) = payload.get(..take) else {
+                                truncated = true;
+                                return Ok(false);
+                            };
+                            segments.push(StreamSegment {
+                                is_b2a,
+                                data: data.to_vec(),
+                            });
+                            used += take;
+                            Ok(true)
+                        },
+                    )?;
+                    if !keep_going {
+                        break;
                     }
-                    if parsed.transport != Some(TransportProto::Udp) {
-                        continue;
-                    }
-                    let payload: &[u8] =
-                        if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32)) {
-                            let start = parsed.l4_payload_offset.min(full.len());
-                            let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
-                            &full[start..end]
-                        } else {
-                            parsed.l4_payload(&bytes)
-                        };
-                    if payload.is_empty() {
-                        continue;
-                    }
-                    let remaining = max_bytes.saturating_sub(used);
-                    if remaining == 0 {
-                        truncated = true;
-                        continue;
-                    }
-                    let take = payload.len().min(remaining);
-                    if take < payload.len() {
-                        truncated = true;
-                    }
-                    let is_b2a = packet_is_b2a(summary, &parsed);
-                    segments.push(StreamSegment {
-                        is_b2a,
-                        data: payload[..take].to_vec(),
-                    });
-                    used += take;
                 }
                 Ok(StreamPayload {
                     stream_id,
@@ -760,15 +863,31 @@ impl CaptureIndex {
         stream_id: u32,
         max_bytes: usize,
     ) -> Result<StreamPayload, CoreError> {
+        if self.stream_by_id(stream_id).is_none() {
+            return Err(CoreError::OutOfBounds(stream_id as usize));
+        }
+        let mut file = self.open_verified_capture_file()?;
+        let mut scratch = Vec::new();
+        self.follow_tcp_stream_chronological_from(&mut file, &mut scratch, stream_id, max_bytes)
+    }
+
+    /// Chronological stream follow using an already-open read-only file handle
+    /// and a reusable scratch buffer.
+    pub fn follow_tcp_stream_chronological_from(
+        &self,
+        file: &mut std::fs::File,
+        scratch: &mut Vec<u8>,
+        stream_id: u32,
+        max_bytes: usize,
+    ) -> Result<StreamPayload, CoreError> {
+        let max_bytes = max_bytes.min(MAX_FOLLOW_STREAM_BYTES);
         let summary = self
-            .streams
-            .get(stream_id as usize)
+            .stream_by_id(stream_id)
             .ok_or(CoreError::OutOfBounds(stream_id as usize))?;
         if summary.proto != TransportProto::Tcp {
-            return self.follow_stream(stream_id, max_bytes);
+            return self.follow_stream_from(file, scratch, stream_id, max_bytes);
         }
 
-        let mut file = self.open_verified_capture_file()?;
         let mut segments: Vec<StreamSegment> = Vec::new();
         let mut first_seq: [Option<u32>; 2] = [None, None];
         let mut next_seq: [Option<u32>; 2] = [None, None];
@@ -777,88 +896,88 @@ impl CaptureIndex {
 
         for &idx_u32 in self.packets_for_stream(stream_id) {
             let idx = idx_u32 as usize;
-            let Some(rec) = self.packets.get(idx) else {
-                continue;
-            };
-            let bytes = self.read_packet_bytes_from(&mut file, idx)?;
-            let bytes_for_parse = self.normalize_btsnoop_bytes(idx, rec, &bytes);
-            let mut parsed = protocols::parse_packet(bytes_for_parse.as_ref(), rec.link_type);
-            if let Some((proto_num, full)) = self.reassembled_frags.get(&(idx as u32)) {
-                protocols::reparse_reassembled(&mut parsed, *proto_num, full);
-            }
-            if parsed.transport != Some(TransportProto::Tcp) {
-                continue;
-            }
-            let Some(seq) = parsed.tcp_seq else {
-                continue;
-            };
-            let payload: &[u8] = if let Some((_, full)) = self.reassembled_frags.get(&(idx as u32))
-            {
-                let start = parsed.l4_payload_offset.min(full.len());
-                let end = start.saturating_add(parsed.l4_payload_len).min(full.len());
-                &full[start..end]
-            } else {
-                parsed.l4_payload(&bytes)
-            };
-            if payload.is_empty() {
-                continue;
-            }
-
-            let is_b2a = packet_is_b2a(summary, &parsed);
-            let dir_idx = usize::from(is_b2a);
-            let tail: &[u8] = if let Some(expected) = next_seq[dir_idx] {
-                let diff = seq.wrapping_sub(expected) as i32;
-                if diff > 0 {
-                    truncated = true;
-                    payload
-                } else if diff < 0 {
-                    if let Some(first) = first_seq[dir_idx]
-                        && (seq.wrapping_sub(first) as i32) < 0
-                    {
+            let keep_going = self.visit_stream_payload_with_scratch(
+                file,
+                scratch,
+                idx,
+                TransportProto::Tcp,
+                |parsed, payload| {
+                    if payload.is_empty() {
+                        return Ok(true);
+                    }
+                    let Some(seq) = parsed.tcp_seq else {
+                        return Ok(true);
+                    };
+                    let is_b2a = packet_is_b2a(summary, parsed);
+                    let dir_idx = usize::from(is_b2a);
+                    let tail: &[u8] = if let Some(expected) = next_seq[dir_idx] {
+                        let diff = seq.wrapping_sub(expected) as i32;
+                        if diff > 0 {
+                            truncated = true;
+                            payload
+                        } else if diff < 0 {
+                            if let Some(first) = first_seq[dir_idx]
+                                && (seq.wrapping_sub(first) as i32) < 0
+                            {
+                                truncated = true;
+                            }
+                            let skip = expected.wrapping_sub(seq) as usize;
+                            let Some(tail) = payload.get(skip..) else {
+                                return Ok(true);
+                            };
+                            if tail.is_empty() {
+                                return Ok(true);
+                            }
+                            tail
+                        } else {
+                            payload
+                        }
+                    } else {
+                        first_seq[dir_idx] = Some(seq);
+                        payload
+                    };
+                    if tail.is_empty() {
+                        return Ok(true);
+                    }
+                    let remaining = max_bytes.saturating_sub(used);
+                    if remaining == 0 {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    let take = tail.len().min(remaining);
+                    if take < tail.len() {
                         truncated = true;
                     }
-                    let skip = expected.wrapping_sub(seq) as usize;
-                    if skip >= payload.len() {
-                        continue;
+                    let Some(chunk) = tail.get(..take) else {
+                        return Ok(false);
+                    };
+                    let chunk_start_seq = if tail.len() == payload.len() {
+                        seq
+                    } else {
+                        seq.wrapping_add((payload.len() - tail.len()) as u32)
+                    };
+                    next_seq[dir_idx] = Some(chunk_start_seq.wrapping_add(take as u32));
+                    if let Some(last) = segments.last_mut()
+                        && last.is_b2a == is_b2a
+                    {
+                        last.data.extend_from_slice(chunk);
+                    } else {
+                        if segments.len() >= MAX_FOLLOW_SEGMENTS {
+                            truncated = true;
+                            return Ok(false);
+                        }
+                        segments.push(StreamSegment {
+                            is_b2a,
+                            data: chunk.to_vec(),
+                        });
                     }
-                    &payload[skip..]
-                } else {
-                    payload
-                }
-            } else {
-                first_seq[dir_idx] = Some(seq);
-                payload
-            };
-            if tail.is_empty() {
-                continue;
-            }
-            let remaining = max_bytes.saturating_sub(used);
-            if remaining == 0 {
-                truncated = true;
+                    used += take;
+                    Ok(true)
+                },
+            )?;
+            if !keep_going {
                 break;
             }
-            let take = tail.len().min(remaining);
-            if take < tail.len() {
-                truncated = true;
-            }
-            let chunk = &tail[..take];
-            let chunk_start_seq = if tail.len() == payload.len() {
-                seq
-            } else {
-                seq.wrapping_add((payload.len() - tail.len()) as u32)
-            };
-            next_seq[dir_idx] = Some(chunk_start_seq.wrapping_add(take as u32));
-            if let Some(last) = segments.last_mut()
-                && last.is_b2a == is_b2a
-            {
-                last.data.extend_from_slice(chunk);
-            } else {
-                segments.push(StreamSegment {
-                    is_b2a,
-                    data: chunk.to_vec(),
-                });
-            }
-            used += take;
         }
 
         Ok(StreamPayload {
@@ -866,6 +985,18 @@ impl CaptureIndex {
             segments,
             truncated,
         })
+    }
+
+    fn stream_by_id(&self, stream_id: u32) -> Option<&StreamSummary> {
+        if let Some(s) = self.streams.get(stream_id as usize)
+            && s.id == stream_id
+        {
+            return Some(s);
+        }
+        if let Ok(idx) = self.streams.binary_search_by_key(&stream_id, |s| s.id) {
+            return self.streams.get(idx);
+        }
+        self.streams.iter().find(|s| s.id == stream_id)
     }
 
     /// Packet indices belonging to `stream_id` (empty when out of range).
@@ -890,11 +1021,7 @@ impl CaptureIndex {
     pub fn packet_endpoints_with_fallback(&self, index: usize) -> Option<(IpAddr, IpAddr)> {
         let rec = self.packets.get(index)?;
         if rec.stream_id != NO_STREAM {
-            let s = self
-                .streams
-                .get(rec.stream_id as usize)
-                .filter(|s| s.id == rec.stream_id)
-                .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))?;
+            let s = self.stream_by_id(rec.stream_id)?;
             if self.packet_is_b2a_fast(index) {
                 Some((s.dst_ip, s.src_ip))
             } else {
@@ -907,11 +1034,7 @@ impl CaptureIndex {
 
     /// Return the per-protocol stream ordinal (`tcp.stream` / `udp.stream`) for a global `stream_id`.
     pub fn proto_stream_ord_for(&self, stream_id: u32) -> Option<u32> {
-        self.streams
-            .get(stream_id as usize)
-            .filter(|s| s.id == stream_id)
-            .or_else(|| self.streams.iter().find(|s| s.id == stream_id))
-            .map(|s| s.proto_stream_ord)
+        self.stream_by_id(stream_id).map(|s| s.proto_stream_ord)
     }
 
     /// Resolve a global `stream_id` from a transport protocol and per-protocol ordinal.
@@ -1047,12 +1170,7 @@ impl CaptureIndex {
             }
             return ("—".to_string(), "—".to_string());
         }
-        let Some(s) = self
-            .streams
-            .get(rec.stream_id as usize)
-            .filter(|s| s.id == rec.stream_id)
-            .or_else(|| self.streams.iter().find(|s| s.id == rec.stream_id))
-        else {
+        let Some(s) = self.stream_by_id(rec.stream_id) else {
             return ("—".to_string(), "—".to_string());
         };
         let is_b2a = self.packet_is_b2a_fast(index);
@@ -1344,6 +1462,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 1024 * 1024,
+            capture_identity: None,
         };
         assert!(index.open_verified_capture_file().is_ok());
         let _ = std::fs::remove_file(&path);

@@ -1,8 +1,9 @@
 //! Bounded entity correlation graph (Host <-> Protocol <-> Domain / JA3 / Artifact)
 //! with deterministic layout and zero randomness.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -124,10 +125,40 @@ impl<'a> GraphBuildInput<'a> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum NodeBucket {
+    Host,
+    Domain,
+    Ja3Client,
+    Ja3Server,
+    Artifact,
+}
+
+impl NodeBucket {
+    fn kind(self) -> GraphNodeKind {
+        match self {
+            Self::Host => GraphNodeKind::Host,
+            Self::Domain => GraphNodeKind::Domain,
+            Self::Ja3Client | Self::Ja3Server => GraphNodeKind::Ja3,
+            Self::Artifact => GraphNodeKind::Artifact,
+        }
+    }
+
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Domain => "dom",
+            Self::Ja3Client => "ja3:c",
+            Self::Ja3Server => "ja3:s",
+            Self::Artifact => "art",
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RawNode {
     kind: GraphNodeKind,
-    key: String,
+    key: Arc<str>,
     label: String,
     risk_level: Severity,
     alert_count: u32,
@@ -135,6 +166,8 @@ struct RawNode {
     packet_count: u64,
     sample_frame_no: Option<u32>,
     sample_stream_id: Option<u32>,
+    sample_is_alert: bool,
+    sample_risk: Severity,
     filter_expr: String,
 }
 
@@ -148,11 +181,106 @@ struct RawEdge {
     has_alert: bool,
     sample_stream_id: Option<u32>,
     sample_frame_no: Option<u32>,
+    sample_is_alert: bool,
+}
+
+/// Eviction priority key ordered worst-first (smallest = lowest priority), matching
+/// the final node ranking: alert presence, risk, alert count, traffic, packets, then
+/// deterministic key tie-break (smaller key wins).
+#[derive(Clone, Debug)]
+struct NodeRankKey {
+    bucket: NodeBucket,
+    alert_count: u32,
+    risk_level: Severity,
+    traffic_bytes: u64,
+    packet_count: u64,
+    key: Arc<str>,
+}
+
+impl PartialEq for NodeRankKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for NodeRankKey {}
+
+impl PartialOrd for NodeRankKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for NodeRankKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.alert_count > 0)
+            .cmp(&(other.alert_count > 0))
+            .then_with(|| self.risk_level.cmp(&other.risk_level))
+            .then_with(|| self.alert_count.cmp(&other.alert_count))
+            .then_with(|| self.traffic_bytes.cmp(&other.traffic_bytes))
+            .then_with(|| self.packet_count.cmp(&other.packet_count))
+            .then_with(|| other.key.cmp(&self.key))
+    }
+}
+
+fn node_rank_key(bucket: NodeBucket, node: &RawNode) -> NodeRankKey {
+    NodeRankKey {
+        bucket,
+        alert_count: node.alert_count,
+        risk_level: node.risk_level,
+        traffic_bytes: node.traffic_bytes,
+        packet_count: node.packet_count,
+        key: node.key.clone(),
+    }
+}
+
+/// Eviction priority key ordered worst-first for raw edges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EdgeRankKey {
+    has_alert: bool,
+    weight: u64,
+    packet_count: u64,
+    from_key: String,
+    to_key: String,
+    relation: String,
+}
+
+impl PartialOrd for EdgeRankKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for EdgeRankKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.has_alert
+            .cmp(&other.has_alert)
+            .then_with(|| self.weight.cmp(&other.weight))
+            .then_with(|| self.packet_count.cmp(&other.packet_count))
+            .then_with(|| other.relation.cmp(&self.relation))
+            .then_with(|| other.from_key.cmp(&self.from_key))
+            .then_with(|| other.to_key.cmp(&self.to_key))
+    }
+}
+
+fn edge_rank_key(edge: &RawEdge) -> EdgeRankKey {
+    EdgeRankKey {
+        has_alert: edge.has_alert,
+        weight: edge.weight,
+        packet_count: edge.packet_count,
+        from_key: edge.from_key.clone(),
+        to_key: edge.to_key.clone(),
+        relation: edge.relation.clone(),
+    }
 }
 
 struct GraphAccumulator {
-    nodes: BTreeMap<String, RawNode>,
-    edges: BTreeMap<(String, String, String), RawEdge>,
+    nodes: BTreeMap<NodeBucket, BTreeMap<String, RawNode>>,
+    edges: BTreeMap<String, BTreeMap<String, BTreeMap<String, RawEdge>>>,
+    node_ranks: BTreeSet<NodeRankKey>,
+    edge_ranks: BTreeSet<EdgeRankKey>,
+    node_count: usize,
+    edge_count: usize,
     total_nodes_seen: usize,
     total_edges_seen: usize,
     raw_nodes_capped: bool,
@@ -164,6 +292,10 @@ impl GraphAccumulator {
         Self {
             nodes: BTreeMap::new(),
             edges: BTreeMap::new(),
+            node_ranks: BTreeSet::new(),
+            edge_ranks: BTreeSet::new(),
+            node_count: 0,
+            edge_count: 0,
             total_nodes_seen: 0,
             total_edges_seen: 0,
             raw_nodes_capped: false,
@@ -171,56 +303,118 @@ impl GraphAccumulator {
         }
     }
 
+    fn remove_node_by_rank(&mut self, rank: &NodeRankKey) {
+        let key_str: &str = &rank.key;
+        let prefix_len = rank.bucket.key_prefix().len() + 1;
+        let Some(canonical_id) = key_str.get(prefix_len..) else {
+            return;
+        };
+        if let Some(bucket_nodes) = self.nodes.get_mut(&rank.bucket) {
+            bucket_nodes.remove(canonical_id);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn touch_node(
+    fn touch_node<L, F>(
         &mut self,
-        kind: GraphNodeKind,
+        bucket: NodeBucket,
         canonical_id: &str,
-        label: &str,
         bytes: u64,
         packets: u64,
         risk: Severity,
         alert_inc: u32,
         sample_stream_id: Option<u32>,
         sample_frame_no: Option<u32>,
-        filter_expr: String,
-    ) -> Option<String> {
-        let key = format!("{}:{canonical_id}", kind_prefix(kind));
-        if let Some(node) = self.nodes.get_mut(&key) {
+        label: L,
+        filter_expr: F,
+    ) -> Option<Arc<str>>
+    where
+        L: FnOnce() -> String,
+        F: FnOnce() -> String,
+    {
+        let existing_update = if let Some(node) = self
+            .nodes
+            .get_mut(&bucket)
+            .and_then(|bucket_nodes| bucket_nodes.get_mut(canonical_id))
+        {
+            let old_rank = node_rank_key(bucket, node);
             node.traffic_bytes = node.traffic_bytes.saturating_add(bytes);
             node.packet_count = node.packet_count.saturating_add(packets);
             node.alert_count = node.alert_count.saturating_add(alert_inc);
             if risk > node.risk_level {
                 node.risk_level = risk;
             }
-            if node.sample_stream_id.is_none() {
-                node.sample_stream_id = sample_stream_id;
+            let incoming_sample_alert = alert_inc > 0 || risk > Severity::Low;
+            let has_incoming_sample = sample_stream_id.is_some() || sample_frame_no.is_some();
+            if has_incoming_sample {
+                let had_sample = node.sample_stream_id.is_some() || node.sample_frame_no.is_some();
+                let replace_sample = !had_sample
+                    || (incoming_sample_alert
+                        && (!node.sample_is_alert || risk > node.sample_risk));
+                if replace_sample {
+                    node.sample_stream_id = sample_stream_id;
+                    node.sample_frame_no = sample_frame_no;
+                    node.sample_is_alert = incoming_sample_alert;
+                    node.sample_risk = risk;
+                }
             }
-            if node.sample_frame_no.is_none() {
-                node.sample_frame_no = sample_frame_no;
-            }
+            let new_rank = node_rank_key(bucket, node);
+            Some((node.key.clone(), old_rank, new_rank))
+        } else {
+            None
+        };
+        if let Some((key, old_rank, new_rank)) = existing_update {
+            self.node_ranks.remove(&old_rank);
+            self.node_ranks.insert(new_rank);
             return Some(key);
         }
+
         self.total_nodes_seen = self.total_nodes_seen.saturating_add(1);
-        if self.nodes.len() >= MAX_GRAPH_RAW_NODES {
+        let key: Arc<str> = Arc::from(format!("{}:{canonical_id}", bucket.key_prefix()));
+        let candidate_rank = NodeRankKey {
+            bucket,
+            alert_count: alert_inc,
+            risk_level: risk,
+            traffic_bytes: bytes,
+            packet_count: packets,
+            key: key.clone(),
+        };
+        if self.node_count >= MAX_GRAPH_RAW_NODES {
             self.raw_nodes_capped = true;
-            return None;
+            let replace = self
+                .node_ranks
+                .first()
+                .is_some_and(|worst| candidate_rank.cmp(worst) == std::cmp::Ordering::Greater);
+            if !replace {
+                return None;
+            }
+            if let Some(evicted) = self.node_ranks.pop_first() {
+                self.remove_node_by_rank(&evicted);
+                self.node_count = self.node_count.saturating_sub(1);
+            }
         }
-        self.nodes.insert(
-            key.clone(),
+        let label = truncate_label(&sanitize_terminal_inline(&label()), 48);
+        let filter_expr = filter_expr();
+        let sample_is_alert = alert_inc > 0 || risk > Severity::Low;
+        self.nodes.entry(bucket).or_default().insert(
+            canonical_id.to_string(),
             RawNode {
-                kind,
+                kind: bucket.kind(),
                 key: key.clone(),
-                label: truncate_label(&sanitize_terminal_inline(label), 48),
+                label,
                 risk_level: risk,
                 alert_count: alert_inc,
                 traffic_bytes: bytes,
                 packet_count: packets,
                 sample_frame_no,
                 sample_stream_id,
+                sample_is_alert,
+                sample_risk: risk,
                 filter_expr,
             },
         );
+        self.node_ranks.insert(candidate_rank);
+        self.node_count = self.node_count.saturating_add(1);
         Some(key)
     }
 
@@ -234,16 +428,54 @@ impl GraphAccumulator {
         alert_inc: u32,
         sample_stream_id: Option<u32>,
         sample_frame_no: Option<u32>,
-    ) -> Option<String> {
+    ) -> Option<Arc<str>> {
         let ip_str = canonical_ip(raw_ip)?;
-        let filter = if ip_str.contains(':') {
-            format!("ipv6.addr == {ip_str}")
-        } else {
-            format!("ip.addr == {ip_str}")
-        };
+        self.touch_host_canonical(
+            ip_str,
+            bytes,
+            packets,
+            risk,
+            alert_inc,
+            sample_stream_id,
+            sample_frame_no,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn touch_host_ip(
+        &mut self,
+        ip: IpAddr,
+        bytes: u64,
+        packets: u64,
+        risk: Severity,
+        alert_inc: u32,
+        sample_stream_id: Option<u32>,
+        sample_frame_no: Option<u32>,
+    ) -> Option<Arc<str>> {
+        self.touch_host_canonical(
+            ip.to_string(),
+            bytes,
+            packets,
+            risk,
+            alert_inc,
+            sample_stream_id,
+            sample_frame_no,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn touch_host_canonical(
+        &mut self,
+        ip_str: String,
+        bytes: u64,
+        packets: u64,
+        risk: Severity,
+        alert_inc: u32,
+        sample_stream_id: Option<u32>,
+        sample_frame_no: Option<u32>,
+    ) -> Option<Arc<str>> {
         self.touch_node(
-            GraphNodeKind::Host,
-            &ip_str,
+            NodeBucket::Host,
             &ip_str,
             bytes,
             packets,
@@ -251,7 +483,14 @@ impl GraphAccumulator {
             alert_inc,
             sample_stream_id,
             sample_frame_no,
-            filter,
+            || ip_str.clone(),
+            || {
+                if ip_str.contains(':') {
+                    format!("ipv6.addr == {ip_str}")
+                } else {
+                    format!("ip.addr == {ip_str}")
+                }
+            },
         )
     }
 
@@ -266,19 +505,10 @@ impl GraphAccumulator {
         sample_stream_id: Option<u32>,
         sample_frame_no: Option<u32>,
         source: DomainSource,
-    ) -> Option<String> {
+    ) -> Option<Arc<str>> {
         let dom = normalize_domain(raw_domain)?;
-        let escaped = escape_filter_value(&dom);
-        let filter = match source {
-            DomainSource::Dns => format!("dns.qry.name contains \"{escaped}\""),
-            DomainSource::Tls => {
-                format!("tls.handshake.extensions_server_name contains \"{escaped}\"")
-            }
-            DomainSource::Http => format!("http.host contains \"{escaped}\""),
-        };
         self.touch_node(
-            GraphNodeKind::Domain,
-            &dom,
+            NodeBucket::Domain,
             &dom,
             bytes,
             packets,
@@ -286,7 +516,17 @@ impl GraphAccumulator {
             alert_inc,
             sample_stream_id,
             sample_frame_no,
-            filter,
+            || dom.clone(),
+            || {
+                let escaped = escape_filter_value(&dom);
+                match source {
+                    DomainSource::Dns => format!("dns.qry.name contains \"{escaped}\""),
+                    DomainSource::Tls => {
+                        format!("tls.handshake.extensions_server_name contains \"{escaped}\"")
+                    }
+                    DomainSource::Http => format!("http.host contains \"{escaped}\""),
+                }
+            },
         )
     }
 
@@ -300,28 +540,34 @@ impl GraphAccumulator {
         alert_inc: u32,
         sample_stream_id: Option<u32>,
         sample_frame_no: Option<u32>,
-    ) -> Option<String> {
+    ) -> Option<Arc<str>> {
         let h = raw_hash.trim().to_ascii_lowercase();
         if h.len() < 8 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let field = if is_server { "tls.ja3s" } else { "tls.ja3" };
-        let short = if h.len() > 10 { &h[..10] } else { &h };
-        let tag = if is_server { "JA3S" } else { "JA3" };
-        let label = format!("{tag} {short}");
-        let filter = format!("{field} == \"{h}\"");
-        let canonical = format!("{}:{h}", if is_server { "s" } else { "c" });
+        let bucket = if is_server {
+            NodeBucket::Ja3Server
+        } else {
+            NodeBucket::Ja3Client
+        };
         self.touch_node(
-            GraphNodeKind::Ja3,
-            &canonical,
-            &label,
+            bucket,
+            &h,
             0,
             count,
             risk,
             alert_inc,
             sample_stream_id,
             sample_frame_no,
-            filter,
+            || {
+                let short = if h.len() > 10 { &h[..10] } else { &h };
+                let tag = if is_server { "JA3S" } else { "JA3" };
+                format!("{tag} {short}")
+            },
+            || {
+                let field = if is_server { "tls.ja3s" } else { "tls.ja3" };
+                format!("{field} == \"{h}\"")
+            },
         )
     }
 
@@ -342,67 +588,108 @@ impl GraphAccumulator {
         }
         // Canonicalize undirected endpoint ordering so A->B and B->A of same relation merge.
         let (a, b) = if from_key <= to_key {
-            (from_key.to_string(), to_key.to_string())
+            (from_key, to_key)
         } else {
-            (to_key.to_string(), from_key.to_string())
+            (to_key, from_key)
         };
-        let rel = relation.to_string();
-        let edge_key = (a.clone(), b.clone(), rel.clone());
-        if let Some(edge) = self.edges.get_mut(&edge_key) {
+        let existing_update = if let Some(edge) = self
+            .edges
+            .get_mut(a)
+            .and_then(|inner| inner.get_mut(b))
+            .and_then(|relations| relations.get_mut(relation))
+        {
+            let old_rank = edge_rank_key(edge);
             edge.weight = edge.weight.saturating_add(weight);
             edge.packet_count = edge.packet_count.saturating_add(packets);
+            let prev_sample_alert = edge.sample_is_alert;
             edge.has_alert |= has_alert;
-            if edge.sample_stream_id.is_none() {
-                edge.sample_stream_id = sample_stream_id;
+            let has_incoming_sample = sample_stream_id.is_some() || sample_frame_no.is_some();
+            if has_incoming_sample {
+                let had_sample = edge.sample_stream_id.is_some() || edge.sample_frame_no.is_some();
+                let replace_sample = !had_sample
+                    || (has_alert
+                        && (!prev_sample_alert
+                            || (edge.sample_frame_no.is_none() && sample_frame_no.is_some())));
+                if replace_sample {
+                    edge.sample_stream_id = sample_stream_id;
+                    edge.sample_frame_no = sample_frame_no;
+                    edge.sample_is_alert = has_alert;
+                }
             }
-            if edge.sample_frame_no.is_none() {
-                edge.sample_frame_no = sample_frame_no;
-            }
+            let new_rank = edge_rank_key(edge);
+            Some((old_rank, new_rank))
+        } else {
+            None
+        };
+        if let Some((old_rank, new_rank)) = existing_update {
+            self.edge_ranks.remove(&old_rank);
+            self.edge_ranks.insert(new_rank);
             return;
         }
         self.total_edges_seen = self.total_edges_seen.saturating_add(1);
-        if self.edges.len() >= MAX_GRAPH_RAW_EDGES {
+        let a_key = a.to_string();
+        let b_key = b.to_string();
+        let relation_key = relation.to_string();
+        let candidate_rank = EdgeRankKey {
+            has_alert,
+            weight,
+            packet_count: packets,
+            from_key: a_key.clone(),
+            to_key: b_key.clone(),
+            relation: relation_key.clone(),
+        };
+        if self.edge_count >= MAX_GRAPH_RAW_EDGES {
             self.raw_edges_capped = true;
-            return;
+            let replace = self
+                .edge_ranks
+                .first()
+                .is_some_and(|worst| candidate_rank.cmp(worst) == std::cmp::Ordering::Greater);
+            if !replace {
+                return;
+            }
+            if let Some(evicted) = self.edge_ranks.pop_first() {
+                if let Some(inner) = self.edges.get_mut(&evicted.from_key)
+                    && let Some(relations) = inner.get_mut(&evicted.to_key)
+                {
+                    relations.remove(&evicted.relation);
+                }
+                self.edge_count = self.edge_count.saturating_sub(1);
+            }
         }
-        self.edges.insert(
-            edge_key,
-            RawEdge {
-                from_key: a,
-                to_key: b,
-                relation: rel,
-                weight,
-                packet_count: packets,
-                has_alert,
-                sample_stream_id,
-                sample_frame_no,
-            },
-        );
+        let edge = RawEdge {
+            from_key: a_key.clone(),
+            to_key: b_key.clone(),
+            relation: relation_key.clone(),
+            weight,
+            packet_count: packets,
+            has_alert,
+            sample_stream_id,
+            sample_frame_no,
+            sample_is_alert: has_alert,
+        };
+        self.edges
+            .entry(a_key)
+            .or_default()
+            .entry(b_key)
+            .or_default()
+            .insert(relation_key, edge);
+        self.edge_ranks.insert(candidate_rank);
+        self.edge_count = self.edge_count.saturating_add(1);
     }
 
-    fn flag_stream_alert(&mut self, index: &CaptureIndex, stream_id: u32, risk: Severity) {
-        let Some(s) = find_stream(index, stream_id) else {
+    fn flag_stream_alert(
+        &mut self,
+        lookup: &StreamLookup<'_>,
+        stream_id: u32,
+        risk: Severity,
+        frame_no: Option<u32>,
+    ) {
+        let Some(s) = lookup.get(stream_id) else {
             return;
         };
-        let frame_no = Some(s.first_pkt.saturating_add(1));
-        let src_k = self.touch_host(
-            &s.src_ip.to_string(),
-            0,
-            0,
-            risk,
-            1,
-            Some(stream_id),
-            frame_no,
-        );
-        let dst_k = self.touch_host(
-            &s.dst_ip.to_string(),
-            0,
-            0,
-            risk,
-            1,
-            Some(stream_id),
-            frame_no,
-        );
+        let frame_no = frame_no.or(Some(s.first_pkt.saturating_add(1)));
+        let src_k = self.touch_host_ip(s.src_ip, 0, 0, risk, 1, Some(stream_id), frame_no);
+        let dst_k = self.touch_host_ip(s.dst_ip, 0, 0, risk, 1, Some(stream_id), frame_no);
         if let (Some(a), Some(b)) = (src_k, dst_k) {
             let rel = s.app_proto.as_deref().unwrap_or(match s.proto {
                 TransportProto::Tcp => "TCP",
@@ -420,15 +707,6 @@ enum DomainSource {
     Dns,
     Tls,
     Http,
-}
-
-fn kind_prefix(k: GraphNodeKind) -> &'static str {
-    match k {
-        GraphNodeKind::Host => "host",
-        GraphNodeKind::Domain => "dom",
-        GraphNodeKind::Ja3 => "ja3",
-        GraphNodeKind::Artifact => "art",
-    }
 }
 
 fn canonical_ip(raw: &str) -> Option<String> {
@@ -507,26 +785,33 @@ fn confidence_to_severity(c: WebshellConfidence) -> Severity {
     }
 }
 
-fn find_stream(index: &CaptureIndex, stream_id: u32) -> Option<&crate::model::StreamSummary> {
-    index
-        .streams
-        .get(stream_id as usize)
-        .filter(|s| s.id == stream_id)
-        .or_else(|| index.streams.iter().find(|s| s.id == stream_id))
+struct StreamLookup<'a> {
+    by_id: HashMap<u32, &'a crate::model::StreamSummary>,
 }
 
-fn stream_endpoints(index: &CaptureIndex, stream_id: u32) -> Option<(String, String, u32)> {
-    let s = find_stream(index, stream_id)?;
-    Some((
-        s.src_ip.to_string(),
-        s.dst_ip.to_string(),
-        s.first_pkt.saturating_add(1),
-    ))
+impl<'a> StreamLookup<'a> {
+    fn new(index: &'a CaptureIndex) -> Self {
+        let mut by_id = HashMap::with_capacity(index.streams.len());
+        for stream in &index.streams {
+            by_id.entry(stream.id).or_insert(stream);
+        }
+        Self { by_id }
+    }
+
+    fn get(&self, stream_id: u32) -> Option<&'a crate::model::StreamSummary> {
+        self.by_id.get(&stream_id).copied()
+    }
+}
+
+fn stream_endpoints(lookup: &StreamLookup<'_>, stream_id: u32) -> Option<(IpAddr, IpAddr, u32)> {
+    let s = lookup.get(stream_id)?;
+    Some((s.src_ip, s.dst_ip, s.first_pkt.saturating_add(1)))
 }
 
 /// Build a strictly bounded [`CorrelationGraph`] with deterministic layout.
 pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph {
     let index = input.index;
+    let streams = StreamLookup::new(index);
     let mut acc = GraphAccumulator::new();
 
     // 1. Streams -> Host <-> Host edges
@@ -534,8 +819,8 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
         let bytes = s.bytes_a2b.saturating_add(s.bytes_b2a);
         let pkts = s.packet_count as u64;
         let frame_no = Some(s.first_pkt.saturating_add(1));
-        let a = acc.touch_host(
-            &s.src_ip.to_string(),
+        let a = acc.touch_host_ip(
+            s.src_ip,
             bytes,
             pkts,
             Severity::Low,
@@ -543,8 +828,8 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
             Some(s.id),
             frame_no,
         );
-        let b = acc.touch_host(
-            &s.dst_ip.to_string(),
+        let b = acc.touch_host_ip(
+            s.dst_ip,
             bytes,
             pkts,
             Severity::Low,
@@ -579,7 +864,7 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
         }
         let frame_no = tx.request_frame.map(|f| f.saturating_add(1));
         let bytes = tx.req_body.len().saturating_add(tx.resp_body.len()) as u64;
-        if let Some((src, dst, fallback_frame)) = stream_endpoints(index, tx.stream_id) {
+        if let Some((src, dst, fallback_frame)) = stream_endpoints(&streams, tx.stream_id) {
             let fn_opt = frame_no.or(Some(fallback_frame));
             let dom_key = acc.touch_domain(
                 &tx.host,
@@ -591,8 +876,10 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
                 fn_opt,
                 DomainSource::Http,
             );
-            let src_key = acc.touch_host(&src, 0, 0, Severity::Low, 0, Some(tx.stream_id), fn_opt);
-            let dst_key = acc.touch_host(&dst, 0, 0, Severity::Low, 0, Some(tx.stream_id), fn_opt);
+            let src_key =
+                acc.touch_host_ip(src, 0, 0, Severity::Low, 0, Some(tx.stream_id), fn_opt);
+            let dst_key =
+                acc.touch_host_ip(dst, 0, 0, Severity::Low, 0, Some(tx.stream_id), fn_opt);
             if let Some(dk) = dom_key {
                 if let Some(sk) = src_key {
                     acc.touch_edge(
@@ -622,16 +909,21 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
         }
     }
 
-    // 3. Packet metadata fallback for DNS qnames, TLS SNIs, JA3/JA3S
-    for (&pkt_idx, meta) in &index.meta {
+    // 3. Packet metadata fallback for DNS qnames, TLS SNIs, JA3/JA3S (sorted for determinism)
+    let mut meta_keys: Vec<u32> = index.meta.keys().copied().collect();
+    meta_keys.sort_unstable();
+    for pkt_idx in meta_keys {
+        let Some(meta) = index.meta.get(&pkt_idx) else {
+            continue;
+        };
         let frame_no = Some(pkt_idx.saturating_add(1));
         let rec = index.packets.get(pkt_idx as usize);
         let sid = rec.map(|r| r.stream_id).filter(|&id| id != NO_STREAM);
         let eps = index.packet_endpoints_with_fallback(pkt_idx as usize);
         let (src_key, dst_key) = if let Some((s, d)) = eps {
             (
-                acc.touch_host(&s.to_string(), 0, 0, Severity::Low, 0, sid, frame_no),
-                acc.touch_host(&d.to_string(), 0, 0, Severity::Low, 0, sid, frame_no),
+                acc.touch_host_ip(s, 0, 0, Severity::Low, 0, sid, frame_no),
+                acc.touch_host_ip(d, 0, 0, Severity::Low, 0, sid, frame_no),
             )
         } else {
             (None, None)
@@ -763,37 +1055,47 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
         } else {
             Severity::Low
         };
-        let sha_prefix = art.sha256.get(..8).unwrap_or(&art.sha256);
-        let short_name = truncate_label(&sanitize_terminal_inline(&art.filename), 20);
-        let label = format!("{short_name} ({sha_prefix})");
-        let frame_no = stream_endpoints(index, art.stream_id).map(|(_, _, f)| f);
-        let filter = if let Some(ord) = index.proto_stream_ord_for(art.stream_id) {
-            let field = match find_stream(index, art.stream_id).map(|s| s.proto) {
-                Some(TransportProto::Udp) => "udp.stream",
-                _ => "tcp.stream",
-            };
-            format!("{field} == {ord}")
-        } else {
-            String::new()
-        };
+        let art_stream = streams.get(art.stream_id);
+        let frame_no = art_stream.map(|s| s.first_pkt.saturating_add(1));
         let alert_inc = u32::from(!art.risks.is_empty());
         if let Some(ak) = acc.touch_node(
-            GraphNodeKind::Artifact,
+            NodeBucket::Artifact,
             &art.sha256,
-            &label,
             art.size as u64,
             1,
             risk,
             alert_inc,
             Some(art.stream_id),
             frame_no,
-            filter,
-        ) && let Some((src, dst, fno)) = stream_endpoints(index, art.stream_id)
+            || {
+                let sha_prefix = art.sha256.get(..8).unwrap_or(&art.sha256);
+                let short_name = truncate_label(&sanitize_terminal_inline(&art.filename), 20);
+                format!("{short_name} ({sha_prefix})")
+            },
+            || {
+                if let Some(s) = art_stream {
+                    let field = match s.proto {
+                        TransportProto::Udp => "udp.stream",
+                        _ => "tcp.stream",
+                    };
+                    format!("{field} == {}", s.proto_stream_ord)
+                } else {
+                    String::new()
+                }
+            },
+        ) && let Some(s) = art_stream
         {
+            let fno = s.first_pkt.saturating_add(1);
             let has_alert = !art.risks.is_empty();
-            if let Some(sk) =
-                acc.touch_host(&src, 0, 0, risk, alert_inc, Some(art.stream_id), Some(fno))
-            {
+            if let Some(sk) = acc.touch_host_ip(
+                s.src_ip,
+                0,
+                0,
+                risk,
+                alert_inc,
+                Some(art.stream_id),
+                Some(fno),
+            ) {
                 acc.touch_edge(
                     &sk,
                     &ak,
@@ -805,9 +1107,15 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
                     Some(fno),
                 );
             }
-            if let Some(dk) =
-                acc.touch_host(&dst, 0, 0, Severity::Low, 0, Some(art.stream_id), Some(fno))
-            {
+            if let Some(dk) = acc.touch_host_ip(
+                s.dst_ip,
+                0,
+                0,
+                Severity::Low,
+                0,
+                Some(art.stream_id),
+                Some(fno),
+            ) {
                 acc.touch_edge(
                     &dk,
                     &ak,
@@ -824,10 +1132,15 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
 
     // 6. Alert enrichment
     for f in input.web_findings {
-        acc.flag_stream_alert(index, f.stream_id, f.severity);
+        acc.flag_stream_alert(&streams, f.stream_id, f.severity, f.frame_number);
     }
     for f in input.webshell_findings {
-        acc.flag_stream_alert(index, f.stream_id, confidence_to_severity(f.confidence));
+        acc.flag_stream_alert(
+            &streams,
+            f.stream_id,
+            confidence_to_severity(f.confidence),
+            f.frame_number,
+        );
         if !f.host.is_empty() {
             let sev = confidence_to_severity(f.confidence);
             acc.touch_domain(
@@ -843,7 +1156,12 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
         }
     }
     for f in input.tunnel_findings {
-        acc.flag_stream_alert(index, f.stream_id, confidence_to_severity(f.confidence));
+        acc.flag_stream_alert(
+            &streams,
+            f.stream_id,
+            confidence_to_severity(f.confidence),
+            f.frame_number,
+        );
     }
     if let Some(intel) = input.intel {
         for ep in &intel.endpoints {
@@ -1047,9 +1365,9 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
             } else {
                 Severity::Low
             };
-            if let Some((src, dst, fno)) = stream_endpoints(index, msg.stream_id) {
-                let sk = acc.touch_host(
-                    &src,
+            if let Some((src, dst, fno)) = stream_endpoints(&streams, msg.stream_id) {
+                let sk = acc.touch_host_ip(
+                    src,
                     0,
                     0,
                     sev,
@@ -1057,8 +1375,8 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
                     Some(msg.stream_id),
                     Some(fno),
                 );
-                let dk = acc.touch_host(
-                    &dst,
+                let dk = acc.touch_host_ip(
+                    dst,
                     0,
                     0,
                     sev,
@@ -1083,7 +1401,11 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
     }
 
     // 7. Trim nodes deterministically by (has_alert desc, risk desc, alert_count desc, bytes desc, packets desc, key asc)
-    let mut ranked_nodes: Vec<RawNode> = acc.nodes.into_values().collect();
+    let mut ranked_nodes: Vec<RawNode> = acc
+        .nodes
+        .into_values()
+        .flat_map(|bucket_nodes| bucket_nodes.into_values())
+        .collect();
     ranked_nodes.sort_by(|a, b| {
         (b.alert_count > 0)
             .cmp(&(a.alert_count > 0))
@@ -1100,11 +1422,12 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
     let mut nodes: Vec<GraphNode> = Vec::with_capacity(ranked_nodes.len());
     for (idx, rn) in ranked_nodes.into_iter().enumerate() {
         let id = idx as u32;
-        key_to_id.insert(rn.key.clone(), id);
+        let key = rn.key.to_string();
+        key_to_id.insert(key.clone(), id);
         nodes.push(GraphNode {
             id,
             kind: rn.kind,
-            key: rn.key,
+            key,
             label: rn.label,
             risk_level: rn.risk_level,
             alert_count: rn.alert_count,
@@ -1122,6 +1445,8 @@ pub fn build_correlation_graph(input: &GraphBuildInput<'_>) -> CorrelationGraph 
     let mut ranked_edges: Vec<(u32, u32, RawEdge)> = acc
         .edges
         .into_values()
+        .flat_map(|inner| inner.into_values())
+        .flat_map(|relations| relations.into_values())
         .filter_map(|re| {
             let from = *key_to_id.get(&re.from_key)?;
             let to = *key_to_id.get(&re.to_key)?;
@@ -1272,16 +1597,25 @@ fn compute_deterministic_layout(nodes: &mut [GraphNode], edges: &[GraphEdge]) {
         }
 
         let temp = 0.08 * (1.0 - iter as f32 / iters as f32).max(0.05);
+        let mut max_move = 0.0f32;
         for i in 0..n {
+            let old_x = nodes[i].x;
+            let old_y = nodes[i].y;
             // Gentle centering gravity to keep disconnected islands inside frame.
-            dx[i] += (0.5 - nodes[i].x) * 0.04;
-            dy[i] += (0.5 - nodes[i].y) * 0.04;
+            dx[i] += (0.5 - old_x) * 0.04;
+            dy[i] += (0.5 - old_y) * 0.04;
             let disp = (dx[i] * dx[i] + dy[i] * dy[i]).sqrt();
             if disp > 0.0001 {
                 let step = disp.min(temp);
-                nodes[i].x = (nodes[i].x + dx[i] / disp * step).clamp(0.05, 0.95);
-                nodes[i].y = (nodes[i].y + dy[i] / disp * step).clamp(0.05, 0.95);
+                nodes[i].x = (old_x + dx[i] / disp * step).clamp(0.05, 0.95);
+                nodes[i].y = (old_y + dy[i] / disp * step).clamp(0.05, 0.95);
             }
+            let moved_x = nodes[i].x - old_x;
+            let moved_y = nodes[i].y - old_y;
+            max_move = max_move.max((moved_x * moved_x + moved_y * moved_y).sqrt());
+        }
+        if max_move < 0.0005 {
+            break;
         }
     }
 
@@ -1360,6 +1694,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 1024 * 1024,
+            capture_identity: None,
         }
     }
 

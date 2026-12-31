@@ -3,8 +3,8 @@
 //! MD5 is used solely for JA3/JA3S specification compatibility, not for
 //! cryptographic security.
 
-use std::collections::HashMap;
-use std::fs::File;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use md5::{Digest as _, Md5};
@@ -24,6 +24,12 @@ pub const MAX_TLS_ALPN_ENTRIES: usize = 1_024;
 pub const MAX_TLS_VERSION_ENTRIES: usize = 64;
 /// Maximum stored length for a raw JA3/JA3S specification string (after hashing).
 pub const MAX_JA3_RAW_LEN: usize = 1024;
+/// Maximum bounded per-stream TLS handshake reassembly entries.
+const MAX_TLS_REASM_STREAMS: usize = 4_096;
+/// Maximum retained bytes per direction while reassembling a TLS ClientHello/ServerHello.
+const MAX_TLS_REASM_BYTES_PER_DIR: usize = 16_384;
+/// Maximum leading packets collected per stream direction during TLS handshake reassembly.
+const MAX_TLS_HANDSHAKE_PACKETS_PER_STREAM: usize = 8;
 /// Maximum TLS records inspected per packet payload.
 const MAX_TLS_RECORDS_PER_PACKET: usize = 4;
 /// Maximum handshake messages inspected per TLS record.
@@ -130,28 +136,22 @@ fn be16(bytes: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_be_bytes([b[0], b[1]]))
 }
 
-fn join_u16(vals: &[u16]) -> String {
-    let mut out = String::new();
+fn push_u16_list(out: &mut String, vals: &[u16]) {
     for (i, v) in vals.iter().enumerate() {
         if i > 0 {
             out.push('-');
         }
-        use std::fmt::Write as _;
         let _ = write!(out, "{v}");
     }
-    out
 }
 
-fn join_u8(vals: &[u8]) -> String {
-    let mut out = String::new();
+fn push_u8_list(out: &mut String, vals: &[u8]) {
     for (i, v) in vals.iter().enumerate() {
         if i > 0 {
             out.push('-');
         }
-        use std::fmt::Write as _;
         let _ = write!(out, "{v}");
     }
-    out
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -381,13 +381,17 @@ fn parse_client_hello_body(body: &[u8]) -> Option<TlsClientHelloInfo> {
         }
     }
 
-    let raw = format!(
-        "{legacy_version},{},{},{},{}",
-        join_u16(&ciphers),
-        join_u16(&exts),
-        join_u16(&groups),
-        join_u8(&ec_formats)
+    let mut raw = String::with_capacity(
+        32 + ciphers.len() * 6 + exts.len() * 7 + groups.len() * 6 + ec_formats.len() * 4,
     );
+    let _ = write!(raw, "{legacy_version},");
+    push_u16_list(&mut raw, &ciphers);
+    raw.push(',');
+    push_u16_list(&mut raw, &exts);
+    raw.push(',');
+    push_u16_list(&mut raw, &groups);
+    raw.push(',');
+    push_u8_list(&mut raw, &ec_formats);
     let ja3 = compute_ja3_digest(&raw, legacy_version);
 
     Some(TlsClientHelloInfo {
@@ -461,7 +465,9 @@ fn parse_server_hello_body(body: &[u8]) -> Option<TlsServerHelloInfo> {
         }
     }
 
-    let raw = format!("{legacy_version},{selected_cipher},{}", join_u16(&exts));
+    let mut raw = String::with_capacity(32 + exts.len() * 7);
+    let _ = write!(raw, "{legacy_version},{selected_cipher},");
+    push_u16_list(&mut raw, &exts);
     let ja3s = compute_ja3_digest(&raw, legacy_version);
 
     Some(TlsServerHelloInfo {
@@ -536,7 +542,37 @@ pub fn parse_tls_handshake_info(
     (client_hello, server_hello)
 }
 
+const MAX_TLS_SAMPLE_ITEMS_GLOBAL: usize = 65_536;
+const MAX_TLS_SAMPLE_BYTES_GLOBAL: usize = 8 * 1024 * 1024;
+const MAX_TLS_DEDUP_ENTRIES: usize = 131_072;
+
 #[derive(Default)]
+struct SampleBudget {
+    items_left: usize,
+    bytes_left: usize,
+    truncated: bool,
+}
+
+impl SampleBudget {
+    fn new() -> Self {
+        Self {
+            items_left: MAX_TLS_SAMPLE_ITEMS_GLOBAL,
+            bytes_left: MAX_TLS_SAMPLE_BYTES_GLOBAL,
+            truncated: false,
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
+        if self.items_left == 0 || self.bytes_left < bytes {
+            self.truncated = true;
+            return false;
+        }
+        self.items_left -= 1;
+        self.bytes_left -= bytes;
+        true
+    }
+}
+
 struct BoundedCounter {
     map: HashMap<String, TlsCountEntry>,
     cap: usize,
@@ -552,6 +588,7 @@ impl BoundedCounter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_with_context(
         &mut self,
         key: String,
@@ -560,15 +597,17 @@ impl BoundedCounter {
         sample_sni: Option<&str>,
         stream_id: Option<u32>,
         ips: &[String],
+        sample_budget: &mut SampleBudget,
     ) {
         if let Some(entry) = self.map.get_mut(&key) {
             entry.count = entry.count.saturating_add(1);
             if let Some(s) = sample_sni {
-                if entry.sample_sni.is_none() {
+                if entry.sample_sni.is_none() && sample_budget.charge(s.len()) {
                     entry.sample_sni = Some(s.to_string());
                 }
                 if entry.sample_snis.len() < MAX_TLS_ENTRY_SAMPLES
                     && !entry.sample_snis.iter().any(|x| x == s)
+                    && sample_budget.charge(s.len())
                 {
                     entry.sample_snis.push(s.to_string());
                 }
@@ -576,12 +615,14 @@ impl BoundedCounter {
             if let Some(sid) = stream_id
                 && entry.sample_stream_ids.len() < MAX_TLS_ENTRY_SAMPLES
                 && !entry.sample_stream_ids.contains(&sid)
+                && sample_budget.charge(4)
             {
                 entry.sample_stream_ids.push(sid);
             }
             for ip in ips {
                 if entry.sample_ips.len() < MAX_TLS_ENTRY_SAMPLES
                     && !entry.sample_ips.iter().any(|x| x == ip)
+                    && sample_budget.charge(ip.len())
                 {
                     entry.sample_ips.push(ip.clone());
                 }
@@ -593,26 +634,36 @@ impl BoundedCounter {
             return;
         }
         let mut sample_stream_ids = Vec::new();
-        if let Some(sid) = stream_id {
+        if let Some(sid) = stream_id
+            && sample_budget.charge(4)
+        {
             sample_stream_ids.push(sid);
         }
         let mut sample_ips = Vec::new();
         for ip in ips {
-            if sample_ips.len() < MAX_TLS_ENTRY_SAMPLES && !sample_ips.iter().any(|x| x == ip) {
+            if sample_ips.len() < MAX_TLS_ENTRY_SAMPLES
+                && !sample_ips.iter().any(|x| x == ip)
+                && sample_budget.charge(ip.len())
+            {
                 sample_ips.push(ip.clone());
             }
         }
         let mut sample_snis = Vec::new();
-        if let Some(s) = sample_sni {
+        if let Some(s) = sample_sni
+            && sample_budget.charge(s.len())
+        {
             sample_snis.push(s.to_string());
         }
+        let sample_sni = sample_snis.first().cloned();
+        let sample_raw =
+            sample_raw.and_then(|raw| sample_budget.charge(raw.len()).then(|| raw.to_string()));
         self.map.insert(
             key.clone(),
             TlsCountEntry {
                 value: key,
                 count: 1,
-                sample_raw: sample_raw.map(str::to_string),
-                sample_sni: sample_sni.map(str::to_string),
+                sample_raw,
+                sample_sni,
                 first_frame: frame_number,
                 sample_stream_ids,
                 sample_ips,
@@ -629,7 +680,16 @@ impl BoundedCounter {
         sample_raw: Option<&str>,
         sample_sni: Option<&str>,
     ) {
-        self.record_with_context(key, frame_number, sample_raw, sample_sni, None, &[]);
+        let mut budget = SampleBudget::new();
+        self.record_with_context(
+            key,
+            frame_number,
+            sample_raw,
+            sample_sni,
+            None,
+            &[],
+            &mut budget,
+        );
     }
 
     fn into_sorted_vec(self) -> Vec<TlsCountEntry> {
@@ -660,40 +720,167 @@ pub fn analyze_tls_summary_cancellable(
     let mut sni_counter = BoundedCounter::new(MAX_TLS_SNI_ENTRIES);
     let mut alpn_counter = BoundedCounter::new(MAX_TLS_ALPN_ENTRIES);
     let mut ver_counter = BoundedCounter::new(MAX_TLS_VERSION_ENTRIES);
+    let mut sample_budget = SampleBudget::new();
+    let mut seen_tls_packets: HashSet<(u32, bool, u32, u32)> = HashSet::new();
 
     let mut open_error: Option<String> = None;
-    let mut file = match File::open(&index.path) {
+    let mut file = match index.open_verified_capture_file() {
         Ok(f) => Some(f),
         Err(e) => {
             open_error = Some(e.to_string());
             None
         }
     };
+    let mut read_errors: u64 = 0;
+    let mut cancelled = false;
+    let mut reasm_tables_truncated = false;
+    // Bounded per-(stream_id, is_b2a) TCP-sequence-aware handshake reassembly buffer
+    // for split/retransmitted/out-of-order ClientHello & ServerHello records.
+    // Each stream direction only collects its leading handshake packets (bounded count and
+    // bytes) and reassembles incrementally from the contiguous sequence prefix.
+    struct TlsReasmState {
+        asm: crate::reassembly::TcpStreamAssembler,
+        packets: usize,
+    }
+    let mut stream_reasm: HashMap<(u32, bool), TlsReasmState> = HashMap::new();
+    let mut stream_done: HashSet<(u32, bool)> = HashSet::new();
+    let mut raw_scratch: Vec<u8> = Vec::new();
+    let mark_done =
+        |stream_done: &mut HashSet<(u32, bool)>, key: (u32, bool), truncated: &mut bool| {
+            if stream_done.len() < MAX_TLS_REASM_STREAMS {
+                stream_done.insert(key);
+            } else {
+                *truncated = true;
+            }
+        };
 
     for (i, rec) in index.packets.iter().enumerate() {
         if (i & 255) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            cancelled = true;
             summary.truncated = true;
             summary
                 .notes
                 .push("TLS 汇总已按请求中断，结果可能不完整".to_string());
             break;
         }
-        if rec.proto_flags & proto::TLS == 0 {
+        let stream_key = (rec.stream_id != crate::model::NO_STREAM)
+            .then_some((rec.stream_id, index.packet_is_b2a_fast(i)));
+        // Once ClientHello/ServerHello has been extracted for a direction, skip all later
+        // application-data packets on that direction without disk re-read or parsing.
+        if stream_key.is_some_and(|k| stream_done.contains(&k)) {
+            if rec.proto_flags & proto::TLS != 0 {
+                summary.tls_packets = summary.tls_packets.saturating_add(1);
+            }
             continue;
         }
-        summary.tls_packets = summary.tls_packets.saturating_add(1);
+        let has_pending_reasm = stream_key.is_some_and(|k| stream_reasm.contains_key(&k));
+        if (rec.proto_flags & proto::TLS == 0) && !has_pending_reasm {
+            continue;
+        }
         let frame_number = i as u32 + 1;
 
-        let Some(ref mut f) = file else {
+        if file.is_none() {
+            if rec.proto_flags & proto::TLS != 0 {
+                summary.tls_packets = summary.tls_packets.saturating_add(1);
+            }
             continue;
+        }
+        raw_scratch.clear();
+        let read_ok = match file.as_mut() {
+            Some(f) => index.read_packet_bytes_into(f, i, &mut raw_scratch).is_ok(),
+            None => false,
         };
-        let Ok(raw) = index.read_packet_bytes_from(f, i) else {
+        if !read_ok {
+            read_errors = read_errors.saturating_add(1);
             continue;
-        };
-        let norm = index.normalize_btsnoop_bytes(i, rec, &raw);
+        }
+        let raw = raw_scratch.as_slice();
+        let norm = index.normalize_btsnoop_bytes(i, rec, raw);
         let parsed = crate::protocols::parse_packet(norm.as_ref(), rec.link_type);
         let payload = parsed.l4_payload(norm.as_ref());
-        let (ch_opt, sh_opt) = parse_tls_handshake_info(payload);
+        if let Some(key) = stream_key
+            && let Some(tcp_seq) = parsed.tcp_seq
+        {
+            let dedup_key = (
+                key.0,
+                key.1,
+                tcp_seq,
+                u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            );
+            let is_duplicate = if seen_tls_packets.len() < MAX_TLS_DEDUP_ENTRIES {
+                !seen_tls_packets.insert(dedup_key)
+            } else {
+                false
+            };
+            if is_duplicate {
+                continue;
+            }
+        }
+        if rec.proto_flags & proto::TLS != 0 {
+            summary.tls_packets = summary.tls_packets.saturating_add(1);
+        }
+        let (mut ch_opt, mut sh_opt) = parse_tls_handshake_info(payload);
+        if ch_opt.is_none()
+            && sh_opt.is_none()
+            && !payload.is_empty()
+            && let Some(key) = stream_key
+            && !stream_done.contains(&key)
+        {
+            let mut finished = false;
+            if let Some(state) = stream_reasm.get_mut(&key) {
+                state.packets = state.packets.saturating_add(1);
+                let before = state.asm.stored_bytes();
+                let seq = parsed.tcp_seq.unwrap_or(before as u32);
+                state.asm.push(false, seq, payload);
+                if state.asm.stored_bytes() > before {
+                    // Parse only the first contiguous sequence chunk (truncate at the first
+                    // TCP gap) so bytes across a missing segment can never be stitched into a
+                    // forged ClientHello/SNI/JA3.
+                    let chunk = state
+                        .asm
+                        .assemble()
+                        .into_iter()
+                        .find(|seg| !seg.is_b2a)
+                        .map(|seg| seg.data);
+                    if let Some(chunk) = chunk {
+                        let (ch2, sh2) = parse_tls_handshake_info(&chunk);
+                        ch_opt = ch2;
+                        sh_opt = sh2;
+                    }
+                }
+                if ch_opt.is_some()
+                    || sh_opt.is_some()
+                    || state.packets >= MAX_TLS_HANDSHAKE_PACKETS_PER_STREAM
+                    || state.asm.stored_bytes() >= MAX_TLS_REASM_BYTES_PER_DIR
+                    || state.asm.is_truncated()
+                {
+                    finished = true;
+                }
+            } else if stream_reasm.len() < MAX_TLS_REASM_STREAMS {
+                // Collect only the leading handshake packets for incremental reassembly.
+                let mut asm =
+                    crate::reassembly::TcpStreamAssembler::new(MAX_TLS_REASM_BYTES_PER_DIR);
+                let seq = parsed.tcp_seq.unwrap_or(0);
+                asm.push(false, seq, payload);
+                if asm.is_truncated() || asm.stored_bytes() >= MAX_TLS_REASM_BYTES_PER_DIR {
+                    finished = true;
+                } else {
+                    stream_reasm.insert(key, TlsReasmState { asm, packets: 1 });
+                }
+            } else {
+                reasm_tables_truncated = true;
+                mark_done(&mut stream_done, key, &mut reasm_tables_truncated);
+            }
+            if finished {
+                stream_reasm.remove(&key);
+                mark_done(&mut stream_done, key, &mut reasm_tables_truncated);
+            }
+        } else if (ch_opt.is_some() || sh_opt.is_some())
+            && let Some(key) = stream_key
+        {
+            stream_reasm.remove(&key);
+            mark_done(&mut stream_done, key, &mut reasm_tables_truncated);
+        }
 
         let stream_id = (rec.stream_id != crate::model::NO_STREAM).then_some(rec.stream_id);
         let mut pkt_ips = Vec::with_capacity(2);
@@ -714,6 +901,7 @@ pub fn analyze_tls_summary_cancellable(
                     None,
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
             }
             if let Some(ref alpn) = ch.alpn {
@@ -724,6 +912,7 @@ pub fn analyze_tls_summary_cancellable(
                     None,
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
             }
             if let Some(ref ja3) = ch.ja3 {
@@ -735,6 +924,7 @@ pub fn analyze_tls_summary_cancellable(
                     sni_clean.as_deref(),
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
                 let version_label = ch
                     .supported_versions
@@ -743,27 +933,45 @@ pub fn analyze_tls_summary_cancellable(
                     .max()
                     .map(format_tls_version)
                     .unwrap_or_else(|| format_tls_version(ja3.legacy_version));
-                ver_counter.record_with_context(version_label, frame_number, None, None, None, &[]);
+                ver_counter.record_with_context(
+                    version_label,
+                    frame_number,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    &mut sample_budget,
+                );
             }
         } else if let Some(ref sni) = parsed.tls_sni {
             // Preserve SNI visibility from partial ClientHello records when metadata existed.
-            sni_counter.record_with_context(
-                sanitize_terminal_inline(sni),
-                frame_number,
-                None,
-                None,
-                stream_id,
-                &pkt_ips,
-            );
-            if let Some(ref alpn) = parsed.tls_alpn {
-                alpn_counter.record_with_context(
-                    sanitize_terminal_inline(alpn),
+            // Apply the same length bound and control-character sanitization as the primary parser.
+            let sni_clean = truncate_utf8_bytes(&sanitize_terminal_inline(sni), MAX_TLS_STR_LEN);
+            if !sni_clean.is_empty() {
+                sni_counter.record_with_context(
+                    sni_clean,
                     frame_number,
                     None,
                     None,
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
+            }
+            if let Some(ref alpn) = parsed.tls_alpn {
+                let alpn_clean =
+                    truncate_utf8_bytes(&sanitize_terminal_inline(alpn), MAX_TLS_STR_LEN);
+                if !alpn_clean.is_empty() {
+                    alpn_counter.record_with_context(
+                        alpn_clean,
+                        frame_number,
+                        None,
+                        None,
+                        stream_id,
+                        &pkt_ips,
+                        &mut sample_budget,
+                    );
+                }
             }
         }
 
@@ -777,6 +985,7 @@ pub fn analyze_tls_summary_cancellable(
                     None,
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
             }
             if let Some(ref ja3s) = sh.ja3s {
@@ -787,6 +996,7 @@ pub fn analyze_tls_summary_cancellable(
                     None,
                     stream_id,
                     &pkt_ips,
+                    &mut sample_budget,
                 );
                 let ver = sh.selected_version.unwrap_or(ja3s.legacy_version);
                 ver_counter.record_with_context(
@@ -796,16 +1006,32 @@ pub fn analyze_tls_summary_cancellable(
                     None,
                     None,
                     &[],
+                    &mut sample_budget,
                 );
             }
         }
     }
 
-    summary.truncated |= ja3_counter.truncated
+    let cap_truncated = ja3_counter.truncated
         || ja3s_counter.truncated
         || sni_counter.truncated
         || alpn_counter.truncated
         || ver_counter.truncated;
+    summary.truncated |= cap_truncated
+        || sample_budget.truncated
+        || read_errors > 0
+        || cancelled
+        || reasm_tables_truncated;
+    if sample_budget.truncated {
+        summary
+            .notes
+            .push("TLS 汇总样本条目/字节预算已达上限，部分样本字段已省略。".to_string());
+    }
+    if reasm_tables_truncated {
+        summary.notes.push(format!(
+            "TLS 握手重组表/完成表已达上限（{MAX_TLS_REASM_STREAMS} 条流），部分流的握手重组已截断。"
+        ));
+    }
     summary.ja3_top = ja3_counter.into_sorted_vec();
     summary.ja3s_top = ja3s_counter.into_sorted_vec();
     summary.sni_top = sni_counter.into_sorted_vec();
@@ -828,12 +1054,16 @@ pub fn analyze_tls_summary_cancellable(
             "无法打开原始抓包文件（{}），TLS 握手与 JA3/JA3S 统计不可用：{err}",
             index.path.display()
         ));
-    } else if summary.tls_packets > 0 && summary.sni_top.is_empty() {
+    } else if read_errors > 0 {
+        summary.notes.push(format!(
+            "TLS 扫描期间发生 {read_errors} 次数据包读取失败，统计结果可能不完整。"
+        ));
+    } else if summary.tls_packets > 0 && summary.sni_top.is_empty() && !cancelled {
         summary.notes.push(
             "未提取到明文 SNI（可能仅包含后续应用数据、抓包截断，或目标启用了 ECH）。".to_string(),
         );
     }
-    if summary.truncated {
+    if cap_truncated {
         summary.notes.push(format!(
             "TLS 汇总达到哈希表上限（JA3/JA3S/SNI={MAX_JA3_ENTRIES}，ALPN={MAX_TLS_ALPN_ENTRIES}，版本={MAX_TLS_VERSION_ENTRIES}），部分条目已截断。"
         ));
@@ -1220,6 +1450,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 0,
+            capture_identity: None,
         };
         idx.stats.packet_count = 1;
         let summary = analyze_tls_summary(&idx);

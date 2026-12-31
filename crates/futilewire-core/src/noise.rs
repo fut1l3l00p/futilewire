@@ -5,7 +5,6 @@
 //! signal (spoofed magic/MIME, polyglot/trailing payload, suspicious HTTP method,
 //! high-severity alert, or anomalous high-entropy oversized response).
 
-use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -82,10 +81,84 @@ pub struct NoiseSafetySignals {
     pub anomalous_response: Option<String>,
 }
 
-/// Returns true when a URL path contains traversal sequences (`..`, `%2e`, `\`, or `%5c`).
-pub fn has_path_traversal(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower.contains("..") || lower.contains("%2e") || lower.contains('\\') || lower.contains("%5c")
+/// Returns true when a URL path or query contains traversal sequences (`..`,
+/// `%2e`, `\`, `%5c`), including up to 4 rounds of nested percent-encoding.
+pub fn has_path_traversal(input: &str) -> bool {
+    let mut buf = input.as_bytes().to_vec();
+    for _ in 0..=4 {
+        if bytes_have_traversal_signal(&buf) {
+            return true;
+        }
+        let Some((decoded_len, truncated)) = percent_decode_in_place_bounded(&mut buf, 8192) else {
+            break;
+        };
+        if truncated {
+            // Fail-safe: oversized percent-encoded path/query is conservatively treated as suspicious.
+            return true;
+        }
+        buf.truncate(decoded_len);
+    }
+    false
+}
+
+fn bytes_have_traversal_signal(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'.' if bytes.get(i + 1) == Some(&b'.') => return true,
+            b'\\' => return true,
+            b'%' => {
+                if let (Some(&a), Some(&b)) = (bytes.get(i + 1), bytes.get(i + 2)) {
+                    let a = a.to_ascii_lowercase();
+                    let b = b.to_ascii_lowercase();
+                    if matches!((a, b), (b'2', b'e') | (b'5', b'c')) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// In-place bounded single-pass percent decoder; returns `(decoded_len, truncated)`.
+fn percent_decode_in_place_bounded(buf: &mut [u8], max_bytes: usize) -> Option<(usize, bool)> {
+    if !buf.contains(&b'%') {
+        return None;
+    }
+    let len = buf.len();
+    let mut i = 0usize;
+    let mut out = 0usize;
+    let mut changed = false;
+    while i < len && out < max_bytes {
+        let b = buf[i];
+        if b == b'%'
+            && i + 2 < len
+            && let (Some(hi), Some(lo)) = (hex_nibble(buf[i + 1]), hex_nibble(buf[i + 2]))
+        {
+            buf[out] = (hi << 4) | lo;
+            out += 1;
+            i += 3;
+            changed = true;
+            continue;
+        }
+        buf[out] = b;
+        out += 1;
+        i += 1;
+    }
+    let truncated = i < len;
+    (changed || truncated).then_some((out, truncated))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 impl NoiseSafetySignals {
@@ -142,9 +215,10 @@ impl NoiseSafetySignals {
             }
         }
 
-        let alert = high_alert
-            .map(|s| s.to_string())
-            .or_else(|| has_path_traversal(&txn.path).then(|| "路径遍历特征".to_string()));
+        let alert = high_alert.map(|s| s.to_string()).or_else(|| {
+            (has_path_traversal(&txn.path) || has_path_traversal(&txn.query))
+                .then(|| "路径遍历特征".to_string())
+        });
 
         Self {
             spoof_exempt: txn.spoof_exempt,
@@ -288,7 +362,7 @@ fn normalize_domain(raw: &str) -> Option<String> {
     Some(s)
 }
 
-fn domain_matches(rule: &str, host: &str) -> bool {
+fn normalize_host_for_match(host: &str) -> String {
     let host_clean = host.trim().to_ascii_lowercase();
     // Strip optional port from IPv4/domain Host header (leave bracketed IPv6 intact).
     let host_no_port = if host_clean.starts_with('[') {
@@ -303,16 +377,24 @@ fn domain_matches(rule: &str, host: &str) -> bool {
             .unwrap_or(&host_clean)
     } else {
         &host_clean
-    }
-    .trim_end_matches('.');
-    if host_no_port.is_empty() {
+    };
+    host_no_port.trim_end_matches('.').to_string()
+}
+
+/// Match a normalized lowercase rule against a host already normalized by
+/// [`normalize_host_for_match`].
+fn domain_matches(rule: &str, host_clean: &str) -> bool {
+    if host_clean.is_empty() {
         return false;
     }
     if let Some(suffix) = rule.strip_prefix('.') {
         !suffix.is_empty()
-            && (host_no_port == suffix || host_no_port.ends_with(&format!(".{suffix}")))
+            && (host_clean == suffix
+                || host_clean
+                    .strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
     } else {
-        host_no_port == rule
+        host_clean == rule
     }
 }
 
@@ -410,11 +492,14 @@ impl NoiseWhitelistConfig {
         ja3: Option<&str>,
     ) -> Option<String> {
         if let Some(d) = domain {
-            for rule in &self.domains {
-                if let Some(nr) = normalize_domain(rule)
-                    && domain_matches(&nr, d)
-                {
-                    return Some(format!("domain:{nr}"));
+            let host_clean = normalize_host_for_match(d);
+            if !host_clean.is_empty() {
+                for rule in &self.domains {
+                    if let Some(nr) = normalize_domain(rule)
+                        && domain_matches(&nr, &host_clean)
+                    {
+                        return Some(format!("domain:{nr}"));
+                    }
                 }
             }
         }
@@ -672,9 +757,10 @@ impl Ja3AlertContext {
             let mut first_rule: Option<String> = None;
             let mut all_match = true;
             for sni in &entry.sample_snis {
+                let host_clean = normalize_host_for_match(sni);
                 let matched = norm_domains
                     .iter()
-                    .find(|nr| domain_matches(nr, sni))
+                    .find(|nr| domain_matches(nr, &host_clean))
                     .map(|nr| format!("domain:{nr}"));
                 match matched {
                     Some(r) => {
@@ -759,74 +845,19 @@ impl Ja3AlertContext {
 /// enforces [`MAX_NOISE_RULE_FILE_BYTES`] (1 MiB) via a single-handle bounded
 /// read, and enforces [`MAX_NOISE_RULES_TOTAL`] (2048).
 pub fn load_noise_whitelist_file(path: &Path) -> Result<NoiseWhitelistConfig, CoreError> {
-    let link_meta = std::fs::symlink_metadata(path).map_err(|_| {
-        CoreError::InvalidArgument(format!("无法访问降噪白名单文件：{}", path.display()))
+    let buf = crate::fs_safe::read_bounded_regular_file(
+        path,
+        MAX_NOISE_RULE_FILE_BYTES,
+        "降噪白名单文件",
+    )
+    .map_err(|e| match e {
+        CoreError::Malformed(msg) => CoreError::InvalidArgument(msg),
+        CoreError::Io(io_err) => CoreError::InvalidArgument(format!(
+            "无法读取降噪白名单文件 {}：{io_err}",
+            path.display()
+        )),
+        other => other,
     })?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(CoreError::InvalidArgument(format!(
-            "降噪白名单文件必须是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    if link_meta.len() > MAX_NOISE_RULE_FILE_BYTES as u64 {
-        return Err(CoreError::InvalidArgument(format!(
-            "降噪白名单文件超过大小上限 {MAX_NOISE_RULE_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        // FILE_FLAG_OPEN_REPARSE_POINT: open the link itself so we can reject TOCTOU swaps.
-        opts.custom_flags(0x0020_0000);
-    }
-    let file = opts.open(path).map_err(|_| {
-        CoreError::InvalidArgument(format!("无法打开降噪白名单文件：{}", path.display()))
-    })?;
-    let file_meta = file.metadata().map_err(|_| {
-        CoreError::InvalidArgument(format!("无法读取降噪白名单文件元数据：{}", path.display()))
-    })?;
-    if !file_meta.file_type().is_file() || file_meta.file_type().is_symlink() {
-        return Err(CoreError::InvalidArgument(format!(
-            "降噪白名单文件打开后不是普通非符号链接文件：{}",
-            path.display()
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        // FILE_ATTRIBUTE_REPARSE_POINT
-        if (file_meta.file_attributes() & 0x0400) != 0 {
-            return Err(CoreError::InvalidArgument(format!(
-                "降噪白名单文件是重解析点/符号链接，已拒绝：{}",
-                path.display()
-            )));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if file_meta.dev() != link_meta.dev() || file_meta.ino() != link_meta.ino() {
-            return Err(CoreError::InvalidArgument(format!(
-                "降噪白名单文件在读取期间发生替换：{}",
-                path.display()
-            )));
-        }
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_NOISE_RULE_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| {
-            CoreError::InvalidArgument(format!("读取降噪白名单文件失败：{}", path.display()))
-        })?;
-    if buf.len() > MAX_NOISE_RULE_FILE_BYTES {
-        return Err(CoreError::InvalidArgument(format!(
-            "降噪白名单文件超出读取上限 {MAX_NOISE_RULE_FILE_BYTES} B：{}",
-            path.display()
-        )));
-    }
     let text = std::str::from_utf8(&buf).map_err(|_| {
         CoreError::InvalidArgument(format!("降噪白名单文件不是有效 UTF-8：{}", path.display()))
     })?;

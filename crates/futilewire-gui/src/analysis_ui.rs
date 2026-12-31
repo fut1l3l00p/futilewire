@@ -6,7 +6,7 @@ use futilewire_core::{
     CaptureIndex, DnsCovertChannel, DnsDeepReport, IcmpCovertResult, MAX_TUNNEL_FINDINGS,
     MAX_WEBSHELL_FINDINGS, MAX_WEBSHELL_KEYS, MailReport, Severity, SqlBlindResult, TunnelFinding,
     UsbHidResult, WebFinding, WebVulnCategory, WebshellConfidence, WebshellFinding, WsReport,
-    sanitize_terminal_inline,
+    sanitize_terminal_inline, sanitize_terminal_text,
 };
 
 use crate::theme::ThemeTokens;
@@ -40,6 +40,133 @@ pub enum AnalysisAction {
 pub const MAX_USB_KBD_PREVIEW_BYTES: usize = 64 * 1024;
 const MAX_MOUSE_DRAW_POINTS: usize = 4000;
 const MAX_COVERT_RENDER_ROWS: usize = 200;
+const MAX_DNS_DEEP_RENDER_ROWS: usize = 100;
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fp_init() -> u64 {
+    FNV_OFFSET_BASIS
+}
+
+fn fp_bytes(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= b as u64;
+        *hash = hash.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fp_u64(hash: &mut u64, value: u64) {
+    fp_bytes(hash, &value.to_le_bytes());
+}
+
+fn fp_str(hash: &mut u64, value: &str) {
+    fp_u64(hash, value.len() as u64);
+    fp_bytes(hash, value.as_bytes());
+}
+
+fn text_preview_fingerprint(s: &str) -> u64 {
+    let mut hash = fp_init();
+    fp_u64(&mut hash, s.len() as u64);
+    if s.len() <= 16 * 1024 {
+        fp_bytes(&mut hash, s.as_bytes());
+    } else {
+        let head = &s.as_bytes()[..4096];
+        let mid_start = s.len() / 2 - 2048;
+        let mid = &s.as_bytes()[mid_start..mid_start + 4096];
+        let tail = &s.as_bytes()[s.len() - 4096..];
+        fp_bytes(&mut hash, head);
+        fp_bytes(&mut hash, mid);
+        fp_bytes(&mut hash, tail);
+    }
+    hash
+}
+
+fn web_findings_fingerprint(findings: &[WebFinding]) -> u64 {
+    let mut hash = fp_init();
+    fp_u64(&mut hash, findings.len() as u64);
+    for f in findings {
+        fp_u64(&mut hash, f.category as u64);
+        fp_str(&mut hash, &f.rule);
+        fp_str(&mut hash, &f.path);
+        fp_str(&mut hash, &f.location);
+        fp_str(&mut hash, &f.raw_excerpt);
+        fp_str(&mut hash, &f.decoded_excerpt);
+    }
+    hash
+}
+
+fn dns_deep_fingerprint(report: &DnsDeepReport) -> u64 {
+    let mut hash = fp_init();
+    fp_u64(&mut hash, report.nxdomain_bursts.len() as u64);
+    for b in &report.nxdomain_bursts {
+        fp_str(&mut hash, &b.src_ip);
+        fp_str(&mut hash, &b.parent_domain);
+        fp_str(&mut hash, &b.reason);
+    }
+    fp_u64(&mut hash, report.dga_candidates.len() as u64);
+    for d in &report.dga_candidates {
+        fp_str(&mut hash, &d.domain);
+        fp_str(&mut hash, &d.label);
+        fp_str(&mut hash, &d.reason);
+    }
+    fp_u64(&mut hash, report.doh_dot_endpoints.len() as u64);
+    for e in &report.doh_dot_endpoints {
+        fp_str(&mut hash, &e.src_ip);
+        fp_str(&mut hash, &e.dst_ip);
+        fp_str(&mut hash, &e.indicator);
+    }
+    fp_u64(&mut hash, report.fast_flux_domains.len() as u64);
+    for f in &report.fast_flux_domains {
+        fp_str(&mut hash, &f.domain);
+        fp_str(&mut hash, &f.reason);
+        for ip in &f.sample_ips {
+            fp_str(&mut hash, ip);
+        }
+    }
+    hash
+}
+
+fn mouse_points_fingerprint(usb: &UsbHidResult) -> u64 {
+    let mut hash = fp_init();
+    let len = usb.mouse_points.len();
+    fp_u64(&mut hash, len as u64);
+    fp_u64(&mut hash, usb.mouse_endpoints.len() as u64);
+    for ep in &usb.mouse_endpoints {
+        fp_str(&mut hash, ep);
+    }
+    let samples = len.min(512);
+    for k in 0..samples {
+        let idx = if samples <= 1 {
+            0
+        } else {
+            k * (len - 1) / (samples - 1)
+        };
+        let point = usb.mouse_points[idx];
+        fp_u64(&mut hash, point.x as i64 as u64);
+        fp_u64(&mut hash, point.y as i64 as u64);
+        fp_bytes(&mut hash, &[point.buttons]);
+        fp_u64(&mut hash, point.endpoint_idx as u64);
+    }
+    fp_u64(&mut hash, usb.mouse_min_x as i64 as u64);
+    fp_u64(&mut hash, usb.mouse_max_x as i64 as u64);
+    fp_u64(&mut hash, usb.mouse_min_y as i64 as u64);
+    fp_u64(&mut hash, usb.mouse_max_y as i64 as u64);
+    hash
+}
+
+#[derive(PartialEq, Eq)]
+struct WebFilterCacheKey {
+    content_fingerprint: u64,
+    category: Option<WebVulnCategory>,
+    query: String,
+}
+
+#[derive(PartialEq, Eq)]
+struct DnsFilterCacheKey {
+    content_fingerprint: u64,
+    query: String,
+}
 
 pub struct AnalysisUiState {
     pub sub_tab: AnalysisSubTab,
@@ -60,12 +187,21 @@ pub struct AnalysisUiState {
     pub mouse_endpoint_filter: Option<u16>,
     pub keyboard_preview: String,
     pub keyboard_preview_src_len: usize,
+    pub keyboard_preview_fingerprint: Option<u64>,
     pub cached_mouse_paths: Vec<(u16, Vec<usize>)>,
     pub cached_mouse_bounds: (i32, i32, i32, i32),
     pub cached_mouse_drawn_points: usize,
     pub cached_mouse_total_points: usize,
     pub cached_mouse_src_len: usize,
+    pub cached_mouse_fingerprint: Option<u64>,
     pub cached_mouse_ep_filter: Option<u16>,
+    web_filter_cache_key: Option<WebFilterCacheKey>,
+    web_filter_cache_indices: Vec<usize>,
+    dns_filter_cache_key: Option<DnsFilterCacheKey>,
+    dns_filter_nx_indices: Vec<usize>,
+    dns_filter_dga_indices: Vec<usize>,
+    dns_filter_doh_indices: Vec<usize>,
+    dns_filter_flux_indices: Vec<usize>,
 }
 
 impl Default for AnalysisUiState {
@@ -89,12 +225,21 @@ impl Default for AnalysisUiState {
             mouse_endpoint_filter: None,
             keyboard_preview: String::new(),
             keyboard_preview_src_len: usize::MAX,
+            keyboard_preview_fingerprint: None,
             cached_mouse_paths: Vec::new(),
             cached_mouse_bounds: (0, 1, 0, 1),
             cached_mouse_drawn_points: 0,
             cached_mouse_total_points: 0,
             cached_mouse_src_len: usize::MAX,
+            cached_mouse_fingerprint: None,
             cached_mouse_ep_filter: None,
+            web_filter_cache_key: None,
+            web_filter_cache_indices: Vec::new(),
+            dns_filter_cache_key: None,
+            dns_filter_nx_indices: Vec::new(),
+            dns_filter_dga_indices: Vec::new(),
+            dns_filter_doh_indices: Vec::new(),
+            dns_filter_flux_indices: Vec::new(),
         }
     }
 }
@@ -108,18 +253,28 @@ impl AnalysisUiState {
         self.selected_mail_idx = None;
         self.selected_webshell_idx = None;
         self.webshell_key_file = None;
+        self.webshell_keys_input.clear();
     }
 
     pub fn reset_caches(&mut self) {
         self.keyboard_preview.clear();
         self.keyboard_preview_src_len = usize::MAX;
+        self.keyboard_preview_fingerprint = None;
         self.cached_mouse_paths.clear();
         self.cached_mouse_bounds = (0, 1, 0, 1);
         self.cached_mouse_drawn_points = 0;
         self.cached_mouse_total_points = 0;
         self.cached_mouse_src_len = usize::MAX;
+        self.cached_mouse_fingerprint = None;
         self.mouse_endpoint_filter = None;
         self.cached_mouse_ep_filter = None;
+        self.web_filter_cache_key = None;
+        self.web_filter_cache_indices.clear();
+        self.dns_filter_cache_key = None;
+        self.dns_filter_nx_indices.clear();
+        self.dns_filter_dga_indices.clear();
+        self.dns_filter_doh_indices.clear();
+        self.dns_filter_flux_indices.clear();
     }
 }
 
@@ -134,6 +289,23 @@ fn card_frame(t: &ThemeTokens) -> Frame {
 
 fn format_stream_ord(cap: &CaptureIndex, stream_id: u32) -> u32 {
     cap.proto_stream_ord_for(stream_id).unwrap_or(stream_id)
+}
+
+fn flush_mouse_polyline(
+    painter: &egui::Painter,
+    points: &mut Vec<Pos2>,
+    color: Color32,
+    stroke_w: f32,
+) {
+    if points.len() >= 2 {
+        let pts = std::mem::take(points);
+        painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+            pts,
+            Stroke::new(stroke_w, color),
+        )));
+    } else {
+        points.clear();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -297,6 +469,7 @@ fn show_webshell_tab(
             );
             ui.add(
                 egui::TextEdit::singleline(&mut state.webshell_keys_input)
+                    .password(true)
                     .desired_width(260.0)
                     .hint_text("逗号分隔：密码 / 8或16B ASCII / 16或32-hex"),
             );
@@ -313,7 +486,7 @@ fn show_webshell_tab(
                     .and_then(|n| n.to_str())
                     .unwrap_or("keyfile");
                 ui.label(
-                    RichText::new(format!("字典: {name}"))
+                    RichText::new(sanitize_terminal_inline(&format!("字典: {name}")))
                         .size(10.8)
                         .color(t.primary),
                 );
@@ -356,7 +529,7 @@ fn show_webshell_tab(
             }
             if let Some((msg, is_err)) = status_msg {
                 ui.label(
-                    RichText::new(msg)
+                    RichText::new(sanitize_terminal_inline(msg))
                         .size(10.8)
                         .color(if *is_err { t.err } else { t.ok }),
                 );
@@ -416,16 +589,20 @@ fn show_webshell_tab(
                             if ui
                                 .selectable_label(
                                     selected,
-                                    RichText::new(format!("[{}] {}", w.confidence.label(), w.variant))
-                                        .strong()
-                                        .color(header_color),
+                                    RichText::new(sanitize_terminal_inline(&format!(
+                                        "[{}] {}",
+                                        w.confidence.label(),
+                                        w.variant
+                                    )))
+                                    .strong()
+                                    .color(header_color),
                                 )
                                 .clicked()
                             {
                                 state.selected_webshell_idx = if selected { None } else { Some(idx) };
                             }
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "流 #{} · {} {}{} · 加密 {} · 熵 {:.2}/{:.2}",
                                     format_stream_ord(cap, w.stream_id),
                                     w.method,
@@ -434,7 +611,7 @@ fn show_webshell_tab(
                                     w.cipher,
                                     w.entropy_req,
                                     w.entropy_resp
-                                ))
+                                )))
                                 .monospace()
                                 .size(11.0)
                                 .color(t.text_secondary),
@@ -444,7 +621,7 @@ fn show_webshell_tab(
                             }
                             if let Some(ref k) = w.matched_key {
                                 ui.label(
-                                    RichText::new(format!("密钥: {k}"))
+                                    RichText::new(sanitize_terminal_inline(&format!("密钥: {k}")))
                                         .monospace()
                                         .size(10.8)
                                         .color(t.ok),
@@ -477,26 +654,35 @@ fn show_webshell_tab(
                         });
                         if !w.indicators.is_empty() {
                             ui.label(
-                                RichText::new(format!("证据：{}", w.indicators.join("；")))
-                                    .size(10.8)
-                                    .color(t.text_muted),
+                                RichText::new(sanitize_terminal_inline(&format!(
+                                    "证据：{}",
+                                    w.indicators.join("；")
+                                )))
+                                .size(10.8)
+                                .color(t.text_muted),
                             );
                         }
                         if selected || webshells.len() <= 8 {
                             if let Some(ref dr) = w.decrypted_request {
                                 ui.label(
-                                    RichText::new(format!("解密请求：{dr}"))
-                                        .monospace()
-                                        .size(10.8)
-                                        .color(t.text_primary),
+                                    RichText::new(sanitize_terminal_text(
+                                        &format!("解密请求：{dr}"),
+                                        true,
+                                    ))
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(t.text_primary),
                                 );
                             }
                             if let Some(ref ds) = w.decrypted_response {
                                 ui.label(
-                                    RichText::new(format!("解密响应：{ds}"))
-                                        .monospace()
-                                        .size(10.8)
-                                        .color(t.ok),
+                                    RichText::new(sanitize_terminal_text(
+                                        &format!("解密响应：{ds}"),
+                                        true,
+                                    ))
+                                    .monospace()
+                                    .size(10.8)
+                                    .color(t.ok),
                                 );
                             }
                         }
@@ -553,11 +739,11 @@ fn show_webshell_tab(
                                 .color(confidence_color(t, tn.confidence)),
                             );
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "流 #{} · {}",
                                     format_stream_ord(cap, tn.stream_id),
                                     tn.endpoint
-                                ))
+                                )))
                                 .monospace()
                                 .size(11.0)
                                 .color(t.text_secondary),
@@ -573,9 +759,12 @@ fn show_webshell_tab(
                         });
                         if !tn.indicators.is_empty() {
                             ui.label(
-                                RichText::new(format!("证据：{}", tn.indicators.join("；")))
-                                    .size(10.8)
-                                    .color(t.text_muted),
+                                RichText::new(sanitize_terminal_inline(&format!(
+                                    "证据：{}",
+                                    tn.indicators.join("；")
+                                )))
+                                .size(10.8)
+                                .color(t.text_muted),
                             );
                         }
                         ui.separator();
@@ -632,30 +821,45 @@ fn show_web_audit_tab(
 
     ui.add_space(8.0);
 
-    let q = state.search_text.trim().to_ascii_lowercase();
-    let visible: Vec<usize> = findings
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| {
-            if let Some(cat) = state.category_filter
-                && f.category != cat
-            {
-                return false;
-            }
-            if !q.is_empty() {
-                let hay = format!(
-                    "{} {} {} {} {}",
-                    f.rule, f.path, f.location, f.raw_excerpt, f.decoded_excerpt
-                )
-                .to_ascii_lowercase();
-                if !hay.contains(&q) {
+    let findings_fp = web_findings_fingerprint(findings);
+    let search_trimmed = state.search_text.trim();
+    let category_filter = state.category_filter;
+    let cache_hit = state.web_filter_cache_key.as_ref().is_some_and(|key| {
+        key.content_fingerprint == findings_fp
+            && key.category == category_filter
+            && key.query.as_str() == search_trimmed
+    });
+    if !cache_hit {
+        let q = search_trimmed.to_ascii_lowercase();
+        let visible: Vec<usize> = findings
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                if let Some(cat) = category_filter
+                    && f.category != cat
+                {
                     return false;
                 }
-            }
-            true
-        })
-        .map(|(i, _)| i)
-        .collect();
+                if q.is_empty() {
+                    return true;
+                }
+                f.rule.to_ascii_lowercase().contains(&q)
+                    || f.path.to_ascii_lowercase().contains(&q)
+                    || f.location.to_ascii_lowercase().contains(&q)
+                    || f.raw_excerpt.to_ascii_lowercase().contains(&q)
+                    || f.decoded_excerpt.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        state.web_filter_cache_key = Some(WebFilterCacheKey {
+            content_fingerprint: findings_fp,
+            category: category_filter,
+            query: search_trimmed.to_string(),
+        });
+        state.web_filter_cache_indices = visible;
+    }
+    let visible = &state.web_filter_cache_indices;
+    let mut next_selected = state.selected_finding_idx;
 
     card_frame(t).show(ui, |ui| {
         if visible.is_empty() {
@@ -683,7 +887,7 @@ fn show_web_audit_tab(
                 body.rows(23.0, visible.len(), |mut row| {
                     let real_idx = visible[row.index()];
                     let f = &findings[real_idx];
-                    row.set_selected(state.selected_finding_idx == Some(real_idx));
+                    row.set_selected(next_selected == Some(real_idx));
                     let mut clicked = false;
                     row.col(|ui| {
                         clicked |= ui
@@ -719,7 +923,7 @@ fn show_web_audit_tab(
                         clicked |= ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(&f.location)
+                                    RichText::new(sanitize_terminal_inline(&f.location))
                                         .monospace()
                                         .size(10.8)
                                         .color(t.text_secondary),
@@ -732,9 +936,11 @@ fn show_web_audit_tab(
                     row.col(|ui| {
                         clicked |= ui
                             .add(
-                                egui::Label::new(RichText::new(&f.rule).size(11.2))
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
+                                egui::Label::new(
+                                    RichText::new(sanitize_terminal_inline(&f.rule)).size(11.2),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
                             )
                             .clicked();
                     });
@@ -742,7 +948,9 @@ fn show_web_audit_tab(
                         clicked |= ui
                             .add(
                                 egui::Label::new(
-                                    RichText::new(&f.decoded_excerpt).monospace().size(10.8),
+                                    RichText::new(sanitize_terminal_inline(&f.decoded_excerpt))
+                                        .monospace()
+                                        .size(10.8),
                                 )
                                 .truncate()
                                 .sense(egui::Sense::click()),
@@ -750,11 +958,12 @@ fn show_web_audit_tab(
                             .clicked();
                     });
                     if clicked {
-                        state.selected_finding_idx = Some(real_idx);
+                        next_selected = Some(real_idx);
                     }
                 });
             });
     });
+    state.selected_finding_idx = next_selected;
 
     if let Some(sel) = state.selected_finding_idx
         && let Some(f) = findings.get(sel)
@@ -763,17 +972,21 @@ fn show_web_audit_tab(
         card_frame(t).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!("{} · {}", f.category.label(), f.rule))
-                        .strong()
-                        .color(severity_color(t, f.severity)),
+                    RichText::new(sanitize_terminal_inline(&format!(
+                        "{} · {}",
+                        f.category.label(),
+                        f.rule
+                    )))
+                    .strong()
+                    .color(severity_color(t, f.severity)),
                 );
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(sanitize_terminal_inline(&format!(
                         "{} {} | 剥壳链：{}",
                         f.method,
                         f.path,
                         f.decode_chain.join(" → ")
-                    ))
+                    )))
                     .size(11.2)
                     .color(t.text_secondary),
                 );
@@ -797,7 +1010,11 @@ fn show_web_audit_tab(
                         .strong()
                         .color(t.text_muted),
                 );
-                cols[0].label(RichText::new(&f.raw_excerpt).monospace().size(11.0));
+                cols[0].label(
+                    RichText::new(sanitize_terminal_text(&f.raw_excerpt, true))
+                        .monospace()
+                        .size(11.0),
+                );
                 cols[1].label(
                     RichText::new("剥壳明文")
                         .size(11.2)
@@ -805,7 +1022,7 @@ fn show_web_audit_tab(
                         .color(t.text_muted),
                 );
                 cols[1].label(
-                    RichText::new(&f.decoded_excerpt)
+                    RichText::new(sanitize_terminal_text(&f.decoded_excerpt, true))
                         .monospace()
                         .size(11.0)
                         .color(t.primary),
@@ -832,21 +1049,21 @@ fn show_sql_blind_tab(
             for r in results {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(sanitize_terminal_inline(&format!(
                             "[{}] {} {} {}",
                             r.kind.to_ascii_uppercase(),
                             r.method,
                             r.host,
                             r.path
-                        ))
+                        )))
                         .strong()
                         .color(t.primary),
                     );
                     ui.label(
-                        RichText::new(format!(
+                        RichText::new(sanitize_terminal_inline(&format!(
                             "探针 {} 条 · 真值判定：{}",
                             r.probe_count, r.true_baseline
-                        ))
+                        )))
                         .size(11.2)
                         .color(t.text_secondary),
                     );
@@ -855,9 +1072,9 @@ fn show_sql_blind_tab(
                     ui.label(RichText::new("还原结果：").strong().size(12.0));
                     ui.label(
                         RichText::new(if r.recovered.is_empty() {
-                            "（空）"
+                            "（空）".to_string()
                         } else {
-                            &r.recovered
+                            sanitize_terminal_text(&r.recovered, true)
                         })
                         .monospace()
                         .strong()
@@ -932,9 +1149,14 @@ fn show_covert_tab(
                     }
                     for r in icmp.iter().take(MAX_COVERT_RENDER_ROWS) {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(&r.mode).monospace().strong().color(t.primary));
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&r.mode))
+                                    .monospace()
+                                    .strong()
+                                    .color(t.primary),
+                            );
+                            ui.label(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "包 {} · 编码 {} · {} B{}{}",
                                     r.packet_count,
                                     r.encoding_guess,
@@ -948,7 +1170,7 @@ fn show_covert_tab(
                                     } else {
                                         ""
                                     }
-                                ))
+                                )))
                                 .size(11.2)
                                 .color(t.text_secondary),
                             );
@@ -958,13 +1180,17 @@ fn show_covert_tab(
                                 ));
                             }
                         });
-                        ui.label(RichText::new(&r.decoded_preview).monospace().size(11.0));
+                        ui.label(
+                            RichText::new(sanitize_terminal_text(&r.decoded_preview, true))
+                                .monospace()
+                                .size(11.0),
+                        );
                         if !r.alt_candidates.is_empty() {
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "备选解码：{}",
                                     r.alt_candidates.join(" | ")
-                                ))
+                                )))
                                 .monospace()
                                 .size(10.5)
                                 .color(t.text_muted),
@@ -1003,13 +1229,13 @@ fn show_covert_tab(
                     for r in dns.iter().take(MAX_COVERT_RENDER_ROWS) {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(&r.base_domain)
+                                RichText::new(sanitize_terminal_inline(&r.base_domain))
                                     .monospace()
                                     .strong()
                                     .color(t.primary),
                             );
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "查询 {} · 唯一 {} · 熵 {:.2} · 编码 {}{}",
                                     r.query_count,
                                     r.unique_labels,
@@ -1020,7 +1246,7 @@ fn show_covert_tab(
                                     } else {
                                         ""
                                     }
-                                ))
+                                )))
                                 .size(11.2)
                                 .color(t.text_secondary),
                             );
@@ -1038,13 +1264,17 @@ fn show_covert_tab(
                                 action = Some(AnalysisAction::SendToDecode(payload));
                             }
                         });
-                        ui.label(RichText::new(&r.decoded_preview).monospace().size(11.0));
+                        ui.label(
+                            RichText::new(sanitize_terminal_text(&r.decoded_preview, true))
+                                .monospace()
+                                .size(11.0),
+                        );
                         if !r.alt_candidates.is_empty() {
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(sanitize_terminal_inline(&format!(
                                     "备选解码：{}",
                                     r.alt_candidates.join(" | ")
-                                ))
+                                )))
                                 .monospace()
                                 .size(10.5)
                                 .color(t.text_muted),
@@ -1078,34 +1308,41 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
         if usb.keyboard_text.is_empty() {
             ui.label(RichText::new("未检测到 USB 键盘 HID 报告。").color(t.text_muted));
         } else {
-            if state.keyboard_preview_src_len != usb.keyboard_text.len() {
+            let keyboard_fp = text_preview_fingerprint(&usb.keyboard_text);
+            if state.keyboard_preview_src_len != usb.keyboard_text.len()
+                || state.keyboard_preview_fingerprint != Some(keyboard_fp)
+            {
                 state.keyboard_preview_src_len = usb.keyboard_text.len();
+                state.keyboard_preview_fingerprint = Some(keyboard_fp);
                 let s = &usb.keyboard_text;
-                if s.len() <= MAX_USB_KBD_PREVIEW_BYTES {
-                    state.keyboard_preview = s.clone();
+                let (raw_prefix, was_truncated) = if s.len() <= MAX_USB_KBD_PREVIEW_BYTES {
+                    (s.as_str(), false)
                 } else {
                     let mut end = MAX_USB_KBD_PREVIEW_BYTES;
                     while end > 0 && !s.is_char_boundary(end) {
                         end -= 1;
                     }
-                    state.keyboard_preview = format!(
-                        "{}\n\n...（预览已截断至 {} KB，点击「复制」可获取完整 {} 字节）",
-                        &s[..end],
+                    (&s[..end], true)
+                };
+                let mut preview = sanitize_terminal_text(raw_prefix, true);
+                if was_truncated {
+                    preview.push_str(&format!(
+                        "\n\n...（预览已截断至 {} KB，点击「复制」可获取完整 {} 字节）",
                         MAX_USB_KBD_PREVIEW_BYTES / 1024,
                         s.len()
-                    );
+                    ));
                 }
+                state.keyboard_preview = preview;
             }
             ScrollArea::vertical()
                 .id_salt("usb_kbd_scroll")
                 .max_height(130.0)
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut state.keyboard_preview)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(4)
-                            .font(egui::TextStyle::Monospace),
-                    );
+                    ui.add(egui::Label::new(
+                        RichText::new(&state.keyboard_preview)
+                            .monospace()
+                            .size(10.8),
+                    ));
                 });
         }
     });
@@ -1124,8 +1361,8 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
                 let selected_label = state
                     .mouse_endpoint_filter
                     .and_then(|idx| usb.mouse_endpoints.get(idx as usize))
-                    .map(|s| s.as_str())
-                    .unwrap_or("全部端点");
+                    .map(|s| sanitize_terminal_inline(s.as_str()))
+                    .unwrap_or_else(|| "全部端点".to_string());
                 egui::ComboBox::from_id_salt("usb_mouse_ep_filter")
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
@@ -1134,7 +1371,7 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
                             ui.selectable_value(
                                 &mut state.mouse_endpoint_filter,
                                 Some(i as u16),
-                                ep,
+                                sanitize_terminal_inline(ep),
                             );
                         }
                     });
@@ -1157,10 +1394,13 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
             state.mouse_endpoint_filter = None;
         }
 
+        let mouse_fp = mouse_points_fingerprint(usb);
         if state.cached_mouse_src_len != usb.mouse_points.len()
+            || state.cached_mouse_fingerprint != Some(mouse_fp)
             || state.cached_mouse_ep_filter != state.mouse_endpoint_filter
         {
             state.cached_mouse_src_len = usb.mouse_points.len();
+            state.cached_mouse_fingerprint = Some(mouse_fp);
             state.cached_mouse_ep_filter = state.mouse_endpoint_filter;
             state.cached_mouse_paths.clear();
 
@@ -1198,16 +1438,24 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
             };
             state.cached_mouse_total_points = total_filtered;
             let mut drawn = 0usize;
-            let per_ep_budget = (MAX_MOUSE_DRAW_POINTS / grouped.len().max(1)).max(256);
+            let per_ep_budget = (MAX_MOUSE_DRAW_POINTS / grouped.len().max(1)).max(1);
             for (ep_idx, indices) in grouped {
-                let path = if indices.len() <= per_ep_budget {
+                let remaining_global = MAX_MOUSE_DRAW_POINTS.saturating_sub(drawn);
+                if remaining_global == 0 {
+                    break;
+                }
+                let ep_cap = per_ep_budget.min(remaining_global);
+                let path = if indices.len() <= ep_cap {
                     indices
                 } else {
-                    let stride = (indices.len() / per_ep_budget).max(2);
-                    let mut dec = Vec::with_capacity(per_ep_budget + 16);
+                    let stride = (indices.len() / ep_cap).max(2);
+                    let mut dec = Vec::with_capacity(ep_cap);
                     let mut prev_btn = usb.mouse_points[indices[0]].buttons;
                     dec.push(indices[0]);
                     for (pos, &idx) in indices.iter().enumerate().skip(1) {
+                        if dec.len() >= ep_cap {
+                            break;
+                        }
                         let pt = usb.mouse_points[idx];
                         if pos % stride == 0 || pt.buttons != prev_btn || pos + 1 == indices.len() {
                             dec.push(idx);
@@ -1270,16 +1518,7 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
         for (ep_idx, path) in &state.cached_mouse_paths {
             let base = ep_palette[(*ep_idx as usize) % ep_palette.len()];
             let move_color = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), 120);
-            for win in path.windows(2) {
-                let a = usb.mouse_points[win[0]];
-                let b = usb.mouse_points[win[1]];
-                let left_down = (b.buttons & 0x01) != 0;
-                let right_down = (b.buttons & 0x02) != 0;
-                if state.mouse_only_left_click && !left_down {
-                    continue;
-                }
-                let p1 = to_screen(a.x, a.y);
-                let p2 = to_screen(b.x, b.y);
+            let style_for = |left_down: bool, right_down: bool| -> (Color32, f32) {
                 let color = if left_down {
                     t.err
                 } else if right_down {
@@ -1287,8 +1526,36 @@ fn show_usb_hid_tab(ui: &mut Ui, t: &ThemeTokens, usb: &UsbHidResult, state: &mu
                 } else {
                     move_color
                 };
-                let stroke_w = if left_down { 2.0 } else { 1.0 };
-                painter.line_segment([p1, p2], Stroke::new(stroke_w, color));
+                (color, if left_down { 2.0 } else { 1.0 })
+            };
+            let mut polyline: Vec<Pos2> = Vec::new();
+            let mut polyline_style: Option<(bool, bool)> = None;
+            for win in path.windows(2) {
+                let a = usb.mouse_points[win[0]];
+                let b = usb.mouse_points[win[1]];
+                let left_down = (b.buttons & 0x01) != 0;
+                let right_down = (b.buttons & 0x02) != 0;
+                if state.mouse_only_left_click && !left_down {
+                    if let Some((prev_left, prev_right)) = polyline_style.take() {
+                        let (color, stroke_w) = style_for(prev_left, prev_right);
+                        flush_mouse_polyline(&painter, &mut polyline, color, stroke_w);
+                    }
+                    continue;
+                }
+                let style = (left_down, right_down);
+                if polyline_style != Some(style) {
+                    if let Some((prev_left, prev_right)) = polyline_style.take() {
+                        let (color, stroke_w) = style_for(prev_left, prev_right);
+                        flush_mouse_polyline(&painter, &mut polyline, color, stroke_w);
+                    }
+                    polyline_style = Some(style);
+                    polyline.push(to_screen(a.x, a.y));
+                }
+                polyline.push(to_screen(b.x, b.y));
+            }
+            if let Some((left_down, right_down)) = polyline_style.take() {
+                let (color, stroke_w) = style_for(left_down, right_down);
+                flush_mouse_polyline(&painter, &mut polyline, color, stroke_w);
             }
         }
     });
@@ -1327,7 +1594,7 @@ fn show_websocket_tab(
         });
         for n in &report.notes {
             ui.label(
-                RichText::new(format!("• {n}"))
+                RichText::new(sanitize_terminal_inline(&format!("• {n}")))
                     .size(10.8)
                     .color(t.text_muted),
             );
@@ -1383,10 +1650,10 @@ fn show_websocket_tab(
                     });
                     row.col(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "{}:{} → {}:{}",
                                 s.src_ip, s.src_port, s.dst_ip, s.dst_port
-                            ))
+                            )))
                             .monospace()
                             .size(10.8),
                         );
@@ -1394,9 +1661,12 @@ fn show_websocket_tab(
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!("{}{}", s.host, s.uri))
-                                    .monospace()
-                                    .size(10.8),
+                                RichText::new(sanitize_terminal_inline(&format!(
+                                    "{}{}",
+                                    s.host, s.uri
+                                )))
+                                .monospace()
+                                .size(10.8),
                             )
                             .truncate(),
                         );
@@ -1440,11 +1710,11 @@ fn show_websocket_tab(
     let session = &report.sessions[sel_s];
     card_frame(t).show(ui, |ui| {
         ui.label(
-            RichText::new(format!(
+            RichText::new(sanitize_terminal_inline(&format!(
                 "消息明细（共 {} 条，子协议：{}）",
                 session.messages.len(),
                 session.subprotocol.as_deref().unwrap_or("—")
-            ))
+            )))
             .strong()
             .size(12.0),
         );
@@ -1544,9 +1814,17 @@ fn show_websocket_tab(
             .max_height(110.0)
             .show(ui, |ui| {
                 if let Some(ref txt) = msg.text_preview {
-                    ui.label(RichText::new(txt).monospace().size(11.0));
+                    ui.label(
+                        RichText::new(sanitize_terminal_text(txt, true))
+                            .monospace()
+                            .size(11.0),
+                    );
                 } else {
-                    ui.label(RichText::new(&msg.hex_preview).monospace().size(11.0));
+                    ui.label(
+                        RichText::new(sanitize_terminal_text(&msg.hex_preview, true))
+                            .monospace()
+                            .size(11.0),
+                    );
                 }
             });
     });
@@ -1633,10 +1911,13 @@ fn show_mail_tab(
                         if ui
                             .selectable_label(
                                 selected,
-                                RichText::new(format!("{} {}", m.risk_level, m.risk_score))
-                                    .color(color)
-                                    .strong()
-                                    .size(11.0),
+                                RichText::new(sanitize_terminal_inline(&format!(
+                                    "{} {}",
+                                    m.risk_level, m.risk_score
+                                )))
+                                .color(color)
+                                .strong()
+                                .size(11.0),
                             )
                             .clicked()
                         {
@@ -1644,26 +1925,38 @@ fn show_mail_tab(
                         }
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&m.protocol).monospace().size(10.8));
+                        ui.label(
+                            RichText::new(sanitize_terminal_inline(&m.protocol))
+                                .monospace()
+                                .size(10.8),
+                        );
                     });
                     row.col(|ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(m.from_addr.as_deref().unwrap_or("—")).size(10.8),
+                                RichText::new(sanitize_terminal_inline(
+                                    m.from_addr.as_deref().unwrap_or("—"),
+                                ))
+                                .size(10.8),
                             )
                             .truncate(),
                         );
                     });
                     row.col(|ui| {
-                        ui.add(egui::Label::new(RichText::new(&m.subject).size(10.8)).truncate());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sanitize_terminal_inline(&m.subject)).size(10.8),
+                            )
+                            .truncate(),
+                        );
                     });
                     row.col(|ui| {
-                        let auth_s = format!(
+                        let auth_s = sanitize_terminal_inline(&format!(
                             "{}/{}/{}",
                             m.auth.spf.as_deref().unwrap_or("-"),
                             m.auth.dkim.as_deref().unwrap_or("-"),
                             m.auth.dmarc.as_deref().unwrap_or("-")
-                        );
+                        ));
                         ui.label(RichText::new(auth_s).monospace().size(10.5));
                     });
                     row.col(|ui| {
@@ -1691,19 +1984,23 @@ fn show_mail_tab(
             .max_height(260.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!(
+                    RichText::new(sanitize_terminal_inline(&format!(
                         "流 #{ord} | From: {} <{}> | Reply-To: {} | Return-Path: {}",
                         m.from_display.as_deref().unwrap_or("—"),
                         m.from_addr.as_deref().unwrap_or("—"),
                         m.reply_to_addr.as_deref().unwrap_or("—"),
                         m.return_path_addr.as_deref().unwrap_or("—")
-                    ))
+                    )))
                     .size(11.0),
                 );
                 if !m.risk_reasons.is_empty() {
                     ui.add_space(4.0);
                     for r in &m.risk_reasons {
-                        ui.label(RichText::new(format!("⚠ {r}")).size(11.0).color(t.err));
+                        ui.label(
+                            RichText::new(sanitize_terminal_inline(&format!("⚠ {r}")))
+                                .size(11.0)
+                                .color(t.err),
+                        );
                     }
                 }
                 if !m.received_hops.is_empty() {
@@ -1712,7 +2009,11 @@ fn show_mail_tab(
                         format!("Received 跳数链 ({})", m.received_hops.len()),
                         |ui| {
                             for hop in &m.received_hops {
-                                ui.label(RichText::new(hop).monospace().size(10.4));
+                                ui.label(
+                                    RichText::new(sanitize_terminal_inline(hop))
+                                        .monospace()
+                                        .size(10.4),
+                                );
                             }
                         },
                     );
@@ -1721,7 +2022,12 @@ fn show_mail_tab(
                     ui.add_space(4.0);
                     ui.collapsing(format!("提取 URL ({})", m.urls.len()), |ui| {
                         for u in &m.urls {
-                            ui.label(RichText::new(u).monospace().size(10.5).color(t.primary));
+                            ui.label(
+                                RichText::new(sanitize_terminal_inline(u))
+                                    .monospace()
+                                    .size(10.5)
+                                    .color(t.primary),
+                            );
                         }
                     });
                 }
@@ -1742,13 +2048,13 @@ fn show_mail_tab(
                             t.text_secondary
                         };
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "• {} ({}, {} B, sha256={}){badge}",
                                 a.filename,
                                 a.content_type,
                                 a.decoded_size,
                                 &a.sha256[..a.sha256.len().min(16)]
-                            ))
+                            )))
                             .monospace()
                             .size(10.8)
                             .color(color),
@@ -1768,7 +2074,11 @@ fn show_mail_tab(
                         .or(m.html_preview.as_deref())
                         .unwrap_or("（无正文）")
                 };
-                ui.label(RichText::new(preview).monospace().size(10.8));
+                ui.label(
+                    RichText::new(sanitize_terminal_text(preview, true))
+                        .monospace()
+                        .size(10.8),
+                );
             });
     });
 
@@ -1813,7 +2123,7 @@ fn show_dns_deep_tab(
         });
         for n in &report.notes {
             ui.label(
-                RichText::new(format!("• {n}"))
+                RichText::new(sanitize_terminal_inline(&format!("• {n}")))
                     .size(10.8)
                     .color(t.text_muted),
             );
@@ -1821,12 +2131,58 @@ fn show_dns_deep_tab(
     });
     ui.add_space(6.0);
 
-    let needle = state.dns_deep_filter.trim().to_ascii_lowercase();
-    let matches_q = |a: &str, b: &str| {
-        needle.is_empty()
-            || a.to_ascii_lowercase().contains(&needle)
-            || b.to_ascii_lowercase().contains(&needle)
-    };
+    let dns_fp = dns_deep_fingerprint(report);
+    let query_trimmed = state.dns_deep_filter.trim();
+    let cache_hit = state.dns_filter_cache_key.as_ref().is_some_and(|key| {
+        key.content_fingerprint == dns_fp && key.query.as_str() == query_trimmed
+    });
+    if !cache_hit {
+        let needle = query_trimmed.to_ascii_lowercase();
+        let match_field =
+            |value: &str| needle.is_empty() || value.to_ascii_lowercase().contains(&needle);
+        let nx_indices = report
+            .nxdomain_bursts
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| match_field(&b.src_ip) || match_field(&b.parent_domain))
+            .map(|(idx, _)| idx)
+            .collect();
+        let dga_indices = report
+            .dga_candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| match_field(&d.domain) || match_field(&d.label))
+            .map(|(idx, _)| idx)
+            .collect();
+        let doh_indices = report
+            .doh_dot_endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                match_field(&e.dst_ip) || match_field(&e.indicator) || match_field(&e.src_ip)
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let flux_indices = report
+            .fast_flux_domains
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                match_field(&f.domain)
+                    || match_field(&f.reason)
+                    || f.sample_ips.iter().any(|ip| match_field(ip))
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        state.dns_filter_nx_indices = nx_indices;
+        state.dns_filter_dga_indices = dga_indices;
+        state.dns_filter_doh_indices = doh_indices;
+        state.dns_filter_flux_indices = flux_indices;
+        state.dns_filter_cache_key = Some(DnsFilterCacheKey {
+            content_fingerprint: dns_fp,
+            query: query_trimmed.to_string(),
+        });
+    }
 
     ScrollArea::vertical()
         .id_salt("dns_deep_scroll")
@@ -1837,17 +2193,23 @@ fn show_dns_deep_tab(
                         .strong()
                         .size(12.0),
                 );
-                for b in report
-                    .nxdomain_bursts
-                    .iter()
-                    .filter(|b| matches_q(&b.src_ip, &b.parent_domain))
-                {
+                let matched = state.dns_filter_nx_indices.len();
+                let shown = matched.min(MAX_DNS_DEEP_RENDER_ROWS);
+                if matched > shown {
+                    ui.label(
+                        RichText::new(format!("仅渲染前 {shown} / {matched} 条匹配 NXDOMAIN 记录"))
+                            .size(10.8)
+                            .color(t.warn),
+                    );
+                }
+                for &idx in state.dns_filter_nx_indices.iter().take(shown) {
+                    let b = &report.nxdomain_bursts[idx];
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "{} → {} | {}",
                                 b.src_ip, b.parent_domain, b.reason
-                            ))
+                            )))
                             .monospace()
                             .size(10.8)
                             .color(t.err),
@@ -1861,6 +2223,10 @@ fn show_dns_deep_tab(
                 }
                 if report.nxdomain_bursts.is_empty() {
                     ui.label(RichText::new("未发现 NXDOMAIN 爆破。").color(t.text_muted));
+                } else if matched == 0 {
+                    ui.label(
+                        RichText::new("当前筛选条件下无匹配 NXDOMAIN 记录。").color(t.text_muted),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -1871,17 +2237,23 @@ fn show_dns_deep_tab(
                         .strong()
                         .size(12.0),
                 );
-                for d in report
-                    .dga_candidates
-                    .iter()
-                    .filter(|d| matches_q(&d.domain, &d.label))
-                {
+                let matched = state.dns_filter_dga_indices.len();
+                let shown = matched.min(MAX_DNS_DEEP_RENDER_ROWS);
+                if matched > shown {
+                    ui.label(
+                        RichText::new(format!("仅渲染前 {shown} / {matched} 条匹配 DGA 候选"))
+                            .size(10.8)
+                            .color(t.warn),
+                    );
+                }
+                for &idx in state.dns_filter_dga_indices.iter().take(shown) {
+                    let d = &report.dga_candidates[idx];
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "{} (分={:.2}, 熵={:.2}) | {}",
                                 d.domain, d.score, d.entropy, d.reason
-                            ))
+                            )))
                             .monospace()
                             .size(10.8)
                             .color(t.warn),
@@ -1895,6 +2267,8 @@ fn show_dns_deep_tab(
                 }
                 if report.dga_candidates.is_empty() {
                     ui.label(RichText::new("未发现疑似 DGA 域名。").color(t.text_muted));
+                } else if matched == 0 {
+                    ui.label(RichText::new("当前筛选条件下无匹配 DGA 候选。").color(t.text_muted));
                 }
             });
             ui.add_space(6.0);
@@ -1908,17 +2282,25 @@ fn show_dns_deep_tab(
                     .strong()
                     .size(12.0),
                 );
-                for e in report
-                    .doh_dot_endpoints
-                    .iter()
-                    .filter(|e| matches_q(&e.dst_ip, &e.indicator))
-                {
+                let matched = state.dns_filter_doh_indices.len();
+                let shown = matched.min(MAX_DNS_DEEP_RENDER_ROWS);
+                if matched > shown {
+                    ui.label(
+                        RichText::new(format!(
+                            "仅渲染前 {shown} / {matched} 条匹配 DoH / DoT 端点"
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                for &idx in state.dns_filter_doh_indices.iter().take(shown) {
+                    let e = &report.doh_dot_endpoints[idx];
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "[{}] {} → {}:{} | {} (命中 {})",
                                 e.kind, e.src_ip, e.dst_ip, e.dst_port, e.indicator, e.hit_count
-                            ))
+                            )))
                             .monospace()
                             .size(10.8)
                             .color(t.primary),
@@ -1937,6 +2319,10 @@ fn show_dns_deep_tab(
                 }
                 if report.doh_dot_endpoints.is_empty() {
                     ui.label(RichText::new("未检测到 DoH / DoT 端点。").color(t.text_muted));
+                } else if matched == 0 {
+                    ui.label(
+                        RichText::new("当前筛选条件下无匹配 DoH / DoT 端点。").color(t.text_muted),
+                    );
                 }
             });
             ui.add_space(6.0);
@@ -1950,19 +2336,27 @@ fn show_dns_deep_tab(
                     .strong()
                     .size(12.0),
                 );
-                for f in report
-                    .fast_flux_domains
-                    .iter()
-                    .filter(|f| matches_q(&f.domain, &f.reason))
-                {
+                let matched = state.dns_filter_flux_indices.len();
+                let shown = matched.min(MAX_DNS_DEEP_RENDER_ROWS);
+                if matched > shown {
+                    ui.label(
+                        RichText::new(format!(
+                            "仅渲染前 {shown} / {matched} 条匹配 Fast-Flux 域名"
+                        ))
+                        .size(10.8)
+                        .color(t.warn),
+                    );
+                }
+                for &idx in state.dns_filter_flux_indices.iter().take(shown) {
+                    let f = &report.fast_flux_domains[idx];
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
-                            RichText::new(format!(
+                            RichText::new(sanitize_terminal_inline(&format!(
                                 "{} | {} | 示例: {}",
                                 f.domain,
                                 f.reason,
                                 f.sample_ips.join(", ")
-                            ))
+                            )))
                             .monospace()
                             .size(10.8)
                             .color(t.err),
@@ -1976,6 +2370,10 @@ fn show_dns_deep_tab(
                 }
                 if report.fast_flux_domains.is_empty() {
                     ui.label(RichText::new("未发现 Fast-Flux 抖动域名。").color(t.text_muted));
+                } else if matched == 0 {
+                    ui.label(
+                        RichText::new("当前筛选条件下无匹配 Fast-Flux 域名。").color(t.text_muted),
+                    );
                 }
             });
         });

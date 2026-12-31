@@ -1,6 +1,7 @@
 //! HTTP transaction extraction, body decoding, multipart upload parsing, and static-resource spoof checks.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
 use crate::model::{CaptureIndex, TransportProto, proto};
@@ -60,6 +61,10 @@ const STATIC_EXTENSIONS: &[&str] = &[
     "js", "css", "png", "jpg", "jpeg", "gif", "ico", "svg", "woff", "woff2", "ttf", "webp",
 ];
 
+std::thread_local! {
+    static KMP_LPS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Linear-time O(N + M) substring search (KMP) for untrusted HTTP/SMTP payloads.
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let m = needle.len();
@@ -79,37 +84,41 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         }
         return None;
     }
-    let mut lps = vec![0usize; m];
-    let mut len = 0usize;
-    let mut i = 1usize;
-    while i < m {
-        if needle[i] == needle[len] {
-            len += 1;
-            lps[i] = len;
-            i += 1;
-        } else if len != 0 {
-            len = lps[len - 1];
-        } else {
-            lps[i] = 0;
-            i += 1;
-        }
-    }
-    let mut hi = 0usize;
-    let mut ni = 0usize;
-    while hi < haystack.len() {
-        if haystack[hi] == needle[ni] {
-            hi += 1;
-            ni += 1;
-            if ni == m {
-                return Some(hi - m);
+    KMP_LPS.with(|cell| {
+        let mut lps = cell.borrow_mut();
+        lps.clear();
+        lps.resize(m, 0);
+        let mut len = 0usize;
+        let mut i = 1usize;
+        while i < m {
+            if needle[i] == needle[len] {
+                len += 1;
+                lps[i] = len;
+                i += 1;
+            } else if len != 0 {
+                len = lps[len - 1];
+            } else {
+                lps[i] = 0;
+                i += 1;
             }
-        } else if ni != 0 {
-            ni = lps[ni - 1];
-        } else {
-            hi += 1;
         }
-    }
-    None
+        let mut hi = 0usize;
+        let mut ni = 0usize;
+        while hi < haystack.len() {
+            if haystack[hi] == needle[ni] {
+                hi += 1;
+                ni += 1;
+                if ni == m {
+                    return Some(hi - m);
+                }
+            } else if ni != 0 {
+                ni = lps[ni - 1];
+            } else {
+                hi += 1;
+            }
+        }
+        None
+    })
 }
 
 pub(crate) fn find_subslice_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -117,6 +126,18 @@ pub(crate) fn find_subslice_from(haystack: &[u8], needle: &[u8], from: usize) ->
         return None;
     }
     find_subslice(&haystack[from..], needle).map(|p| p + from)
+}
+
+fn find_subslice_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if needle_lower.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 /// Decode a chunked transfer-encoded body with optional chunk extensions and
@@ -162,9 +183,30 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             Some(idx) => &line[..idx],
             None => line,
         };
-        let size_str = String::from_utf8_lossy(size_part);
-        let size_str = size_str.trim();
-        let Ok(size) = u64::from_str_radix(size_str, 16) else {
+        let mut hex_part = size_part;
+        while hex_part.first().is_some_and(|b| b.is_ascii_whitespace()) {
+            hex_part = &hex_part[1..];
+        }
+        while hex_part.last().is_some_and(|b| b.is_ascii_whitespace()) {
+            hex_part = &hex_part[..hex_part.len() - 1];
+        }
+        let parsed_size = (|| -> Option<u64> {
+            if hex_part.is_empty() {
+                return None;
+            }
+            let mut acc = 0u64;
+            for &b in hex_part {
+                let digit = match b {
+                    b'0'..=b'9' => (b - b'0') as u64,
+                    b'a'..=b'f' => (b - b'a' + 10) as u64,
+                    b'A'..=b'F' => (b - b'A' + 10) as u64,
+                    _ => return None,
+                };
+                acc = acc.checked_mul(16)?.checked_add(digit)?;
+            }
+            Some(acc)
+        })();
+        let Some(size) = parsed_size else {
             truncated = true;
             consumed = next_line;
             break;
@@ -173,6 +215,7 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
             saw_terminal = true;
             // Terminal chunk: skip optional trailer lines up to the blank line.
             let mut p = next_line;
+            let mut saw_blank_line = false;
             loop {
                 if p >= raw.len() {
                     consumed = raw.len();
@@ -181,11 +224,13 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
                 if raw[p] == b'\r' && p + 1 < raw.len() && raw[p + 1] == b'\n' {
                     p += 2;
                     consumed = p;
+                    saw_blank_line = true;
                     break;
                 }
                 if raw[p] == b'\n' {
                     p += 1;
                     consumed = p;
+                    saw_blank_line = true;
                     break;
                 }
                 match raw[p..].iter().position(|&b| b == b'\n') {
@@ -195,6 +240,9 @@ fn decode_chunked_with_consumed(raw: &[u8], max_bytes: usize) -> (Vec<u8>, usize
                         break;
                     }
                 }
+            }
+            if !saw_blank_line {
+                truncated = true;
             }
             break;
         }
@@ -362,7 +410,10 @@ fn decompress_body_with_trunc(
         return (out, true);
     }
     let mut iter = encodings.iter().rev();
-    let first = iter.next().expect("non-empty encodings");
+    let Some(first) = iter.next() else {
+        let (out, trunc) = copy_truncated(raw, max_bytes);
+        return (out, trunc);
+    };
     let (mut current, mut truncated) = match decompress_one(raw, first, max_bytes) {
         Some(res) => res,
         None => {
@@ -473,6 +524,162 @@ fn chunk_decode_cap(allowed: usize, encoding: &str) -> usize {
     }
 }
 
+fn find_header_block_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let crlf = find_subslice(buf, b"\r\n\r\n").map(|p| (p, 4));
+    let lf = find_subslice(buf, b"\n\n").map(|p| (p, 2));
+    match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn collect_fallback_framing_headers(
+    head: &[u8],
+    remaining_bytes: &mut usize,
+) -> Vec<(String, String)> {
+    let mut hdrs = Vec::new();
+    for raw_line in head.split(|&b| b == b'\n').skip(1) {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        if *remaining_bytes == 0 {
+            break;
+        }
+        let name_cow = String::from_utf8_lossy(&line[..colon]);
+        let name_trim = name_cow.trim();
+        if !(name_trim.eq_ignore_ascii_case("content-length")
+            || name_trim.eq_ignore_ascii_case("transfer-encoding")
+            || name_trim.eq_ignore_ascii_case("content-encoding")
+            || name_trim.eq_ignore_ascii_case("content-type")
+            || name_trim.eq_ignore_ascii_case("host"))
+        {
+            continue;
+        }
+        let name = truncate_header_str(name_trim);
+        let value_cow = String::from_utf8_lossy(&line[colon + 1..]);
+        let value = truncate_header_str(value_cow.trim());
+        let cost = name.len().saturating_add(value.len());
+        if cost > *remaining_bytes {
+            break;
+        }
+        *remaining_bytes = remaining_bytes.saturating_sub(cost);
+        hdrs.push((name, value));
+    }
+    hdrs
+}
+
+type ParsedReqHeader = (usize, String, String, Vec<(String, String)>, bool);
+type ParsedRespHeader = (usize, Option<u16>, Vec<(String, String)>, bool);
+
+fn parse_http_request_fallback(buf: &[u8], remaining_bytes: &mut usize) -> Option<ParsedReqHeader> {
+    let (hdr_end, sep_len) = find_header_block_end(buf)?;
+    let head = &buf[..hdr_end];
+    let first_line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
+    let first_line = head[..first_line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&head[..first_line_end]);
+    let line_str = String::from_utf8_lossy(first_line);
+    let mut parts = line_str.split_whitespace();
+    let method = parts.next()?;
+    let uri = parts.next()?;
+    let _ver = parts.next()?;
+    if method.is_empty() || uri.is_empty() {
+        return None;
+    }
+    let method = truncate_header_str(method);
+    let uri = truncate_header_str(uri);
+    let hdrs = collect_fallback_framing_headers(head, remaining_bytes);
+    Some((hdr_end + sep_len, method, uri, hdrs, true))
+}
+
+fn parse_http_response_fallback(
+    buf: &[u8],
+    remaining_bytes: &mut usize,
+) -> Option<ParsedRespHeader> {
+    let (hdr_end, sep_len) = find_header_block_end(buf)?;
+    let head = &buf[..hdr_end];
+    let first_line_end = head.iter().position(|&b| b == b'\n').unwrap_or(head.len());
+    let first_line = head[..first_line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&head[..first_line_end]);
+    let line_str = String::from_utf8_lossy(first_line);
+    let mut parts = line_str.split_whitespace();
+    let ver = parts.next()?;
+    if !ver.starts_with("HTTP/") {
+        return None;
+    }
+    let status = parts.next().and_then(|s| s.parse::<u16>().ok());
+    let hdrs = collect_fallback_framing_headers(head, remaining_bytes);
+    Some((hdr_end + sep_len, status, hdrs, true))
+}
+
+fn parse_http_request_dynamic(buf: &[u8], remaining_bytes: &mut usize) -> Option<ParsedReqHeader> {
+    let mut cap = 64usize;
+    loop {
+        let mut headers = vec![httparse::EMPTY_HEADER; cap];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(buf) {
+            Ok(httparse::Status::Complete(n)) => {
+                let method = req.method.unwrap_or("").to_string();
+                let path = req.path.unwrap_or("").to_string();
+                let count = req
+                    .headers
+                    .iter()
+                    .take_while(|h| !h.name.is_empty())
+                    .count();
+                let hdrs = collect_headers(&req.headers[..count], remaining_bytes);
+                return Some((n, method, path, hdrs, false));
+            }
+            Err(httparse::Error::TooManyHeaders) if cap < 512 => {
+                cap = (cap * 2).min(512);
+            }
+            Err(httparse::Error::TooManyHeaders) => {
+                return parse_http_request_fallback(buf, remaining_bytes);
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn parse_http_response_dynamic(
+    buf: &[u8],
+    remaining_bytes: &mut usize,
+) -> Option<ParsedRespHeader> {
+    let mut cap = 64usize;
+    loop {
+        let mut headers = vec![httparse::EMPTY_HEADER; cap];
+        let mut resp = httparse::Response::new(&mut headers);
+        match resp.parse(buf) {
+            Ok(httparse::Status::Complete(n)) => {
+                let code = resp.code;
+                let count = resp
+                    .headers
+                    .iter()
+                    .take_while(|h| !h.name.is_empty())
+                    .count();
+                let hdrs = collect_headers(&resp.headers[..count], remaining_bytes);
+                return Some((n, code, hdrs, false));
+            }
+            Err(httparse::Error::TooManyHeaders) if cap < 512 => {
+                cap = (cap * 2).min(512);
+            }
+            Err(httparse::Error::TooManyHeaders) => {
+                return parse_http_response_fallback(buf, remaining_bytes);
+            }
+            _ => return None,
+        }
+    }
+}
+
 fn parse_http_requests(
     buf: &[u8],
     max_body: usize,
@@ -490,17 +697,15 @@ fn parse_http_requests(
         if pos >= buf.len() {
             break;
         }
-        let mut headers = [httparse::EMPTY_HEADER; 128];
-        let mut req = httparse::Request::new(&mut headers);
-        let consumed = match req.parse(&buf[pos..]) {
-            Ok(httparse::Status::Complete(n)) => n,
-            _ => break,
+        let Some((consumed, method_raw, path_raw, hdrs, headers_truncated)) =
+            parse_http_request_dynamic(&buf[pos..], header_remaining_bytes)
+        else {
+            break;
         };
-        let method = truncate_header_str(req.method.unwrap_or(""));
-        let uri = truncate_header_str(req.path.unwrap_or(""));
+        let method = truncate_header_str(&method_raw);
+        let uri = truncate_header_str(&path_raw);
         let meta_cost = method.len().saturating_add(uri.len());
         *header_remaining_bytes = header_remaining_bytes.saturating_sub(meta_cost);
-        let hdrs = collect_headers(req.headers, header_remaining_bytes);
         let body_start = pos + consumed;
         let chunked = parse_transfer_chunked(&hdrs);
         let encoding = header_value(&hdrs, "content-encoding")
@@ -549,7 +754,7 @@ fn parse_http_requests(
             status: None,
             headers: hdrs,
             body,
-            body_truncated,
+            body_truncated: body_truncated || headers_truncated,
         });
         if next_pos <= pos || next_pos >= buf.len() {
             break;
@@ -654,24 +859,26 @@ fn parse_http_responses(
         if !buf[pos..].starts_with(b"HTTP/") {
             break;
         }
-        let mut headers = [httparse::EMPTY_HEADER; 128];
-        let mut resp = httparse::Response::new(&mut headers);
-        let consumed = match resp.parse(&buf[pos..]) {
-            Ok(httparse::Status::Complete(n)) => n,
-            _ => break,
+        let Some((consumed, status, hdrs, headers_truncated)) =
+            parse_http_response_dynamic(&buf[pos..], header_remaining_bytes)
+        else {
+            break;
         };
-        let status = resp.code;
-        let hdrs = collect_headers(resp.headers, header_remaining_bytes);
         let body_start = pos + consumed;
-        let informational = matches!(status, Some(100..=199));
-        // Informational responses do not occupy a slot in `out`, so they must
-        // not consume a `head_hints` entry either.
-        let head_response = if informational {
+        let is_upgrade_101 = status == Some(101);
+        let informational = matches!(status, Some(100..=199)) && !is_upgrade_101;
+        // Informational responses (100/102/103) do not occupy a slot in `out`, so
+        // they must not consume a `head_hints` entry either. `101 Switching Protocols`
+        // is a final response for the upgrade request and terminates HTTP framing.
+        let head_response = if informational || is_upgrade_101 {
             false
         } else {
             head_hints.get(out.len()).copied().unwrap_or(false)
         };
-        let no_body = informational || head_response || matches!(status, Some(204) | Some(304));
+        let no_body = informational
+            || is_upgrade_101
+            || head_response
+            || matches!(status, Some(204) | Some(304));
         let chunked = parse_transfer_chunked(&hdrs);
         let encoding = header_value(&hdrs, "content-encoding")
             .unwrap_or("")
@@ -735,8 +942,11 @@ fn parse_http_responses(
                 status,
                 headers: hdrs,
                 body,
-                body_truncated,
+                body_truncated: body_truncated || headers_truncated,
             });
+        }
+        if is_upgrade_101 {
+            break;
         }
         if next_pos <= pos || next_pos >= buf.len() {
             break;
@@ -885,11 +1095,33 @@ fn parse_multipart(
     let mut search_from = 0usize;
     let mut current_start: Option<usize> = None;
 
-    while parts_seen < MAX_MULTIPART_PARTS
-        && let Some(rel) = find_subslice_from(body, delim, search_from)
-    {
+    while parts_seen < MAX_MULTIPART_PARTS {
+        let Some(rel) = find_subslice_from(body, delim, search_from) else {
+            break;
+        };
+        // Boundary must sit at the start of a body line, not inside arbitrary binary data.
+        if rel > 0 && body[rel - 1] != b'\n' {
+            search_from = rel + 1;
+            continue;
+        }
         let after_delim = rel + delim.len();
-        let is_closing = body.get(after_delim..after_delim + 2) == Some(b"--");
+        let suffix = &body[after_delim..];
+        let (is_closing, after_marker) = match suffix.strip_prefix(b"--") {
+            Some(rest) => (true, rest),
+            None => (false, suffix),
+        };
+        let mut suffix_pos = 0usize;
+        while suffix_pos < after_marker.len() && matches!(after_marker[suffix_pos], b' ' | b'\t') {
+            suffix_pos += 1;
+        }
+        let suffix_tail = &after_marker[suffix_pos..];
+        let suffix_valid = suffix_tail.is_empty()
+            || suffix_tail.starts_with(b"\r\n")
+            || suffix_tail.starts_with(b"\n");
+        if !suffix_valid {
+            search_from = rel + 1;
+            continue;
+        }
         if let Some(start) = current_start {
             parts_seen = parts_seen.saturating_add(1);
             let mut end = rel;
@@ -910,6 +1142,12 @@ fn parse_multipart(
             break;
         }
         let mut part_start = after_delim;
+        while body
+            .get(part_start)
+            .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            part_start += 1;
+        }
         if body.get(part_start..part_start + 2) == Some(b"\r\n") {
             part_start += 2;
         } else if body.get(part_start) == Some(&b'\n') {
@@ -922,16 +1160,22 @@ fn parse_multipart(
 }
 
 fn parse_multipart_part(part: &[u8], remaining_bytes: &mut usize) -> Option<MultipartFile> {
-    let header_end = find_subslice(part, b"\r\n\r\n")
-        .map(|p| (p, 4))
-        .or_else(|| find_subslice(part, b"\n\n").map(|p| (p, 2)))?;
+    let crlf_sep = find_subslice(part, b"\r\n\r\n").map(|p| (p, 4));
+    let lf_sep = find_subslice(part, b"\n\n").map(|p| (p, 2));
+    let header_end = match (crlf_sep, lf_sep) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
     let headers_raw = &part[..header_end.0];
     let body_slice = &part[header_end.0 + header_end.1..];
-    if body_slice.len() > *remaining_bytes {
-        return None;
-    }
-    let data = body_slice.to_vec();
-    *remaining_bytes = remaining_bytes.saturating_sub(data.len());
     let headers_text = String::from_utf8_lossy(headers_raw);
     let mut field_name = String::new();
     let mut filename = String::new();
@@ -941,25 +1185,32 @@ fn parse_multipart_part(part: &[u8], remaining_bytes: &mut usize) -> Option<Mult
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-disposition") {
                 if let Some(n) = header_param(value, "name") {
-                    field_name = n;
+                    field_name = truncate_header_str(&n);
                 }
                 if let Some(f) = header_param(value, "filename") {
-                    filename = f;
+                    filename = truncate_header_str(&f);
                 }
             } else if name.eq_ignore_ascii_case("content-type") {
-                content_type = value.trim().to_string();
+                content_type = truncate_header_str(value.trim());
             }
         }
     }
     if filename.is_empty() && field_name.is_empty() {
-        *remaining_bytes = remaining_bytes.saturating_add(data.len());
         return None;
     }
     let meta_cost = field_name
         .len()
         .saturating_add(filename.len())
         .saturating_add(content_type.len());
-    *remaining_bytes = remaining_bytes.saturating_sub(meta_cost);
+    if meta_cost > *remaining_bytes {
+        return None;
+    }
+    let after_meta = *remaining_bytes - meta_cost;
+    if body_slice.len() > after_meta {
+        return None;
+    }
+    *remaining_bytes = after_meta - body_slice.len();
+    let data = body_slice.to_vec();
     Some(MultipartFile {
         field_name,
         filename,
@@ -1111,21 +1362,85 @@ pub(crate) fn find_gif_trailer_end(data: &[u8]) -> Option<usize> {
     }
 }
 
+/// Walk JPEG markers from SOI (`FF D8`) to the primary image's EOI (`FF D9`),
+/// returning the byte offset immediately after `FF D9`. Falls back to the first
+/// `FF D9` after byte 2 when a truncated/synthetic header lacks standard segments.
+pub(crate) fn find_jpeg_eoi_end(data: &[u8]) -> Option<usize> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    let mut in_entropy = false;
+    while i + 1 < data.len() {
+        if in_entropy {
+            if data[i] == 0xFF {
+                let next = data[i + 1];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    i += 2;
+                    continue;
+                }
+                if next == 0xFF {
+                    i += 1;
+                    continue;
+                }
+                if next == 0xD9 {
+                    return Some(i + 2);
+                }
+                // Another marker terminates entropy scan.
+                in_entropy = false;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if data[i] != 0xFF {
+            // Non-standard stream: fall back to first FF D9.
+            for j in i..data.len().saturating_sub(1) {
+                if data[j] == 0xFF && data[j + 1] == 0xD9 {
+                    return Some(j + 2);
+                }
+            }
+            return None;
+        }
+        while i + 1 < data.len() && data[i + 1] == 0xFF {
+            i += 1;
+        }
+        if i + 1 >= data.len() {
+            return None;
+        }
+        let marker = data[i + 1];
+        i += 2;
+        if marker == 0xD9 {
+            return Some(i);
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if i + 2 > data.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > data.len() {
+            break;
+        }
+        i += seg_len;
+        if marker == 0xDA {
+            in_entropy = true;
+        }
+    }
+    // Fallback for synthetic/truncated JPEG headers: locate the first EOI after SOI.
+    for j in 2..data.len().saturating_sub(1) {
+        if data[j] == 0xFF && data[j + 1] == 0xD9 {
+            return Some(j + 2);
+        }
+    }
+    None
+}
+
 fn image_end_marker_offset(data: &[u8], ext: &str) -> Option<usize> {
     match ext {
         "jpg" | "jpeg" => {
-            if data.len() < 2 {
-                return None;
-            }
-            let mut pos = None;
-            let mut i = 0;
-            while i + 1 < data.len() {
-                if data[i] == 0xFF && data[i + 1] == 0xD9 {
-                    pos = Some(i + 2);
-                }
-                i += 1;
-            }
-            let end = pos?;
+            let end = find_jpeg_eoi_end(data)?;
             if tail_has_payload(&data[end..]) {
                 Some(end)
             } else {
@@ -1230,11 +1545,10 @@ fn static_spoof_reasons(method: &str, ext: &str, data: &[u8]) -> Vec<String> {
             "响应体以可执行/压缩文件魔数开头，与声明的静态资源后缀 .{ext} 矛盾"
         ));
     }
-    let lower = data.to_ascii_lowercase();
-    if find_subslice(&lower, b"<?php").is_some() {
+    if find_subslice_ascii_ci(data, b"<?php").is_some() {
         reasons.push("响应体包含 PHP 代码标记 <?php".to_string());
     }
-    if is_image_extension(ext) && find_subslice(&lower, b"<script").is_some() {
+    if is_image_extension(ext) && find_subslice_ascii_ci(data, b"<script").is_some() {
         reasons.push("图片后缀响应体包含 <script 标记".to_string());
     }
     if let Some(off) = image_end_marker_offset(data, ext) {
@@ -1279,6 +1593,10 @@ pub fn extract_http_transactions_budgeted_cancellable(
     let mut header_remaining_bytes = max_global_bytes
         .max(64 * 1024)
         .min(MAX_HTTP_HEADER_TOTAL_BYTES_PER_STREAM.saturating_mul(8));
+    let Ok(mut capture_file) = index.open_verified_capture_file() else {
+        return out;
+    };
+    let mut scratch = Vec::new();
     for stream in &index.streams {
         if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             break;
@@ -1297,15 +1615,19 @@ pub fn extract_http_transactions_budgeted_cancellable(
             || matches!(stream.dst_port, 80 | 8080 | 8000);
         let has_http_packet = !app_http
             && !http_port
-            && index
-                .packets_for_stream(stream.id)
-                .iter()
-                .any(|&idx| (index.packets[idx as usize].proto_flags & proto::HTTP) != 0);
+            && index.packets_for_stream(stream.id).iter().any(|&idx| {
+                index
+                    .packets
+                    .get(idx as usize)
+                    .is_some_and(|rec| (rec.proto_flags & proto::HTTP) != 0)
+            });
         if !(app_http || http_port || has_http_packet) {
             continue;
         }
         let follow_limit = max_body_bytes.saturating_mul(4).max(1024);
-        let Ok(payload) = index.follow_stream(stream.id, follow_limit) else {
+        let Ok(payload) =
+            index.follow_stream_from(&mut capture_file, &mut scratch, stream.id, follow_limit)
+        else {
             continue;
         };
         let mut a2b = Vec::new();
@@ -1403,7 +1725,7 @@ pub fn extract_http_transactions_budgeted_cancellable(
             }
             let req = requests.get_mut(i).and_then(Option::take);
             let resp = responses.get_mut(i).and_then(Option::take);
-            let (method, uri, req_headers, req_body, mut req_body_truncated) = match req {
+            let (method, uri, req_headers, req_body, req_body_truncated) = match req {
                 Some(r) => (
                     r.method.unwrap_or_default(),
                     r.uri.unwrap_or_default(),
@@ -1431,20 +1753,19 @@ pub fn extract_http_transactions_budgeted_cancellable(
                 .to_string();
             // If stream assembly hit follow_limit and this is the trailing response
             // without explicit Content-Length, mark it truncated (N-05 residual).
-            if payload.truncated && i + 1 == count {
-                if parse_content_length(&resp_headers).is_none()
-                    && !parse_transfer_chunked(&resp_headers)
-                    && !matches!(status, Some(204) | Some(304))
-                {
-                    resp_body_truncated = true;
-                }
-                if parse_content_length(&req_headers).is_none()
-                    && parse_transfer_chunked(&req_headers)
-                {
-                    req_body_truncated = true;
-                }
+            // Chunked request truncation is already accurately tracked by `decode_chunked_with_consumed`.
+            if payload.truncated
+                && i + 1 == count
+                && parse_content_length(&resp_headers).is_none()
+                && !parse_transfer_chunked(&resp_headers)
+                && !matches!(status, Some(101) | Some(204) | Some(304))
+            {
+                resp_body_truncated = true;
             }
-            let uploads = parse_multipart(&req_content_type, &req_body, &mut remaining_bytes);
+            // The raw request body already consumed global budget; do not charge the
+            // copied multipart upload payloads a second time against `remaining_bytes`.
+            let mut upload_budget = req_body.len().min(max_body_bytes);
+            let uploads = parse_multipart(&req_content_type, &req_body, &mut upload_budget);
             let resp_filename = response_filename(&resp_headers);
             let ext = path_extension(&path).unwrap_or_default();
             let is_static_ext = is_static_extension(&path);
@@ -1508,47 +1829,59 @@ fn starts_with_http_method(buf: &[u8]) -> bool {
 /// Aggregate HTTP transactions into `(host, path)` nodes with status counts
 /// and static-resource spoof summary.
 pub fn build_http_path_tree(txns: &[HttpTransaction]) -> Vec<HttpPathNode> {
-    let mut map: BTreeMap<(String, String), HttpPathNode> = BTreeMap::new();
+    struct PathNodeAccum {
+        node: HttpPathNode,
+        seen_streams: HashSet<u32>,
+        seen_reasons: HashSet<String>,
+    }
+    let mut map: BTreeMap<(&str, &str), PathNodeAccum> = BTreeMap::new();
     for tx in txns {
-        let key = (tx.host.clone(), tx.path.clone());
-        let node = map.entry(key).or_insert_with(|| HttpPathNode {
-            host: tx.host.clone(),
-            path: tx.path.clone(),
-            ..HttpPathNode::default()
-        });
-        node.count = node.count.saturating_add(1);
+        let acc = map
+            .entry((tx.host.as_str(), tx.path.as_str()))
+            .or_insert_with(|| PathNodeAccum {
+                node: HttpPathNode {
+                    host: tx.host.clone(),
+                    path: tx.path.clone(),
+                    ..HttpPathNode::default()
+                },
+                seen_streams: HashSet::new(),
+                seen_reasons: HashSet::new(),
+            });
+        acc.node.count = acc.node.count.saturating_add(1);
         if let Some(code) = tx.status {
-            if let Some(entry) = node.status_counts.iter_mut().find(|(c, _)| *c == code) {
+            if let Some(entry) = acc.node.status_counts.iter_mut().find(|(c, _)| *c == code) {
                 entry.1 = entry.1.saturating_add(1);
             } else {
-                node.status_counts.push((code, 1));
+                acc.node.status_counts.push((code, 1));
             }
         }
         if tx.is_static_ext || is_static_extension(&tx.path) {
-            node.is_static = true;
+            acc.node.is_static = true;
         }
         if tx.spoof_exempt {
-            node.spoof_exempt = true;
+            acc.node.spoof_exempt = true;
             if let Some(reason) = &tx.spoof_reason
-                && !node.spoof_reasons.contains(reason)
+                && acc.seen_reasons.insert(reason.clone())
             {
-                node.spoof_reasons.push(reason.clone());
+                acc.node.spoof_reasons.push(reason.clone());
             }
         }
-        if !node.stream_ids.contains(&tx.stream_id) {
-            node.stream_ids.push(tx.stream_id);
+        if acc.seen_streams.insert(tx.stream_id) {
+            acc.node.stream_ids.push(tx.stream_id);
         }
     }
-    for node in map.values_mut() {
-        node.status_counts.sort_by_key(|(code, _)| *code);
-        node.all_404 = {
-            let total: u32 = node.status_counts.iter().map(|(_, c)| *c).sum();
-            total == node.count
-                && !node.status_counts.is_empty()
-                && node.status_counts.iter().all(|(code, _)| *code == 404)
-        };
-    }
-    map.into_values().collect()
+    map.into_values()
+        .map(|mut acc| {
+            acc.node.status_counts.sort_by_key(|(code, _)| *code);
+            acc.node.all_404 = {
+                let total: u32 = acc.node.status_counts.iter().map(|(_, c)| *c).sum();
+                total == acc.node.count
+                    && !acc.node.status_counts.is_empty()
+                    && acc.node.status_counts.iter().all(|(code, _)| *code == 404)
+            };
+            acc.node
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1609,13 +1942,17 @@ mod tests {
             std::process::id(),
             n
         ));
-        let mut file = std::fs::File::create(&path).expect("create temp capture");
+        let Ok(mut file) = std::fs::File::create(&path) else {
+            panic!("create temp capture");
+        };
         let mut records = Vec::new();
         let mut offset = 0u64;
         let mut dir_b2a = vec![0u8; frames.len().div_ceil(8)];
         for (i, spec) in frames.iter().enumerate() {
             use std::io::Write as _;
-            file.write_all(&spec.bytes).expect("write frame");
+            if let Err(err) = file.write_all(&spec.bytes) {
+                panic!("write frame: {err}");
+            }
             records.push(PacketRecord {
                 file_offset: offset,
                 ts_rel_us: i as i64,
@@ -1665,6 +2002,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 512 * 1024 * 1024,
+            capture_identity: None,
         }
     }
 
@@ -1683,8 +2021,12 @@ mod tests {
             let mut encoder =
                 flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
             use std::io::Write as _;
-            encoder.write_all(&body).unwrap();
-            let gz = encoder.finish().unwrap();
+            if let Err(err) = encoder.write_all(&body) {
+                panic!("gzip write: {err}");
+            }
+            let Ok(gz) = encoder.finish() else {
+                panic!("gzip finish");
+            };
             resps.extend_from_slice(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",

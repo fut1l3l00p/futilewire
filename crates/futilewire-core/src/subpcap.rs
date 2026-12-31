@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -14,13 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::extract::try_is_inside_capture_tree;
-use crate::filter::filter_packets;
+use crate::filter::filter_packets_with_cancel;
 use crate::model::{CaptureFormat, CaptureIndex};
 
 /// Default hard cap on exported packet count to bound disk usage.
 pub const DEFAULT_MAX_SUBPCAP_PACKETS: usize = 5_000_000;
 /// Hard cap on any single packet payload length copied during export.
 pub const MAX_SUBPCAP_PACKET_BYTES: u32 = 16 * 1024 * 1024;
+/// Hard cap on PCAPNG interfaces accepted/emitted during sub-PCAPNG export.
+pub const MAX_SUBPCAP_INTERFACES: usize = 4_096;
 /// Maximum accepted 1-based frame number in `--frames` specifications.
 pub const MAX_FRAME_NUMBER: u32 = 50_000_000;
 /// Maximum number of raw comma-separated segments in a `--frames` specification.
@@ -33,6 +35,8 @@ const PCAPNG_BLOCK_IDB: u32 = 1;
 const PCAPNG_BLOCK_SPB: u32 = 3;
 const PCAPNG_BLOCK_EPB: u32 = 6;
 const PCAPNG_BLOCK_DSB: u32 = 10;
+const MAX_SUBPCAP_IDB_BODY_BYTES: usize = 1024 * 1024;
+const SEQUENTIAL_SKIP_MAX_BYTES: u64 = 64 * 1024;
 
 static SUBPCAP_TMP_SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -204,7 +208,7 @@ pub fn export_subpcap_by_filter(
     if trimmed.is_empty() {
         return export_subpcap_all(index, evidence_capture_path, out_path, max_packets, cancel);
     }
-    let selected = filter_packets(index, trimmed)?;
+    let selected = filter_packets_with_cancel(index, trimmed, cancel)?;
     export_subpcap_by_indices(
         index,
         evidence_capture_path,
@@ -228,23 +232,49 @@ pub fn export_subpcap_by_ranges(
     if ranges.is_empty() {
         return Err(CoreError::InvalidArgument("未指定任何帧范围".to_string()));
     }
-    // Normalize/merge defensively in case caller constructed slices manually.
-    let mut sorted = ranges.to_vec();
-    sorted.sort_unstable();
-    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
-    for (s, e) in sorted {
-        if s == 0 || e == 0 || s > e {
+    if ranges.len() > MAX_FRAME_RANGE_SEGMENTS {
+        return Err(CoreError::InvalidArgument(format!(
+            "帧范围段数超过上限 {MAX_FRAME_RANGE_SEGMENTS}"
+        )));
+    }
+    for &(s, e) in ranges {
+        if s == 0 || e == 0 {
+            return Err(CoreError::InvalidArgument(
+                "帧号从 1 开始，不允许为 0".to_string(),
+            ));
+        }
+        if s > e {
             return Err(CoreError::InvalidArgument(format!("无效的帧范围：{s}-{e}")));
         }
-        if let Some(last) = merged.last_mut()
-            && s <= last.1.saturating_add(1)
-        {
-            last.1 = last.1.max(e);
-            continue;
+        if e > MAX_FRAME_NUMBER {
+            return Err(CoreError::InvalidArgument(format!(
+                "帧号 {e} 超过上限 {MAX_FRAME_NUMBER}"
+            )));
         }
-        merged.push((s, e));
     }
-    let selector = SubPcapSelector::Ranges(&merged);
+    // Only copy/sort/merge defensively when the caller did not already pass
+    // sorted, non-overlapping intervals.
+    let already_normalized = ranges.windows(2).all(|w| w[0].1 < w[1].0);
+    let normalized;
+    let merged: &[(u32, u32)] = if already_normalized {
+        ranges
+    } else {
+        let mut sorted = ranges.to_vec();
+        sorted.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(sorted.len());
+        for (s, e) in sorted {
+            if let Some(last) = merged.last_mut()
+                && s <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(e);
+                continue;
+            }
+            merged.push((s, e));
+        }
+        normalized = merged;
+        &normalized
+    };
+    let selector = SubPcapSelector::Ranges(merged);
     export_subpcap_internal(
         index,
         evidence_capture_path,
@@ -265,10 +295,18 @@ pub fn export_subpcap_by_indices(
     max_packets: Option<usize>,
     cancel: Option<&AtomicBool>,
 ) -> Result<SubPcapExportReport, CoreError> {
-    let mut sorted = selected.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let selector = SubPcapSelector::Indices(&sorted);
+    let already_normalized = selected.windows(2).all(|w| w[0] < w[1]);
+    let normalized;
+    let indices: &[u32] = if already_normalized {
+        selected
+    } else {
+        let mut sorted = selected.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        normalized = sorted;
+        &normalized
+    };
+    let selector = SubPcapSelector::Indices(indices);
     export_subpcap_internal(
         index,
         evidence_capture_path,
@@ -347,7 +385,26 @@ impl Drop for TempOutputGuard {
     }
 }
 
-fn validate_new_output_path(
+fn is_inside_capture_tree(
+    evidence_capture_path: &Path,
+    extra_capture_path: Option<&Path>,
+    dir: &Path,
+) -> Result<bool, CoreError> {
+    if try_is_inside_capture_tree(evidence_capture_path, dir)? {
+        return Ok(true);
+    }
+    if let Some(extra) = extra_capture_path
+        && extra != evidence_capture_path
+        && try_is_inside_capture_tree(extra, dir)?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Strictly read-only pre-flight validation of the sub-PCAP output path.
+/// Never creates directories so a failed source open leaves no filesystem side effects.
+fn validate_new_output_path_readonly(
     evidence_capture_path: &Path,
     extra_capture_path: Option<&Path>,
     out_path: &Path,
@@ -359,28 +416,17 @@ fn validate_new_output_path(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let inside_any = |dir: &Path| -> Result<bool, CoreError> {
-        if try_is_inside_capture_tree(evidence_capture_path, dir)? {
-            return Ok(true);
-        }
-        if let Some(extra) = extra_capture_path
-            && extra != evidence_capture_path
-            && try_is_inside_capture_tree(extra, dir)?
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    };
-    if inside_any(out_dir)? {
+    if is_inside_capture_tree(evidence_capture_path, extra_capture_path, out_dir)? {
         return Err(CoreError::Malformed(
             "子抓包导出路径不能位于原抓包文件所在目录及其子目录内".to_string(),
         ));
     }
+    crate::fs_safe::validate_ancestors_real_dirs(out_path, "子抓包导出")?;
     match std::fs::symlink_metadata(out_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) {
                 return Err(CoreError::Malformed(format!(
-                    "安全拒绝：目标路径是符号链接：{}",
+                    "安全拒绝：目标路径是符号链接或重解析点：{}",
                     out_path.display()
                 )));
             }
@@ -392,28 +438,56 @@ fn validate_new_output_path(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
     }
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        match std::fs::symlink_metadata(parent) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    Ok(out_dir.to_path_buf())
+}
+
+/// Create and re-verify the output parent directory only after the source capture
+/// has been opened successfully.
+fn ensure_output_dir(
+    evidence_capture_path: &Path,
+    extra_capture_path: Option<&Path>,
+    out_path: &Path,
+    out_dir: &Path,
+) -> Result<(), CoreError> {
+    crate::fs_safe::validate_ancestors_real_dirs(out_path, "子抓包导出")?;
+    match std::fs::symlink_metadata(out_dir) {
+        Ok(meta) => {
+            if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                return Err(CoreError::Malformed(format!(
+                    "安全拒绝：导出父目录是符号链接、重解析点或非目录：{}",
+                    out_dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(out_dir)?;
+            crate::fs_safe::validate_ancestors_real_dirs(out_path, "子抓包导出")?;
+            match std::fs::symlink_metadata(out_dir) {
+                Ok(meta) => {
+                    if crate::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
+                        return Err(CoreError::Malformed(format!(
+                            "安全拒绝：导出父目录是符号链接、重解析点或非目录：{}",
+                            out_dir.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return Err(CoreError::Malformed(format!(
-                        "安全拒绝：导出父目录是符号链接或非目录：{}",
-                        parent.display()
+                        "安全拒绝：导出父目录创建后消失：{}",
+                        out_dir.display()
                     )));
                 }
+                Err(err) => return Err(err.into()),
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(parent)?;
-            }
-            Err(err) => return Err(err.into()),
         }
-        if inside_any(out_dir)? {
-            return Err(CoreError::Malformed(
-                "子抓包导出路径不能位于原抓包文件所在目录及其子目录内".to_string(),
-            ));
-        }
+        Err(err) => return Err(err.into()),
     }
-    Ok(out_dir.to_path_buf())
+    if is_inside_capture_tree(evidence_capture_path, extra_capture_path, out_dir)? {
+        return Err(CoreError::Malformed(
+            "子抓包导出路径不能位于原抓包文件所在目录及其子目录内".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn create_temp_file(out_dir: &Path) -> Result<(PathBuf, File), CoreError> {
@@ -448,29 +522,16 @@ fn create_temp_file(out_dir: &Path) -> Result<(PathBuf, File), CoreError> {
 }
 
 fn commit_temp_no_overwrite(tmp_path: &Path, out_path: &Path) -> Result<(), CoreError> {
-    match std::fs::hard_link(tmp_path, out_path) {
-        Ok(()) => {
-            let _ = std::fs::remove_file(tmp_path);
-            Ok(())
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            Err(CoreError::Malformed(format!(
+    crate::fs_safe::commit_temp_file_no_overwrite(tmp_path, out_path).map_err(|err| {
+        if err.kind() == io::ErrorKind::AlreadyExists {
+            CoreError::Malformed(format!(
                 "安全拒绝：目标文件已存在（禁止覆盖）：{}",
                 out_path.display()
-            )))
+            ))
+        } else {
+            err.into()
         }
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            if std::fs::symlink_metadata(out_path).is_ok() {
-                return Err(CoreError::Malformed(format!(
-                    "安全拒绝：目标文件已存在（禁止覆盖）：{}",
-                    out_path.display()
-                )));
-            }
-            std::fs::rename(tmp_path, out_path)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
+    })
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), CoreError> {
@@ -489,9 +550,11 @@ fn export_subpcap_internal(
     cancel: Option<&AtomicBool>,
 ) -> Result<SubPcapExportReport, CoreError> {
     check_cancelled(cancel)?;
-    let out_dir = validate_new_output_path(evidence_capture_path, Some(&index.path), out_path)?;
-    let mut src = File::open(&index.path)?;
-    let src_len = src.metadata()?.len();
+    let out_dir =
+        validate_new_output_path_readonly(evidence_capture_path, Some(&index.path), out_path)?;
+    let mut src = StreamReader::new(index.open_verified_capture_file()?)?;
+    let src_len = src.len();
+    ensure_output_dir(evidence_capture_path, Some(&index.path), out_path, &out_dir)?;
 
     let (tmp_path, tmp_file) = create_temp_file(&out_dir)?;
     let mut guard = TempOutputGuard {
@@ -536,6 +599,10 @@ fn export_subpcap_internal(
 
     commit_temp_no_overwrite(&tmp_path, out_path)?;
     guard.committed = true;
+    if let Err(err) = crate::fs_safe::set_path_readonly_no_follow_checked(out_path) {
+        let _ = std::fs::remove_file(out_path);
+        return Err(err.into());
+    }
 
     Ok(SubPcapExportReport {
         written_packets: written,
@@ -546,38 +613,147 @@ fn export_subpcap_internal(
     })
 }
 
-fn read_exact_checked(file: &mut File, buf: &mut [u8]) -> io::Result<bool> {
-    let mut pos = 0usize;
-    while pos < buf.len() {
-        match file.read(&mut buf[pos..]) {
-            Ok(0) => return Ok(false),
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+const STREAM_READER_BUF_BYTES: usize = 64 * 1024;
+
+/// Sequential buffering reader wrapper that tracks the absolute stream position
+/// and avoids per-packet `seek` calls that would discard `BufReader` buffers.
+struct StreamReader {
+    inner: BufReader<File>,
+    pos: u64,
+    len: u64,
 }
 
-fn copy_exact_streamed(
-    src: &mut File,
-    dst: &mut BufWriter<File>,
-    mut remaining: u64,
-    scratch: &mut [u8],
-) -> io::Result<bool> {
-    while remaining > 0 {
-        let want = (remaining.min(scratch.len() as u64)) as usize;
-        if !read_exact_checked(src, &mut scratch[..want])? {
-            return Ok(false);
-        }
-        dst.write_all(&scratch[..want])?;
-        remaining -= want as u64;
+impl StreamReader {
+    fn new(file: File) -> io::Result<Self> {
+        let len = file.metadata()?.len();
+        Ok(Self {
+            inner: BufReader::with_capacity(STREAM_READER_BUF_BYTES, file),
+            pos: 0,
+            len,
+        })
     }
-    Ok(true)
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn position(&self) -> u64 {
+        self.pos
+    }
+
+    fn reset_to_start(&mut self) -> io::Result<()> {
+        if self.pos != 0 {
+            self.inner.seek(SeekFrom::Start(0))?;
+            self.pos = 0;
+        }
+        Ok(())
+    }
+
+    fn skip_sequential(&mut self, mut remaining: u64) -> io::Result<()> {
+        let mut buf = [0u8; 8 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(buf.len() as u64) as usize;
+            let n = loop {
+                match self.inner.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "stream truncated while skipping",
+                        ));
+                    }
+                    Ok(n) => break n,
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            remaining -= n as u64;
+            self.pos = self.pos.saturating_add(n as u64);
+        }
+        Ok(())
+    }
+
+    /// Move to an absolute offset, preferring sequential buffered reads for
+    /// adjacent/short-span forward skips to preserve `BufReader` locality.
+    fn seek_to(&mut self, target: u64) -> io::Result<()> {
+        if target == self.pos {
+            return Ok(());
+        }
+        if target > self.pos {
+            let delta = target - self.pos;
+            if delta <= SEQUENTIAL_SKIP_MAX_BYTES {
+                return self.skip_sequential(delta);
+            }
+        }
+        self.inner.seek(SeekFrom::Start(target))?;
+        self.pos = target;
+        Ok(())
+    }
+
+    fn read_exact_checked(&mut self, buf: &mut [u8]) -> io::Result<bool> {
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            match self.inner.read(&mut buf[pos..]) {
+                Ok(0) => {
+                    self.pos = self.pos.saturating_add(pos as u64);
+                    return Ok(false);
+                }
+                Ok(n) => pos += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        self.pos = self.pos.saturating_add(pos as u64);
+        Ok(true)
+    }
+
+    fn copy_exact_to(
+        &mut self,
+        dst: &mut BufWriter<File>,
+        mut remaining: u64,
+        scratch: &mut [u8],
+    ) -> io::Result<bool> {
+        while remaining > 0 {
+            let want = (remaining.min(scratch.len() as u64)) as usize;
+            if !self.read_exact_checked(&mut scratch[..want])? {
+                return Ok(false);
+            }
+            dst.write_all(&scratch[..want])?;
+            remaining -= want as u64;
+        }
+        Ok(true)
+    }
+
+    /// Consume any unread block-body bytes (preferring sequential buffered
+    /// consumption for small spans) and validate the 4-byte trailing length.
+    fn finish_block(&mut self, block_end: u64, total_len: u64, le: bool) -> Result<(), CoreError> {
+        let trailer_pos = block_end
+            .checked_sub(4)
+            .ok_or_else(|| CoreError::Malformed("PCAPNG 块长度无效".to_string()))?;
+        if self.pos > trailer_pos {
+            return Err(CoreError::Malformed(
+                "PCAPNG 块体越界越过尾部长度".to_string(),
+            ));
+        }
+        self.seek_to(trailer_pos)
+            .map_err(|err| CoreError::Malformed(format!("PCAPNG 块体读取截断：{err}")))?;
+        let mut tr = [0u8; 4];
+        if !self
+            .read_exact_checked(&mut tr)
+            .map_err(|err| CoreError::Malformed(format!("PCAPNG 块尾部读取失败：{err}")))?
+        {
+            return Err(CoreError::Malformed("PCAPNG 块尾部长度缺失".to_string()));
+        }
+        if read_u32(&tr, 0, le) as u64 != total_len {
+            return Err(CoreError::Malformed(format!(
+                "PCAPNG 块首尾长度不匹配（期望 {total_len}）"
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn export_pcap_stream(
-    src: &mut File,
+    src: &mut StreamReader,
     src_len: u64,
     index: &CaptureIndex,
     selector: &SubPcapSelector<'_>,
@@ -585,9 +761,9 @@ fn export_pcap_stream(
     max_packets: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(u64, u64, bool), CoreError> {
-    src.seek(SeekFrom::Start(0))?;
+    src.reset_to_start()?;
     let mut global_hdr = [0u8; 24];
-    if !read_exact_checked(src, &mut global_hdr)? {
+    if !src.read_exact_checked(&mut global_hdr)? {
         return Err(CoreError::Malformed(
             "源 PCAP 全局头不足 24 字节".to_string(),
         ));
@@ -619,14 +795,16 @@ fn export_pcap_stream(
             skipped = skipped.saturating_add(1);
             continue;
         }
-        src.seek(SeekFrom::Start(rec.file_offset - 16))?;
+        src.seek_to(rec.file_offset - 16)
+            .map_err(|err| CoreError::Malformed(format!("源 PCAP 数据包偏移不可读：{err}")))?;
         let mut pkt_hdr = [0u8; 16];
-        if !read_exact_checked(src, &mut pkt_hdr)? {
-            skipped = skipped.saturating_add(1);
-            continue;
+        if !src.read_exact_checked(&mut pkt_hdr)? {
+            return Err(CoreError::Malformed(
+                "读取源 PCAP 数据包头时遇到意外截断".to_string(),
+            ));
         }
         dst.write_all(&pkt_hdr)?;
-        if !copy_exact_streamed(src, dst, rec.caplen as u64, &mut scratch)? {
+        if !src.copy_exact_to(dst, rec.caplen as u64, &mut scratch)? {
             return Err(CoreError::Malformed(
                 "读取源 PCAP 数据包时遇到意外截断".to_string(),
             ));
@@ -638,7 +816,7 @@ fn export_pcap_stream(
 }
 
 fn export_btsnoop_stream(
-    src: &mut File,
+    src: &mut StreamReader,
     src_len: u64,
     index: &CaptureIndex,
     selector: &SubPcapSelector<'_>,
@@ -646,9 +824,9 @@ fn export_btsnoop_stream(
     max_packets: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(u64, u64, bool), CoreError> {
-    src.seek(SeekFrom::Start(0))?;
+    src.reset_to_start()?;
     let mut header = [0u8; 16];
-    if !read_exact_checked(src, &mut header)? {
+    if !src.read_exact_checked(&mut header)? {
         return Err(CoreError::Malformed(
             "源 btsnoop 文件头不足 16 字节".to_string(),
         ));
@@ -685,14 +863,16 @@ fn export_btsnoop_stream(
             skipped = skipped.saturating_add(1);
             continue;
         }
-        src.seek(SeekFrom::Start(rec.file_offset - 24))?;
+        src.seek_to(rec.file_offset - 24)
+            .map_err(|err| CoreError::Malformed(format!("源 btsnoop 记录偏移不可读：{err}")))?;
         let mut rh = [0u8; 24];
-        if !read_exact_checked(src, &mut rh)? {
-            skipped = skipped.saturating_add(1);
-            continue;
+        if !src.read_exact_checked(&mut rh)? {
+            return Err(CoreError::Malformed(
+                "读取源 btsnoop 记录头时遇到意外截断".to_string(),
+            ));
         }
         dst.write_all(&rh)?;
-        if !copy_exact_streamed(src, dst, rec.caplen as u64, &mut scratch)? {
+        if !src.copy_exact_to(dst, rec.caplen as u64, &mut scratch)? {
             return Err(CoreError::Malformed(
                 "读取源 btsnoop 记录时遇到意外截断".to_string(),
             ));
@@ -738,20 +918,37 @@ fn parse_normalized_idb(body: &[u8], le: bool) -> Option<NormalizedIdb> {
     let mut tsresol = None;
     let mut tsoffset = None;
     let mut p = 8usize;
-    while p + 4 <= body.len() {
+    while p < body.len() {
+        if p + 4 > body.len() {
+            return None;
+        }
         let code = read_u16(body, p, le);
         let len = read_u16(body, p + 2, le) as usize;
         p += 4;
         if code == 0 {
+            if len != 0 {
+                return None;
+            }
             break;
         }
-        let end = p.saturating_add(len).min(body.len());
+        let end = p.checked_add(len)?;
+        if end > body.len() {
+            return None;
+        }
         let val = &body[p..end];
         match code {
-            9 if !val.is_empty() => tsresol = Some(val[0]),
-            14 if val.len() >= 8 => {
+            9 => {
+                if len != 1 {
+                    return None;
+                }
+                tsresol = Some(val[0]);
+            }
+            14 => {
+                if len != 8 {
+                    return None;
+                }
                 let mut arr = [0u8; 8];
-                arr.copy_from_slice(&val[..8]);
+                arr.copy_from_slice(val);
                 tsoffset = Some(if le {
                     i64::from_le_bytes(arr)
                 } else {
@@ -761,7 +958,10 @@ fn parse_normalized_idb(body: &[u8], le: bool) -> Option<NormalizedIdb> {
             _ => {}
         }
         let padded = (len + 3) & !3;
-        p = p.saturating_add(padded);
+        p = p.checked_add(padded)?;
+        if p > body.len() {
+            return None;
+        }
     }
     Some(NormalizedIdb {
         link_type,
@@ -822,7 +1022,7 @@ struct EpbHeader {
 fn write_pcapng_epb(
     dst: &mut BufWriter<File>,
     epb: EpbHeader,
-    src: &mut File,
+    src: &mut StreamReader,
     scratch: &mut [u8],
 ) -> Result<(), CoreError> {
     let pad_len = (4 - (epb.caplen as usize % 4)) % 4;
@@ -840,7 +1040,7 @@ fn write_pcapng_epb(
     dst.write_all(&epb.ts_low.to_le_bytes())?;
     dst.write_all(&epb.caplen.to_le_bytes())?;
     dst.write_all(&epb.origlen.to_le_bytes())?;
-    if !copy_exact_streamed(src, dst, epb.caplen as u64, scratch)? {
+    if !src.copy_exact_to(dst, epb.caplen as u64, scratch)? {
         return Err(CoreError::Malformed(
             "读取源 PCAPNG EPB 载荷时遇到意外截断".to_string(),
         ));
@@ -857,7 +1057,7 @@ fn write_pcapng_spb(
     dst: &mut BufWriter<File>,
     origlen: u32,
     caplen: u32,
-    src: &mut File,
+    src: &mut StreamReader,
     scratch: &mut [u8],
 ) -> Result<(), CoreError> {
     let pad_len = (4 - (caplen as usize % 4)) % 4;
@@ -871,7 +1071,7 @@ fn write_pcapng_spb(
     dst.write_all(&PCAPNG_BLOCK_SPB.to_le_bytes())?;
     dst.write_all(&total_len.to_le_bytes())?;
     dst.write_all(&origlen.to_le_bytes())?;
-    if !copy_exact_streamed(src, dst, caplen as u64, scratch)? {
+    if !src.copy_exact_to(dst, caplen as u64, scratch)? {
         return Err(CoreError::Malformed(
             "读取源 PCAPNG SPB 载荷时遇到意外截断".to_string(),
         ));
@@ -884,8 +1084,27 @@ fn write_pcapng_spb(
     Ok(())
 }
 
+fn ensure_emitted_idb(
+    dst: &mut BufWriter<File>,
+    idb: &NormalizedIdb,
+    emitted_idb_map: &mut HashMap<NormalizedIdb, u32>,
+) -> Result<u32, CoreError> {
+    if let Some(&id) = emitted_idb_map.get(idb) {
+        return Ok(id);
+    }
+    if emitted_idb_map.len() >= MAX_SUBPCAP_INTERFACES {
+        return Err(CoreError::Malformed(format!(
+            "子 PCAPNG 输出接口数超过上限 {MAX_SUBPCAP_INTERFACES}"
+        )));
+    }
+    let id = emitted_idb_map.len() as u32;
+    write_pcapng_idb(dst, idb)?;
+    emitted_idb_map.insert(idb.clone(), id);
+    Ok(id)
+}
+
 fn export_pcapng_stream(
-    src: &mut File,
+    src: &mut StreamReader,
     src_len: u64,
     index: &CaptureIndex,
     selector: &SubPcapSelector<'_>,
@@ -893,10 +1112,9 @@ fn export_pcapng_stream(
     max_packets: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<(u64, u64, bool), CoreError> {
-    src.seek(SeekFrom::Start(0))?;
+    src.reset_to_start()?;
     write_pcapng_shb(dst)?;
 
-    let mut pos = 0u64;
     let mut le = true;
     let mut saw_shb = false;
     let mut dsb_omitted = index.stats.pcapng_dsb_count > 0 || index.stats.dsb_count > 0;
@@ -908,19 +1126,28 @@ fn export_pcapng_stream(
     let mut skipped = 0u64;
     let mut scratch = vec![0u8; 64 * 1024];
 
-    while pos + 8 <= src_len {
+    while src.position() < src_len {
         if pkt_idx & 1023 == 0 {
             check_cancelled(cancel)?;
         }
-        src.seek(SeekFrom::Start(pos))?;
+        let block_start = src.position();
+        if src_len - block_start < 8 {
+            return Err(CoreError::Malformed(format!(
+                "PCAPNG 块头在偏移 {block_start} 处截断"
+            )));
+        }
         let mut hdr = [0u8; 8];
-        if !read_exact_checked(src, &mut hdr)? {
-            break;
+        if !src.read_exact_checked(&mut hdr)? {
+            return Err(CoreError::Malformed(format!(
+                "PCAPNG 块头在偏移 {block_start} 处截断"
+            )));
         }
         if hdr[0..4] == PCAPNG_BLOCK_SHB {
             let mut bom = [0u8; 4];
-            if !read_exact_checked(src, &mut bom)? {
-                break;
+            if !src.read_exact_checked(&mut bom)? {
+                return Err(CoreError::Malformed(
+                    "PCAPNG Section Header 字节序标记截断".to_string(),
+                ));
             }
             le = if bom == [0x4d, 0x3c, 0x2b, 0x1a] {
                 true
@@ -932,17 +1159,17 @@ fn export_pcapng_stream(
                 ));
             };
             let total_len = read_u32(&hdr, 4, le) as u64;
-            if total_len < 28 || !total_len.is_multiple_of(4) || pos + total_len > src_len {
-                break;
+            let block_end = block_start
+                .checked_add(total_len)
+                .ok_or_else(|| CoreError::Malformed("PCAPNG SHB 块长度溢出".to_string()))?;
+            if total_len < 28 || !total_len.is_multiple_of(4) || block_end > src_len {
+                return Err(CoreError::Malformed(format!(
+                    "PCAPNG SHB 块长度无效或截断：{total_len}"
+                )));
             }
-            src.seek(SeekFrom::Start(pos + total_len - 4))?;
-            let mut tr = [0u8; 4];
-            if !read_exact_checked(src, &mut tr)? || read_u32(&tr, 0, le) as u64 != total_len {
-                break;
-            }
+            src.finish_block(block_end, total_len, le)?;
             saw_shb = true;
             section_idbs.clear();
-            pos += total_len;
             continue;
         }
         if !saw_shb {
@@ -952,156 +1179,168 @@ fn export_pcapng_stream(
         }
         let block_type = read_u32(&hdr, 0, le);
         let total_len = read_u32(&hdr, 4, le) as u64;
-        if total_len < 12 || !total_len.is_multiple_of(4) || pos + total_len > src_len {
-            break;
+        let block_end = block_start
+            .checked_add(total_len)
+            .ok_or_else(|| CoreError::Malformed("PCAPNG 块长度溢出".to_string()))?;
+        if total_len < 12 || !total_len.is_multiple_of(4) || block_end > src_len {
+            return Err(CoreError::Malformed(format!(
+                "PCAPNG 块长度无效或截断：{total_len}"
+            )));
         }
         let body_len = (total_len - 12) as usize;
-        // Validate trailing block length before processing/copying.
-        src.seek(SeekFrom::Start(pos + total_len - 4))?;
-        let mut tr = [0u8; 4];
-        if !read_exact_checked(src, &mut tr)? || read_u32(&tr, 0, le) as u64 != total_len {
-            break;
-        }
 
         if block_type == PCAPNG_BLOCK_DSB {
             // Always omit decryption secret blocks from exported sub-PCAPNG.
             dsb_omitted = true;
-            pos += total_len;
+            src.finish_block(block_end, total_len, le)?;
             continue;
         }
-        if body_len > MAX_SUBPCAP_PACKET_BYTES as usize {
-            pos += total_len;
+        if block_type != PCAPNG_BLOCK_EPB && body_len > MAX_SUBPCAP_PACKET_BYTES as usize {
+            src.finish_block(block_end, total_len, le)?;
             continue;
         }
 
         match block_type {
             PCAPNG_BLOCK_IDB => {
-                if body_len <= 1024 * 1024 {
-                    src.seek(SeekFrom::Start(pos + 8))?;
-                    let mut body = vec![0u8; body_len];
-                    if read_exact_checked(src, &mut body)? {
-                        let idb = parse_normalized_idb(&body, le).unwrap_or(NormalizedIdb {
-                            link_type: 0,
-                            snaplen: 0,
-                            tsresol: None,
-                            tsoffset: None,
-                        });
-                        section_idbs.push(idb);
-                    } else {
-                        break;
-                    }
-                } else {
-                    section_idbs.push(NormalizedIdb {
-                        link_type: 0,
-                        snaplen: 0,
-                        tsresol: None,
-                        tsoffset: None,
-                    });
+                if body_len < 8 {
+                    return Err(CoreError::Malformed(format!(
+                        "PCAPNG IDB 块体长度不足：{body_len}"
+                    )));
                 }
+                if body_len > MAX_SUBPCAP_IDB_BODY_BYTES {
+                    return Err(CoreError::Malformed(format!(
+                        "PCAPNG IDB 块体过大（{body_len} 字节，上限 {MAX_SUBPCAP_IDB_BODY_BYTES} 字节）"
+                    )));
+                }
+                if section_idbs.len() >= MAX_SUBPCAP_INTERFACES {
+                    return Err(CoreError::Malformed(format!(
+                        "源 PCAPNG 接口描述块 (IDB) 数量超过上限 {MAX_SUBPCAP_INTERFACES}"
+                    )));
+                }
+                let mut body = vec![0u8; body_len];
+                if !src.read_exact_checked(&mut body)? {
+                    return Err(CoreError::Malformed("PCAPNG IDB 块体截断".to_string()));
+                }
+                let idb = parse_normalized_idb(&body, le).ok_or_else(|| {
+                    CoreError::Malformed(format!(
+                        "PCAPNG IDB 块畸形或选项越界（块体 {body_len} 字节）"
+                    ))
+                })?;
+                src.finish_block(block_end, total_len, le)?;
+                section_idbs.push(idb);
             }
             PCAPNG_BLOCK_EPB => {
-                if body_len >= 20 {
-                    src.seek(SeekFrom::Start(pos + 8))?;
-                    let mut epb_hdr = [0u8; 20];
-                    if !read_exact_checked(src, &mut epb_hdr)? {
-                        break;
-                    }
-                    let orig_iface = read_u32(&epb_hdr, 0, le) as usize;
-                    let ts_high = read_u32(&epb_hdr, 4, le);
-                    let ts_low = read_u32(&epb_hdr, 8, le);
-                    let caplen = read_u32(&epb_hdr, 12, le);
-                    let origlen = read_u32(&epb_hdr, 16, le);
-                    let valid_in_reader = caplen <= MAX_SUBPCAP_PACKET_BYTES
-                        && 20usize.saturating_add(caplen as usize) <= body_len
-                        && orig_iface < section_idbs.len();
-                    if valid_in_reader {
-                        let selected = selector.contains_0based(pkt_idx, &mut cursor);
-                        pkt_idx += 1;
-                        if selected {
-                            if written as usize >= max_packets {
-                                skipped = skipped.saturating_add(1);
-                            } else {
-                                let idb = &section_idbs[orig_iface];
-                                let new_iface_id = if let Some(&id) = emitted_idb_map.get(idb) {
-                                    id
-                                } else {
-                                    let id = emitted_idb_map.len() as u32;
-                                    write_pcapng_idb(dst, idb)?;
-                                    emitted_idb_map.insert(idb.clone(), id);
-                                    id
-                                };
-                                write_pcapng_epb(
-                                    dst,
-                                    EpbHeader {
-                                        new_iface_id,
-                                        ts_high,
-                                        ts_low,
-                                        caplen,
-                                        origlen,
-                                    },
-                                    src,
-                                    &mut scratch,
-                                )?;
-                                written = written.saturating_add(1);
-                            }
-                        }
-                    }
+                if body_len < 20 {
+                    return Err(CoreError::Malformed(format!(
+                        "PCAPNG EPB 块体长度不足：{body_len}"
+                    )));
+                }
+                let mut epb_hdr = [0u8; 20];
+                if !src.read_exact_checked(&mut epb_hdr)? {
+                    return Err(CoreError::Malformed("PCAPNG EPB 头截断".to_string()));
+                }
+                let orig_iface = read_u32(&epb_hdr, 0, le) as usize;
+                let ts_high = read_u32(&epb_hdr, 4, le);
+                let ts_low = read_u32(&epb_hdr, 8, le);
+                let caplen = read_u32(&epb_hdr, 12, le);
+                let origlen = read_u32(&epb_hdr, 16, le);
+                let valid_in_reader = caplen <= MAX_SUBPCAP_PACKET_BYTES
+                    && 20usize
+                        .checked_add(caplen as usize)
+                        .is_some_and(|need| need <= body_len)
+                    && orig_iface < section_idbs.len();
+                if !valid_in_reader {
+                    return Err(CoreError::Malformed(format!(
+                        "PCAPNG EPB 数据无效（接口 {orig_iface}，caplen {caplen}，块体 {body_len} 字节）"
+                    )));
+                }
+                let selected = selector.contains_0based(pkt_idx, &mut cursor);
+                pkt_idx += 1;
+                if !selected {
+                    src.finish_block(block_end, total_len, le)?;
+                } else if written as usize >= max_packets {
+                    skipped = skipped.saturating_add(1);
+                    src.finish_block(block_end, total_len, le)?;
+                } else {
+                    let idb = &section_idbs[orig_iface];
+                    let new_iface_id = ensure_emitted_idb(dst, idb, &mut emitted_idb_map)?;
+                    write_pcapng_epb(
+                        dst,
+                        EpbHeader {
+                            new_iface_id,
+                            ts_high,
+                            ts_low,
+                            caplen,
+                            origlen,
+                        },
+                        src,
+                        &mut scratch,
+                    )?;
+                    src.finish_block(block_end, total_len, le)?;
+                    written = written.saturating_add(1);
                 }
             }
-            PCAPNG_BLOCK_SPB if body_len >= 4 && !section_idbs.is_empty() => {
-                src.seek(SeekFrom::Start(pos + 8))?;
+            PCAPNG_BLOCK_SPB => {
+                if body_len < 4 {
+                    return Err(CoreError::Malformed(format!(
+                        "PCAPNG SPB 块体长度不足：{body_len}"
+                    )));
+                }
+                let Some(idb) = section_idbs.first().cloned() else {
+                    return Err(CoreError::Malformed(
+                        "PCAPNG SPB 出现在 IDB 之前".to_string(),
+                    ));
+                };
                 let mut orig_buf = [0u8; 4];
-                if !read_exact_checked(src, &mut orig_buf)? {
-                    break;
+                if !src.read_exact_checked(&mut orig_buf)? {
+                    return Err(CoreError::Malformed(
+                        "PCAPNG SPB 原始长度字段截断".to_string(),
+                    ));
                 }
                 let origlen = read_u32(&orig_buf, 0, le);
-                let idb = &section_idbs[0];
                 let avail = body_len - 4;
                 let mut cap = origlen as usize;
                 if idb.snaplen > 0 {
                     cap = cap.min(idb.snaplen as usize);
                 }
                 cap = cap.min(avail);
-                if cap <= MAX_SUBPCAP_PACKET_BYTES as usize {
-                    let selected = selector.contains_0based(pkt_idx, &mut cursor);
-                    pkt_idx += 1;
-                    if selected {
-                        if written as usize >= max_packets {
-                            skipped = skipped.saturating_add(1);
-                        } else {
-                            let new_iface_id = if let Some(&id) = emitted_idb_map.get(idb) {
-                                id
-                            } else {
-                                let id = emitted_idb_map.len() as u32;
-                                write_pcapng_idb(dst, idb)?;
-                                emitted_idb_map.insert(idb.clone(), id);
-                                id
-                            };
-                            if new_iface_id == 0 {
-                                write_pcapng_spb(dst, origlen, cap as u32, src, &mut scratch)?;
-                            } else {
-                                write_pcapng_epb(
-                                    dst,
-                                    EpbHeader {
-                                        new_iface_id,
-                                        ts_high: 0,
-                                        ts_low: 0,
-                                        caplen: cap as u32,
-                                        origlen,
-                                    },
-                                    src,
-                                    &mut scratch,
-                                )?;
-                            }
-                            written = written.saturating_add(1);
-                        }
+                if cap > MAX_SUBPCAP_PACKET_BYTES as usize {
+                    src.finish_block(block_end, total_len, le)?;
+                    continue;
+                }
+                let selected = selector.contains_0based(pkt_idx, &mut cursor);
+                pkt_idx += 1;
+                if !selected {
+                    src.finish_block(block_end, total_len, le)?;
+                } else if written as usize >= max_packets {
+                    skipped = skipped.saturating_add(1);
+                    src.finish_block(block_end, total_len, le)?;
+                } else {
+                    let new_iface_id = ensure_emitted_idb(dst, &idb, &mut emitted_idb_map)?;
+                    if new_iface_id == 0 {
+                        write_pcapng_spb(dst, origlen, cap as u32, src, &mut scratch)?;
+                    } else {
+                        write_pcapng_epb(
+                            dst,
+                            EpbHeader {
+                                new_iface_id,
+                                ts_high: 0,
+                                ts_low: 0,
+                                caplen: cap as u32,
+                                origlen,
+                            },
+                            src,
+                            &mut scratch,
+                        )?;
                     }
+                    src.finish_block(block_end, total_len, le)?;
+                    written = written.saturating_add(1);
                 }
             }
-            _ => {}
+            _ => {
+                src.finish_block(block_end, total_len, le)?;
+            }
         }
-
-        pos += total_len;
     }
 
     skipped = skipped.saturating_add(selector.count_out_of_bounds(pkt_idx));
@@ -1588,7 +1827,8 @@ mod tests {
         let re_all = index_capture(&out_all, &ReassemblyConfig::default(), |_| {}).unwrap();
         assert_eq!(re_all.packets.len(), 2);
 
-        // Corrupt trailing SHB length -> exporter must stop cleanly and write 0 packets.
+        // Corrupt trailing SHB length -> exporter must fail explicitly instead of
+        // silently returning success with zero packets.
         let mut bad = bytes.clone();
         bad[24..28].copy_from_slice(&99u32.to_be_bytes());
         let bad_path = src_dir.0.join("bad_shb.pcapng");
@@ -1600,10 +1840,12 @@ mod tests {
         assert_eq!(bad_rep.written_packets, 1);
         let mut bad_idx = idx;
         bad_idx.path = bad_path.clone();
+        bad_idx.capture_identity = None;
         let out_bad2 = out_dir.0.join("bad_out2.pcapng");
-        let bad_rep2 =
-            export_subpcap_by_indices(&bad_idx, &bad_path, &[0], &out_bad2, None, None).unwrap();
-        assert_eq!(bad_rep2.written_packets, 0);
+        assert!(
+            export_subpcap_by_indices(&bad_idx, &bad_path, &[0], &out_bad2, None, None).is_err()
+        );
+        assert!(!out_bad2.exists());
     }
 
     #[test]

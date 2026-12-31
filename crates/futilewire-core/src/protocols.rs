@@ -97,6 +97,10 @@ pub struct ParsedPacket {
     pub smtp_line: Option<String>,
     pub summary: String,
     pub layers: Vec<PacketLayer>,
+    /// Internal lightweight-mode marker used by the indexing hot path.
+    pub(crate) meta_only: bool,
+    /// Whether this packet carried a non-handshake TLS application-data record.
+    pub(crate) tls_application_data: bool,
 }
 
 impl ParsedPacket {
@@ -123,15 +127,28 @@ fn be32(bytes: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+fn push_hex_byte(out: &mut String, b: u8) {
+    out.push(HEX_LOWER[(b >> 4) as usize] as char);
+    out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+}
+
 fn mac_string(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
+    let mut s = String::with_capacity(bytes.len().saturating_mul(3));
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            s.push(':');
+        }
+        push_hex_byte(&mut s, *b);
+    }
+    s
 }
 
 fn push_layer(out: &mut ParsedPacket, name: &str, fields: Vec<(String, String)>) {
+    if out.meta_only {
+        return;
+    }
     out.layers.push(PacketLayer {
         name: name.to_string(),
         fields,
@@ -180,7 +197,21 @@ pub fn normalize_btsnoop_record<'a>(
 
 /// Parse one captured packet using the specified link-layer type.
 pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
-    let mut out = ParsedPacket::default();
+    parse_packet_inner(bytes, link_type, false)
+}
+
+/// Lightweight parse variant for the indexing hot path: extracts protocol flags,
+/// endpoints, transport metadata and application hints while skipping
+/// `PacketLayer` / display-field construction.
+pub fn parse_packet_meta(bytes: &[u8], link_type: u16) -> ParsedPacket {
+    parse_packet_inner(bytes, link_type, true)
+}
+
+fn parse_packet_inner(bytes: &[u8], link_type: u16, meta_only: bool) -> ParsedPacket {
+    let mut out = ParsedPacket {
+        meta_only,
+        ..ParsedPacket::default()
+    };
     match link_type {
         1 => parse_ethernet(&mut out, bytes),
         0 => parse_loopback(&mut out, bytes),
@@ -208,17 +239,21 @@ pub fn parse_packet(bytes: &[u8], link_type: u16) -> ParsedPacket {
         }
         linktype::BLUETOOTH_LE_LL => {
             out.proto_flags |= proto::BLUETOOTH;
-            let mut fields = Vec::new();
-            field(&mut fields, "link_type", link_type);
-            field(&mut fields, "length", bytes.len());
-            push_layer(&mut out, "Bluetooth BLE LL", fields);
+            if !out.meta_only {
+                let mut fields = Vec::new();
+                field(&mut fields, "link_type", link_type);
+                field(&mut fields, "length", bytes.len());
+                push_layer(&mut out, "Bluetooth BLE LL", fields);
+            }
             out.summary = format!("Bluetooth BLE LL ({} bytes)", bytes.len());
         }
         189 | 220 | 249 => {
-            let mut fields = Vec::new();
-            field(&mut fields, "link_type", link_type);
-            field(&mut fields, "length", bytes.len());
-            push_layer(&mut out, "USB", fields);
+            if !out.meta_only {
+                let mut fields = Vec::new();
+                field(&mut fields, "link_type", link_type);
+                field(&mut fields, "length", bytes.len());
+                push_layer(&mut out, "USB", fields);
+            }
             out.summary = format!("USB capture ({} bytes, linktype {link_type})", bytes.len());
         }
         _ => {
@@ -238,29 +273,36 @@ fn parse_ethernet(out: &mut ParsedPacket, bytes: &[u8]) {
         out.summary = "Truncated Ethernet header".to_string();
         return;
     }
-    let dst = mac_string(&bytes[0..6]);
-    let src = mac_string(&bytes[6..12]);
-    let mut fields = Vec::new();
-    field(&mut fields, "eth.dst", &dst);
-    field(&mut fields, "eth.src", &src);
+    let collect = !out.meta_only;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if collect {
+        let dst = mac_string(&bytes[0..6]);
+        let src = mac_string(&bytes[6..12]);
+        field(&mut fields, "eth.dst", &dst);
+        field(&mut fields, "eth.src", &src);
+    }
     let mut ethertype = be16(bytes, 12).unwrap_or(0);
     let mut offset = 14usize;
     for _ in 0..3 {
         if matches!(ethertype, 0x8100 | 0x88a8 | 0x9100) && bytes.len() >= offset + 4 {
             let tci = be16(bytes, offset).unwrap_or(0);
             let inner = be16(bytes, offset + 2).unwrap_or(0);
-            let mut vf = Vec::new();
-            field(&mut vf, "vlan.id", tci & 0x0fff);
-            field(&mut vf, "vlan.tci", format!("0x{tci:04x}"));
-            push_layer(out, "802.1Q VLAN", vf);
+            if collect {
+                let mut vf = Vec::new();
+                field(&mut vf, "vlan.id", tci & 0x0fff);
+                field(&mut vf, "vlan.tci", format!("0x{tci:04x}"));
+                push_layer(out, "802.1Q VLAN", vf);
+            }
             ethertype = inner;
             offset += 4;
         } else {
             break;
         }
     }
-    field(&mut fields, "eth.type", format!("0x{ethertype:04x}"));
-    push_layer(out, "Ethernet II", fields);
+    if collect {
+        field(&mut fields, "eth.type", format!("0x{ethertype:04x}"));
+        push_layer(out, "Ethernet II", fields);
+    }
 
     if bytes.len() < offset {
         out.proto_flags |= proto::TRUNCATED;
@@ -294,9 +336,11 @@ fn parse_loopback(out: &mut ParsedPacket, bytes: &[u8]) {
         be
     };
     let is_v6 = matches!(family, 10 | 24 | 28 | 30);
-    let mut fields = Vec::new();
-    field(&mut fields, "loopback.family", family);
-    push_layer(out, "BSD Loopback", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "loopback.family", family);
+        push_layer(out, "BSD Loopback", fields);
+    }
     if is_v6 {
         parse_ipv6(out, &bytes[4..], 4);
     } else if family == 2 {
@@ -313,12 +357,14 @@ fn parse_linux_sll(out: &mut ParsedPacket, bytes: &[u8]) {
         return;
     }
     let protocol = be16(bytes, 14).unwrap_or(0);
-    let mut fields = Vec::new();
-    field(&mut fields, "sll.pkttype", be16(bytes, 0).unwrap_or(0));
-    field(&mut fields, "sll.hatype", be16(bytes, 2).unwrap_or(0));
-    field(&mut fields, "sll.halen", be16(bytes, 4).unwrap_or(0));
-    field(&mut fields, "sll.protocol", format!("0x{protocol:04x}"));
-    push_layer(out, "Linux cooked SLL", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "sll.pkttype", be16(bytes, 0).unwrap_or(0));
+        field(&mut fields, "sll.hatype", be16(bytes, 2).unwrap_or(0));
+        field(&mut fields, "sll.halen", be16(bytes, 4).unwrap_or(0));
+        field(&mut fields, "sll.protocol", format!("0x{protocol:04x}"));
+        push_layer(out, "Linux cooked SLL", fields);
+    }
     if matches!(protocol, 0x000c | 0x000d) {
         parse_can_socketcan(out, &bytes[16..]);
         return;
@@ -333,13 +379,15 @@ fn parse_linux_sll2(out: &mut ParsedPacket, bytes: &[u8]) {
         return;
     }
     let protocol = be16(bytes, 0).unwrap_or(0);
-    let mut fields = Vec::new();
-    field(&mut fields, "sll2.protocol", format!("0x{protocol:04x}"));
-    field(&mut fields, "sll2.ifindex", be32(bytes, 4).unwrap_or(0));
-    field(&mut fields, "sll2.hatype", be16(bytes, 8).unwrap_or(0));
-    field(&mut fields, "sll2.pkttype", bytes[10]);
-    field(&mut fields, "sll2.halen", bytes[11]);
-    push_layer(out, "Linux cooked SLL2", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "sll2.protocol", format!("0x{protocol:04x}"));
+        field(&mut fields, "sll2.ifindex", be32(bytes, 4).unwrap_or(0));
+        field(&mut fields, "sll2.hatype", be16(bytes, 8).unwrap_or(0));
+        field(&mut fields, "sll2.pkttype", bytes[10]);
+        field(&mut fields, "sll2.halen", bytes[11]);
+        push_layer(out, "Linux cooked SLL2", fields);
+    }
     if matches!(protocol, 0x000c | 0x000d) {
         parse_can_socketcan(out, &bytes[20..]);
         return;
@@ -353,7 +401,7 @@ fn can_data_hex(data: &[u8]) -> String {
         if i > 0 {
             s.push(' ');
         }
-        s.push_str(&format!("{b:02x}"));
+        push_hex_byte(&mut s, *b);
     }
     s
 }
@@ -364,20 +412,22 @@ fn parse_can_socketcan(out: &mut ParsedPacket, bytes: &[u8]) {
         out.summary = "Truncated SocketCAN frame".to_string();
         return;
     };
-    let mut fields = Vec::new();
-    field(&mut fields, "can.id", format!("0x{:X}", info.can_id));
-    field(&mut fields, "can.extended", info.is_extended);
-    field(&mut fields, "can.rtr", info.is_rtr);
-    field(&mut fields, "can.err", info.is_err);
-    field(&mut fields, "can.fd", info.is_fd);
-    if info.is_fd {
-        field(&mut fields, "can.fd_brs", info.fd_brs);
-        field(&mut fields, "can.fd_esi", info.fd_esi);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "can.id", format!("0x{:X}", info.can_id));
+        field(&mut fields, "can.extended", info.is_extended);
+        field(&mut fields, "can.rtr", info.is_rtr);
+        field(&mut fields, "can.err", info.is_err);
+        field(&mut fields, "can.fd", info.is_fd);
+        if info.is_fd {
+            field(&mut fields, "can.fd_brs", info.fd_brs);
+            field(&mut fields, "can.fd_esi", info.fd_esi);
+        }
+        field(&mut fields, "can.len", info.dlc);
+        field(&mut fields, "can.data", can_data_hex(&info.data));
+        let layer_name = if info.is_fd { "CAN-FD" } else { "SocketCAN" };
+        push_layer(out, layer_name, fields);
     }
-    field(&mut fields, "can.len", info.dlc);
-    field(&mut fields, "can.data", can_data_hex(&info.data));
-    let layer_name = if info.is_fd { "CAN-FD" } else { "SocketCAN" };
-    push_layer(out, layer_name, fields);
 
     let mut summary = if info.is_fd {
         format!("CAN-FD 0x{:X}", info.can_id)
@@ -395,7 +445,8 @@ fn parse_can_socketcan(out: &mut ParsedPacket, bytes: &[u8]) {
     }
     summary.push_str(&format!(" [{}]", info.data.len()));
     for b in &info.data {
-        summary.push_str(&format!(" {b:02x}"));
+        summary.push(' ');
+        push_hex_byte(&mut summary, *b);
     }
     out.summary = summary;
     out.can = Some(info);
@@ -417,9 +468,11 @@ fn parse_raw_ip_at(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
 }
 
 fn parse_bluetooth_monitor(out: &mut ParsedPacket, bytes: &[u8]) {
-    let mut fields = Vec::new();
-    field(&mut fields, "link_type", linktype::BLUETOOTH_LINUX_MONITOR);
-    field(&mut fields, "length", bytes.len());
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if !out.meta_only {
+        field(&mut fields, "link_type", linktype::BLUETOOTH_LINUX_MONITOR);
+        field(&mut fields, "length", bytes.len());
+    }
     if bytes.len() < 4 {
         out.proto_flags |= proto::TRUNCATED;
         push_layer(out, "Bluetooth Linux Monitor", fields);
@@ -428,8 +481,10 @@ fn parse_bluetooth_monitor(out: &mut ParsedPacket, bytes: &[u8]) {
     }
     let adapter_id = u16::from_be_bytes([bytes[0], bytes[1]]);
     let opcode = u16::from_be_bytes([bytes[2], bytes[3]]);
-    field(&mut fields, "btmon.adapter_id", adapter_id);
-    field(&mut fields, "btmon.opcode", format!("0x{opcode:04x}"));
+    if !out.meta_only {
+        field(&mut fields, "btmon.adapter_id", adapter_id);
+        field(&mut fields, "btmon.opcode", format!("0x{opcode:04x}"));
+    }
     push_layer(out, "Bluetooth Linux Monitor", fields);
     let body = &bytes[4..];
     match opcode {
@@ -447,9 +502,11 @@ fn parse_bluetooth_monitor(out: &mut ParsedPacket, bytes: &[u8]) {
 }
 
 fn parse_bluetooth_hci(out: &mut ParsedPacket, bytes: &[u8], link_type: u16) {
-    let mut fields = Vec::new();
-    field(&mut fields, "link_type", link_type);
-    field(&mut fields, "length", bytes.len());
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if !out.meta_only {
+        field(&mut fields, "link_type", link_type);
+        field(&mut fields, "length", bytes.len());
+    }
     let payload = if link_type == linktype::BLUETOOTH_HCI_H4_WITH_PHDR {
         if bytes.len() < 4 {
             out.proto_flags |= proto::TRUNCATED;
@@ -458,7 +515,9 @@ fn parse_bluetooth_hci(out: &mut ParsedPacket, bytes: &[u8], link_type: u16) {
             return;
         }
         let dir = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        field(&mut fields, "hci.direction", format!("0x{dir:08x}"));
+        if !out.meta_only {
+            field(&mut fields, "hci.direction", format!("0x{dir:08x}"));
+        }
         &bytes[4..]
     } else {
         bytes
@@ -468,23 +527,30 @@ fn parse_bluetooth_hci(out: &mut ParsedPacket, bytes: &[u8], link_type: u16) {
         out.summary = "Bluetooth HCI (0 bytes)".to_string();
         return;
     };
-    let ptype_name = match ptype {
-        0x01 => "Command",
-        0x02 => "ACL",
-        0x03 => "SCO",
-        0x04 => "Event",
-        _ => "Unknown",
-    };
-    field(&mut fields, "hci.packet_type", format!("0x{ptype:02x}"));
-    field(&mut fields, "hci.packet_type.name", ptype_name);
+    if !out.meta_only {
+        let ptype_name = match ptype {
+            0x01 => "Command",
+            0x02 => "ACL",
+            0x03 => "SCO",
+            0x04 => "Event",
+            _ => "Unknown",
+        };
+        field(&mut fields, "hci.packet_type", format!("0x{ptype:02x}"));
+        field(&mut fields, "hci.packet_type.name", ptype_name);
+    }
     push_layer(out, "Bluetooth HCI", fields);
     match ptype {
         0x01 => {
             if payload.len() >= 4 {
                 let opcode = u16::from_le_bytes([payload[1], payload[2]]);
+                let plen = payload[3] as usize;
+                if 4usize.saturating_add(plen) > payload.len() {
+                    out.proto_flags |= proto::TRUNCATED;
+                }
                 out.summary = format!("HCI Command opcode 0x{opcode:04x}");
             } else {
-                out.summary = "HCI Command".to_string();
+                out.proto_flags |= proto::TRUNCATED;
+                out.summary = "HCI Command (truncated)".to_string();
             }
         }
         0x02 => parse_bluetooth_acl(out, payload),
@@ -503,11 +569,15 @@ fn parse_bluetooth_hci(out: &mut ParsedPacket, bytes: &[u8], link_type: u16) {
 
 fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
     if payload.len() < 3 {
+        out.proto_flags |= proto::TRUNCATED;
         out.summary = "HCI Event (truncated)".to_string();
         return;
     }
     let event = payload[1];
     let plen = payload[2] as usize;
+    if 3usize.saturating_add(plen) > payload.len() {
+        out.proto_flags |= proto::TRUNCATED;
+    }
     let end = 3usize.saturating_add(plen).min(payload.len());
     let params = &payload[3..end];
     if event != 0x3e {
@@ -515,6 +585,7 @@ fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
         return;
     }
     let Some(&sub) = params.first() else {
+        out.proto_flags |= proto::TRUNCATED;
         out.summary = "HCI LE Meta Event (truncated)".to_string();
         return;
     };
@@ -529,6 +600,9 @@ fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
                     let addr = mac_string_reversed(&report[2..8]);
                     let data_len = report[8] as usize;
                     let data_start = 9usize;
+                    if data_start.saturating_add(data_len) > report.len() {
+                        out.proto_flags |= proto::TRUNCATED;
+                    }
                     let data_end = data_start.saturating_add(data_len).min(report.len());
                     let data = &report[data_start..data_end];
                     let name = parse_ad_name(data);
@@ -567,6 +641,9 @@ fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
                 let report = &sp[1..];
                 let addr = mac_string_reversed(&report[3..9]);
                 let data_len = report[23] as usize;
+                if 24usize.saturating_add(data_len) > report.len() {
+                    out.proto_flags |= proto::TRUNCATED;
+                }
                 let data_end = (24 + data_len).min(report.len());
                 let data = &report[24..data_end];
                 let name = parse_ad_name(data);
@@ -586,6 +663,7 @@ fn parse_bluetooth_event(out: &mut ParsedPacket, payload: &[u8]) {
 
 fn parse_bluetooth_acl(out: &mut ParsedPacket, payload: &[u8]) {
     if payload.len() < 5 {
+        out.proto_flags |= proto::TRUNCATED;
         out.summary = "HCI ACL (truncated)".to_string();
         return;
     }
@@ -593,12 +671,18 @@ fn parse_bluetooth_acl(out: &mut ParsedPacket, payload: &[u8]) {
     let conn = hdr & 0x0fff;
     let pb = (hdr >> 12) & 0x03;
     let dlen = u16::from_le_bytes([payload[3], payload[4]]) as usize;
+    if 5usize.saturating_add(dlen) > payload.len() {
+        out.proto_flags |= proto::TRUNCATED;
+    }
     let end = 5usize.saturating_add(dlen).min(payload.len());
     let data = &payload[5..end];
     let mut summary = format!("HCI ACL conn=0x{conn:04x} pb={pb} len={dlen}");
     if data.len() >= 4 {
         let l2len = u16::from_le_bytes([data[0], data[1]]) as usize;
         let cid = u16::from_le_bytes([data[2], data[3]]);
+        if 4usize.saturating_add(l2len) > data.len() {
+            out.proto_flags |= proto::TRUNCATED;
+        }
         let l2_end = 4usize.saturating_add(l2len).min(data.len());
         let l2 = &data[4..l2_end];
         summary.push_str(&format!(" L2CAP cid=0x{cid:04x} len={l2len}"));
@@ -757,19 +841,22 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
     let from_ds = flags & 0x02 != 0;
     let protected = flags & 0x40 != 0;
 
-    let mut fields = Vec::new();
-    field(&mut fields, "wlan.fc_type", frame_type);
-    field(&mut fields, "wlan.fc_subtype", subtype);
-    field(&mut fields, "wlan.flags", format!("0x{flags:02x}"));
-    if let Some(m) = meta {
-        if let Some(rssi) = m.rssi_dbm {
-            field(&mut fields, "radiotap.rssi_dbm", rssi);
-        }
-        if let Some(freq) = m.freq_mhz {
-            field(&mut fields, "radiotap.freq_mhz", freq);
-        }
-        if let Some(ch) = m.channel {
-            field(&mut fields, "radiotap.channel", ch);
+    let collect = !out.meta_only;
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if collect {
+        field(&mut fields, "wlan.fc_type", frame_type);
+        field(&mut fields, "wlan.fc_subtype", subtype);
+        field(&mut fields, "wlan.flags", format!("0x{flags:02x}"));
+        if let Some(m) = meta {
+            if let Some(rssi) = m.rssi_dbm {
+                field(&mut fields, "radiotap.rssi_dbm", rssi);
+            }
+            if let Some(freq) = m.freq_mhz {
+                field(&mut fields, "radiotap.freq_mhz", freq);
+            }
+            if let Some(ch) = m.channel {
+                field(&mut fields, "radiotap.channel", ch);
+            }
         }
     }
 
@@ -778,9 +865,11 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
             let addr1 = mac_string(&frame[4..10]);
             let addr2 = mac_string(&frame[10..16]);
             let addr3 = mac_string(&frame[16..22]);
-            field(&mut fields, "wlan.da", &addr1);
-            field(&mut fields, "wlan.sa", &addr2);
-            field(&mut fields, "wlan.bssid", &addr3);
+            if collect {
+                field(&mut fields, "wlan.da", &addr1);
+                field(&mut fields, "wlan.sa", &addr2);
+                field(&mut fields, "wlan.bssid", &addr3);
+            }
             push_layer(out, "IEEE 802.11", fields);
             let body = &frame[24..];
             let display_ssid =
@@ -856,7 +945,7 @@ fn parse_ieee80211(out: &mut ParsedPacket, bytes: &[u8], radiotap: bool) {
         out.summary = format!("802.11 control subtype={subtype}");
         return;
     }
-    if frame.len() >= 24 {
+    if frame.len() >= 24 && collect {
         let addr1 = mac_string(&frame[4..10]);
         let addr2 = mac_string(&frame[10..16]);
         let addr3 = mac_string(&frame[16..22]);
@@ -926,24 +1015,28 @@ fn parse_arp(out: &mut ParsedPacket, bytes: &[u8], _base: usize) {
     let hlen = bytes[4] as usize;
     let plen = bytes[5] as usize;
     let op = be16(bytes, 6).unwrap_or(0);
-    let mut fields = Vec::new();
-    field(&mut fields, "arp.hardware_type", htype);
-    field(&mut fields, "arp.protocol_type", format!("0x{ptype:04x}"));
-    field(&mut fields, "arp.opcode", op);
+    let mut fields: Vec<(String, String)> = Vec::new();
+    if !out.meta_only {
+        field(&mut fields, "arp.hardware_type", htype);
+        field(&mut fields, "arp.protocol_type", format!("0x{ptype:04x}"));
+        field(&mut fields, "arp.opcode", op);
+    }
     let mut summary_op = match op {
         1 => "request".to_string(),
         2 => "reply".to_string(),
         other => format!("op {other}"),
     };
     if ptype == 0x0800 && hlen == 6 && plen == 4 && bytes.len() >= 8 + 2 * (hlen + plen) {
-        let sha = mac_string(&bytes[8..14]);
         let spa = Ipv4Addr::new(bytes[14], bytes[15], bytes[16], bytes[17]);
-        let tha = mac_string(&bytes[18..24]);
         let tpa = Ipv4Addr::new(bytes[24], bytes[25], bytes[26], bytes[27]);
-        field(&mut fields, "arp.src.hw_mac", &sha);
-        field(&mut fields, "arp.src.proto_ipv4", spa);
-        field(&mut fields, "arp.dst.hw_mac", &tha);
-        field(&mut fields, "arp.dst.proto_ipv4", tpa);
+        if !out.meta_only {
+            let sha = mac_string(&bytes[8..14]);
+            let tha = mac_string(&bytes[18..24]);
+            field(&mut fields, "arp.src.hw_mac", &sha);
+            field(&mut fields, "arp.src.proto_ipv4", spa);
+            field(&mut fields, "arp.dst.hw_mac", &tha);
+            field(&mut fields, "arp.dst.proto_ipv4", tpa);
+        }
         summary_op = format!("{summary_op} {spa} -> {tpa}");
     }
     push_layer(out, "ARP", fields);
@@ -989,22 +1082,24 @@ fn parse_ipv4(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
         out.proto_flags |= proto::TRUNCATED;
     }
 
-    let mut fields = Vec::new();
-    field(&mut fields, "ip.version", 4);
-    field(&mut fields, "ip.hdr_len", ihl);
-    field(&mut fields, "ip.len", total_len);
-    field(&mut fields, "ip.id", format!("0x{id:04x}"));
-    field(&mut fields, "ip.flags", format!("0x{:x}", flags_frag >> 13));
-    field(
-        &mut fields,
-        "ip.frag_offset",
-        (flags_frag & 0x1fff) as usize * 8,
-    );
-    field(&mut fields, "ip.ttl", ttl);
-    field(&mut fields, "ip.proto", protocol);
-    field(&mut fields, "ip.src", src);
-    field(&mut fields, "ip.dst", dst);
-    push_layer(out, "IPv4", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "ip.version", 4);
+        field(&mut fields, "ip.hdr_len", ihl);
+        field(&mut fields, "ip.len", total_len);
+        field(&mut fields, "ip.id", format!("0x{id:04x}"));
+        field(&mut fields, "ip.flags", format!("0x{:x}", flags_frag >> 13));
+        field(
+            &mut fields,
+            "ip.frag_offset",
+            (flags_frag & 0x1fff) as usize * 8,
+        );
+        field(&mut fields, "ip.ttl", ttl);
+        field(&mut fields, "ip.proto", protocol);
+        field(&mut fields, "ip.src", src);
+        field(&mut fields, "ip.dst", dst);
+        push_layer(out, "IPv4", fields);
+    }
 
     let more_fragments = flags_frag & 0x2000 != 0;
     let frag_offset = (flags_frag & 0x1fff) as usize * 8;
@@ -1065,14 +1160,16 @@ fn parse_ipv6(out: &mut ParsedPacket, bytes: &[u8], base: usize) {
         out.proto_flags |= proto::TRUNCATED;
     }
 
-    let mut fields = Vec::new();
-    field(&mut fields, "ipv6.version", 6);
-    field(&mut fields, "ipv6.plen", payload_len);
-    field(&mut fields, "ipv6.nxt", next_header);
-    field(&mut fields, "ipv6.hlim", hop_limit);
-    field(&mut fields, "ipv6.src", src);
-    field(&mut fields, "ipv6.dst", dst);
-    push_layer(out, "IPv6", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "ipv6.version", 6);
+        field(&mut fields, "ipv6.plen", payload_len);
+        field(&mut fields, "ipv6.nxt", next_header);
+        field(&mut fields, "ipv6.hlim", hop_limit);
+        field(&mut fields, "ipv6.src", src);
+        field(&mut fields, "ipv6.dst", dst);
+        push_layer(out, "IPv6", fields);
+    }
 
     let mut off = 40usize;
     for _ in 0..8 {
@@ -1180,22 +1277,23 @@ fn parse_tcp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, ip_ver
         0
     };
 
-    let mut fields = Vec::new();
-    field(&mut fields, "tcp.srcport", src_port);
-    field(&mut fields, "tcp.dstport", dst_port);
-    field(&mut fields, "tcp.seq", seq);
-    field(&mut fields, "tcp.ack", ack);
-    field(&mut fields, "tcp.hdr_len", doff);
-    field(&mut fields, "tcp.flags", format!("0x{flags:02x}"));
-    field(&mut fields, "tcp.flags.str", tcp_flags_label(flags));
-    field(&mut fields, "tcp.window_size_value", window);
-    field(&mut fields, "tcp.len", payload_len);
-    push_layer(out, "TCP", fields);
+    let flags_label = tcp_flags_label(flags);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "tcp.srcport", src_port);
+        field(&mut fields, "tcp.dstport", dst_port);
+        field(&mut fields, "tcp.seq", seq);
+        field(&mut fields, "tcp.ack", ack);
+        field(&mut fields, "tcp.hdr_len", doff);
+        field(&mut fields, "tcp.flags", format!("0x{flags:02x}"));
+        field(&mut fields, "tcp.flags.str", &flags_label);
+        field(&mut fields, "tcp.window_size_value", window);
+        field(&mut fields, "tcp.len", payload_len);
+        push_layer(out, "TCP", fields);
+    }
 
-    out.summary = format!(
-        "TCP {src_port} -> {dst_port} [{}] Seq={seq} Len={payload_len}",
-        tcp_flags_label(flags)
-    );
+    out.summary =
+        format!("TCP {src_port} -> {dst_port} [{flags_label}] Seq={seq} Len={payload_len}");
 
     if payload_len > 0 {
         let l4 = &payload[doff..];
@@ -1235,12 +1333,14 @@ fn parse_udp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, ip_ver
     out.l4_payload_offset = payload_base + 8;
     out.l4_payload_len = payload_len;
 
-    let mut fields = Vec::new();
-    field(&mut fields, "udp.srcport", src_port);
-    field(&mut fields, "udp.dstport", dst_port);
-    field(&mut fields, "udp.length", udp_len);
-    field(&mut fields, "udp.payload_len", payload_len);
-    push_layer(out, "UDP", fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "udp.srcport", src_port);
+        field(&mut fields, "udp.dstport", dst_port);
+        field(&mut fields, "udp.length", udp_len);
+        field(&mut fields, "udp.payload_len", payload_len);
+        push_layer(out, "UDP", fields);
+    }
 
     out.summary = format!("UDP {src_port} -> {dst_port} Len={payload_len}");
     if !malformed_len && payload_len > 0 {
@@ -1261,11 +1361,13 @@ fn parse_icmp(out: &mut ParsedPacket, payload: &[u8], payload_base: usize, v6: b
     let checksum = be16(payload, 2).unwrap_or(0);
     out.l4_payload_offset = payload_base + 4;
     out.l4_payload_len = payload.len() - 4;
-    let mut fields = Vec::new();
-    field(&mut fields, "icmp.type", icmp_type);
-    field(&mut fields, "icmp.code", code);
-    field(&mut fields, "icmp.checksum", format!("0x{checksum:04x}"));
-    push_layer(out, if v6 { "ICMPv6" } else { "ICMP" }, fields);
+    if !out.meta_only {
+        let mut fields = Vec::new();
+        field(&mut fields, "icmp.type", icmp_type);
+        field(&mut fields, "icmp.code", code);
+        field(&mut fields, "icmp.checksum", format!("0x{checksum:04x}"));
+        push_layer(out, if v6 { "ICMPv6" } else { "ICMP" }, fields);
+    }
     out.summary = match (v6, icmp_type) {
         (false, 8) => "ICMP echo (ping) request".to_string(),
         (false, 0) => "ICMP echo (ping) reply".to_string(),
@@ -1661,10 +1763,12 @@ fn detect_application(
                 suffix.push_str(&format!(" (rcode={rcode})"));
             }
             let parsed = parse_dns_qname(msg);
-            let mut fields = Vec::new();
+            let mut fields: Vec<(String, String)> = Vec::new();
             if let Some((qname, qtype)) = parsed {
-                field(&mut fields, "dns.qry.name", &qname);
-                field(&mut fields, "dns.qry.type", qtype);
+                if !out.meta_only {
+                    field(&mut fields, "dns.qry.name", &qname);
+                    field(&mut fields, "dns.qry.type", qtype);
+                }
                 out.dns_qname = Some(qname.clone());
                 let kind = if is_response { "response" } else { "query" };
                 out.summary = format!("DNS {kind} {qname} type {qtype}{suffix}");
@@ -1681,24 +1785,26 @@ fn detect_application(
     if is_tcp {
         if let Some(http) = parse_http(payload) {
             out.proto_flags |= proto::HTTP;
-            let mut fields = Vec::new();
+            let mut fields: Vec<(String, String)> = Vec::new();
             out.http_method = http.method.clone();
             out.http_uri = http.uri.clone();
             out.http_host = http.host.clone();
             out.http_status = http.status;
             if http.is_request {
-                field(
-                    &mut fields,
-                    "http.request.method",
-                    http.method.clone().unwrap_or_default(),
-                );
-                field(
-                    &mut fields,
-                    "http.request.uri",
-                    http.uri.clone().unwrap_or_default(),
-                );
-                if let Some(host) = &http.host {
-                    field(&mut fields, "http.host", host);
+                if !out.meta_only {
+                    field(
+                        &mut fields,
+                        "http.request.method",
+                        http.method.clone().unwrap_or_default(),
+                    );
+                    field(
+                        &mut fields,
+                        "http.request.uri",
+                        http.uri.clone().unwrap_or_default(),
+                    );
+                    if let Some(host) = &http.host {
+                        field(&mut fields, "http.host", host);
+                    }
                 }
                 out.summary = format!(
                     "HTTP {} {}",
@@ -1708,9 +1814,11 @@ fn detect_application(
             } else {
                 let code = http.status.unwrap_or(0);
                 let reason = http.reason.clone().unwrap_or_default();
-                field(&mut fields, "http.response.code", code);
-                if let Some(host) = &http.host {
-                    field(&mut fields, "http.host", host);
+                if !out.meta_only {
+                    field(&mut fields, "http.response.code", code);
+                    if let Some(host) = &http.host {
+                        field(&mut fields, "http.host", host);
+                    }
                 }
                 out.summary = if reason.is_empty() {
                     format!("HTTP {code}")
@@ -1728,8 +1836,18 @@ fn detect_application(
             tls_port && payload.first().is_some_and(|b| matches!(b, 0x14..=0x18));
         if looks_like_tls(payload) || looks_like_other_tls_record {
             out.proto_flags |= proto::TLS;
-            let (ch_opt, sh_opt) = crate::tls::parse_tls_handshake_info(payload);
-            let mut fields = Vec::new();
+            let record_type = payload.first().copied().unwrap_or(0);
+            let is_handshake = record_type == 0x16;
+            let is_app_data = record_type == 0x17;
+            out.tls_application_data = is_app_data;
+            // Non-handshake TLS records (application data, alerts, CCS, heartbeat)
+            // carry no ClientHello/ServerHello metadata; skip expensive handshake parsing.
+            let (ch_opt, sh_opt) = if is_handshake {
+                crate::tls::parse_tls_handshake_info(payload)
+            } else {
+                (None, None)
+            };
+            let mut fields: Vec<(String, String)> = Vec::new();
             let (sni, alpn) = if ch_opt.is_some() || sh_opt.is_some() {
                 let s = ch_opt.as_ref().and_then(|c| c.sni.clone());
                 let a = ch_opt
@@ -1737,21 +1855,27 @@ fn detect_application(
                     .and_then(|c| c.alpn.clone())
                     .or_else(|| sh_opt.as_ref().and_then(|sh| sh.alpn.clone()));
                 (s, a)
-            } else {
+            } else if is_handshake {
                 parse_tls_client_hello_metadata(payload)
+            } else {
+                (None, None)
             };
-            if let Some(sni) = &sni {
-                field(&mut fields, "tls.handshake.extensions_server_name", sni);
-            }
-            if let Some(alpn) = &alpn {
-                field(&mut fields, "tls.alpn", alpn);
+            if !out.meta_only {
+                if let Some(sni) = &sni {
+                    field(&mut fields, "tls.handshake.extensions_server_name", sni);
+                }
+                if let Some(alpn) = &alpn {
+                    field(&mut fields, "tls.alpn", alpn);
+                }
             }
             let mut ja3_hash = None;
             if let Some(ch) = &ch_opt
                 && let Some(ja3) = &ch.ja3
             {
-                field(&mut fields, "tls.ja3", &ja3.hash);
-                field(&mut fields, "tls.ja3_str", &ja3.raw);
+                if !out.meta_only {
+                    field(&mut fields, "tls.ja3", &ja3.hash);
+                    field(&mut fields, "tls.ja3_str", &ja3.raw);
+                }
                 ja3_hash = Some(ja3.hash.clone());
                 out.tls_ja3_raw = Some(ja3.raw.clone());
             }
@@ -1759,13 +1883,15 @@ fn detect_application(
             if let Some(sh) = &sh_opt
                 && let Some(ja3s) = &sh.ja3s
             {
-                field(&mut fields, "tls.ja3s", &ja3s.hash);
-                field(&mut fields, "tls.ja3s_str", &ja3s.raw);
-                field(
-                    &mut fields,
-                    "tls.handshake.ciphersuite",
-                    format!("0x{:04x}", sh.selected_cipher),
-                );
+                if !out.meta_only {
+                    field(&mut fields, "tls.ja3s", &ja3s.hash);
+                    field(&mut fields, "tls.ja3s_str", &ja3s.raw);
+                    field(
+                        &mut fields,
+                        "tls.handshake.ciphersuite",
+                        format!("0x{:04x}", sh.selected_cipher),
+                    );
+                }
                 ja3s_hash = Some(ja3s.hash.clone());
                 out.tls_ja3s_raw = Some(ja3s.raw.clone());
             }
@@ -1773,7 +1899,15 @@ fn detect_application(
             out.tls_alpn = alpn.clone();
             out.tls_ja3 = ja3_hash;
             out.tls_ja3s = ja3s_hash;
-            out.summary = if ch_opt.is_some() {
+            out.summary = if !is_handshake {
+                match record_type {
+                    0x14 => "TLS ChangeCipherSpec".to_string(),
+                    0x15 => "TLS Alert".to_string(),
+                    0x17 => "TLS Application Data".to_string(),
+                    0x18 => "TLS Heartbeat".to_string(),
+                    _ => "TLS".to_string(),
+                }
+            } else if ch_opt.is_some() {
                 match (&sni, &alpn) {
                     (Some(s), Some(a)) => format!("TLS ClientHello SNI={s} ALPN={a}"),
                     (Some(s), None) => format!("TLS ClientHello SNI={s}"),
@@ -1804,17 +1938,21 @@ fn detect_application(
                 PlainApp::Ftp => {
                     out.proto_flags |= proto::FTP;
                     out.ftp_line = Some(line.clone());
-                    let mut fields = Vec::new();
-                    field(&mut fields, "ftp.line", &line);
-                    push_layer(out, "FTP", fields);
+                    if !out.meta_only {
+                        let mut fields = Vec::new();
+                        field(&mut fields, "ftp.line", &line);
+                        push_layer(out, "FTP", fields);
+                    }
                     out.summary = format!("FTP {line}");
                 }
                 PlainApp::Smtp => {
                     out.proto_flags |= proto::SMTP;
                     out.smtp_line = Some(line.clone());
-                    let mut fields = Vec::new();
-                    field(&mut fields, "smtp.line", &line);
-                    push_layer(out, "SMTP", fields);
+                    if !out.meta_only {
+                        let mut fields = Vec::new();
+                        field(&mut fields, "smtp.line", &line);
+                        push_layer(out, "SMTP", fields);
+                    }
                     out.summary = format!("SMTP {line}");
                 }
             }

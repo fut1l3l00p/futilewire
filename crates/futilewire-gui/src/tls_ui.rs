@@ -1,3 +1,5 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
@@ -17,6 +19,48 @@ pub enum TlsAction {
     DecryptWithTshark { keylog_path: Option<PathBuf> },
 }
 
+struct Ja3ViewRow {
+    row_idx: usize,
+    decision: NoiseDecision,
+    value: String,
+    sni: String,
+    raw: String,
+}
+
+struct Ja3sViewRow {
+    row_idx: usize,
+    value: String,
+    raw: String,
+}
+
+struct TlsHttpRowView {
+    frame_number: u32,
+    proto: String,
+    method: String,
+    host: String,
+    uri: String,
+    status: String,
+}
+
+struct TlsMetadataRowView {
+    frame_number: u32,
+    record_version: String,
+    sni: String,
+    alpn: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecryptCacheKey {
+    http_ptr: usize,
+    http_len: usize,
+    meta_ptr: usize,
+    meta_len: usize,
+    warnings_ptr: usize,
+    warnings_len: usize,
+    preview_ptr: usize,
+    preview_len: usize,
+}
+
 pub struct TlsUiState {
     pub keylog_path: String,
     pub search: String,
@@ -24,6 +68,20 @@ pub struct TlsUiState {
     pub decrypting: bool,
     pub status_msg: Option<(String, bool)>,
     pub decrypt_report: Option<TlsDecryptReport>,
+    ja3_base_gen: u64,
+    ja3_base_key: Option<(usize, usize, u64, u64)>,
+    ja3_base_rows: Vec<(usize, NoiseDecision)>,
+    ja3_view_key: Option<(u64, String, bool)>,
+    ja3_view_rows: Vec<Ja3ViewRow>,
+    ja3_view_suppressed: usize,
+    ja3_view_exempt: usize,
+    ja3s_key: Option<(usize, usize, String)>,
+    ja3s_rows: Vec<Ja3sViewRow>,
+    decrypt_cache_key: Option<DecryptCacheKey>,
+    decrypt_http_rows: Vec<TlsHttpRowView>,
+    decrypt_meta_rows: Vec<TlsMetadataRowView>,
+    decrypt_warnings: Vec<String>,
+    decrypt_preview: Option<String>,
 }
 
 impl Default for TlsUiState {
@@ -35,6 +93,20 @@ impl Default for TlsUiState {
             decrypting: false,
             status_msg: None,
             decrypt_report: None,
+            ja3_base_gen: 0,
+            ja3_base_key: None,
+            ja3_base_rows: Vec::new(),
+            ja3_view_key: None,
+            ja3_view_rows: Vec::new(),
+            ja3_view_suppressed: 0,
+            ja3_view_exempt: 0,
+            ja3s_key: None,
+            ja3s_rows: Vec::new(),
+            decrypt_cache_key: None,
+            decrypt_http_rows: Vec::new(),
+            decrypt_meta_rows: Vec::new(),
+            decrypt_warnings: Vec::new(),
+            decrypt_preview: None,
         }
     }
 }
@@ -46,7 +118,79 @@ impl TlsUiState {
         self.decrypting = false;
         self.status_msg = None;
         self.decrypt_report = None;
+        self.invalidate_ja3_cache();
     }
+
+    fn invalidate_ja3_cache(&mut self) {
+        self.ja3_base_key = None;
+        self.ja3_base_rows.clear();
+        self.ja3_view_key = None;
+        self.ja3_view_rows.clear();
+        self.ja3_view_suppressed = 0;
+        self.ja3_view_exempt = 0;
+        self.ja3s_key = None;
+        self.ja3s_rows.clear();
+        self.decrypt_cache_key = None;
+        self.decrypt_http_rows.clear();
+        self.decrypt_meta_rows.clear();
+        self.decrypt_warnings.clear();
+        self.decrypt_preview = None;
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })
+}
+
+fn noise_whitelist_fingerprint(cfg: &NoiseWhitelistConfig) -> u64 {
+    let mut h = DefaultHasher::new();
+    cfg.domains.hash(&mut h);
+    cfg.cidrs.hash(&mut h);
+    cfg.url_prefixes.hash(&mut h);
+    cfg.ja3.hash(&mut h);
+    h.finish()
+}
+
+fn ja3_alerts_fingerprint(ctx: &Ja3AlertContext) -> u64 {
+    if ctx.stream_alerts.is_empty() && ctx.ip_alerts.is_empty() && ctx.sni_alerts.is_empty() {
+        return 0;
+    }
+    let mut acc = 0u64;
+    for (k, v) in &ctx.stream_alerts {
+        let mut h = DefaultHasher::new();
+        0u8.hash(&mut h);
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    for (k, v) in &ctx.ip_alerts {
+        let mut h = DefaultHasher::new();
+        1u8.hash(&mut h);
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    for (k, v) in &ctx.sni_alerts {
+        let mut h = DefaultHasher::new();
+        2u8.hash(&mut h);
+        k.hash(&mut h);
+        v.hash(&mut h);
+        acc = acc.wrapping_add(h.finish());
+    }
+    acc
 }
 
 fn card_frame(t: &ThemeTokens) -> Frame {
@@ -75,15 +219,31 @@ fn matches_query(entry: &TlsCountEntry, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    entry.value.to_ascii_lowercase().contains(needle)
+    contains_ascii_case_insensitive(&entry.value, needle)
         || entry
             .sample_sni
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            .is_some_and(|s| contains_ascii_case_insensitive(s, needle))
         || entry
             .sample_raw
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle))
+            .is_some_and(|s| contains_ascii_case_insensitive(s, needle))
+}
+
+fn sanitize_decision(decision: &NoiseDecision) -> NoiseDecision {
+    match decision {
+        NoiseDecision::Keep => NoiseDecision::Keep,
+        NoiseDecision::Suppress { matched_rule } => NoiseDecision::Suppress {
+            matched_rule: sanitize_terminal_inline(matched_rule),
+        },
+        NoiseDecision::Exempt {
+            matched_rule,
+            reason,
+        } => NoiseDecision::Exempt {
+            matched_rule: sanitize_terminal_inline(matched_rule),
+            reason: sanitize_terminal_inline(reason),
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -99,7 +259,177 @@ pub fn show_tls_view(
 ) -> Option<TlsAction> {
     let mut action = None;
     let tshark_ok = matches!(tshark.status(), TsharkStatus::Available(_));
-    let needle = state.search.trim().to_ascii_lowercase();
+
+    // Refresh cached JA3 whitelist evaluation only when the input rows, whitelist,
+    // or alert context actually change. Search/hide changes only re-filter this cache.
+    let base_key = (
+        summary.ja3_top.as_ptr() as usize,
+        summary.ja3_top.len(),
+        noise_whitelist_fingerprint(noise_whitelist),
+        ja3_alerts_fingerprint(ja3_alerts),
+    );
+    if state.ja3_base_key.as_ref() != Some(&base_key) {
+        let mut rows = Vec::with_capacity(summary.ja3_top.len());
+        for (idx, r) in summary.ja3_top.iter().enumerate() {
+            rows.push((idx, ja3_alerts.evaluate_tls_entry(noise_whitelist, r)));
+        }
+        rows.sort_by_key(|(_, d)| !d.is_exempt());
+        state.ja3_base_rows = rows;
+        state.ja3_base_key = Some(base_key);
+        state.ja3_base_gen = state.ja3_base_gen.wrapping_add(1);
+    }
+
+    let search_trimmed = state.search.trim();
+    let view_hit =
+        state
+            .ja3_view_key
+            .as_ref()
+            .is_some_and(|(cached_gen, cached_search, cached_hide)| {
+                *cached_gen == state.ja3_base_gen
+                    && cached_search.as_str() == search_trimmed
+                    && *cached_hide == state.hide_whitelisted_ja3
+            });
+    if !view_hit {
+        let mut suppressed = 0usize;
+        let mut exempt = 0usize;
+        let mut rows: Vec<Ja3ViewRow> = Vec::new();
+        for (row_idx, decision) in &state.ja3_base_rows {
+            let entry = &summary.ja3_top[*row_idx];
+            if !matches_query(entry, search_trimmed) {
+                continue;
+            }
+            match decision {
+                NoiseDecision::Suppress { .. } => {
+                    suppressed += 1;
+                    if state.hide_whitelisted_ja3 {
+                        continue;
+                    }
+                }
+                NoiseDecision::Exempt { .. } => {
+                    exempt += 1;
+                }
+                NoiseDecision::Keep => {}
+            }
+            if rows.len() >= 200 {
+                continue;
+            }
+            rows.push(Ja3ViewRow {
+                row_idx: *row_idx,
+                decision: sanitize_decision(decision),
+                value: sanitize_terminal_inline(&entry.value),
+                sni: entry
+                    .sample_sni
+                    .as_deref()
+                    .map(sanitize_terminal_inline)
+                    .unwrap_or_else(|| "—".to_string()),
+                raw: entry
+                    .sample_raw
+                    .as_deref()
+                    .map(sanitize_terminal_inline)
+                    .unwrap_or_default(),
+            });
+        }
+        state.ja3_view_rows = rows;
+        state.ja3_view_suppressed = suppressed;
+        state.ja3_view_exempt = exempt;
+        state.ja3_view_key = Some((
+            state.ja3_base_gen,
+            search_trimmed.to_string(),
+            state.hide_whitelisted_ja3,
+        ));
+    }
+
+    let ja3s_key = (
+        summary.ja3s_top.as_ptr() as usize,
+        summary.ja3s_top.len(),
+        search_trimmed,
+    );
+    let ja3s_hit =
+        state
+            .ja3s_key
+            .as_ref()
+            .is_some_and(|(cached_ptr, cached_len, cached_search)| {
+                *cached_ptr == ja3s_key.0
+                    && *cached_len == ja3s_key.1
+                    && cached_search.as_str() == ja3s_key.2
+            });
+    if !ja3s_hit {
+        let mut rows: Vec<Ja3sViewRow> = Vec::new();
+        for (idx, entry) in summary.ja3s_top.iter().enumerate() {
+            if !matches_query(entry, search_trimmed) {
+                continue;
+            }
+            if rows.len() >= 200 {
+                break;
+            }
+            rows.push(Ja3sViewRow {
+                row_idx: idx,
+                value: sanitize_terminal_inline(&entry.value),
+                raw: entry
+                    .sample_raw
+                    .as_deref()
+                    .map(sanitize_terminal_inline)
+                    .unwrap_or_default(),
+            });
+        }
+        state.ja3s_key = Some((ja3s_key.0, ja3s_key.1, search_trimmed.to_string()));
+        state.ja3s_rows = rows;
+    }
+
+    // Cache sanitized decrypt report table text; report contents are frozen once stored.
+    if let Some(rep) = state.decrypt_report.as_ref() {
+        let key = DecryptCacheKey {
+            http_ptr: rep.decrypted_http_rows.as_ptr() as usize,
+            http_len: rep.decrypted_http_rows.len(),
+            meta_ptr: rep.tls_metadata.as_ptr() as usize,
+            meta_len: rep.tls_metadata.len(),
+            warnings_ptr: rep.warnings.as_ptr() as usize,
+            warnings_len: rep.warnings.len(),
+            preview_ptr: rep
+                .stream_preview
+                .as_ref()
+                .map_or(0, |s| s.as_ptr() as usize),
+            preview_len: rep.stream_preview.as_ref().map_or(0, |s| s.len()),
+        };
+        if state.decrypt_cache_key != Some(key) {
+            let http_rows = rep
+                .decrypted_http_rows
+                .iter()
+                .map(|row| TlsHttpRowView {
+                    frame_number: row.frame_number,
+                    proto: sanitize_terminal_inline(&row.proto),
+                    method: sanitize_terminal_inline(&row.method),
+                    host: sanitize_terminal_inline(&row.host),
+                    uri: sanitize_terminal_inline(&row.uri),
+                    status: sanitize_terminal_inline(&row.status),
+                })
+                .collect();
+            let meta_rows = rep
+                .tls_metadata
+                .iter()
+                .map(|row| TlsMetadataRowView {
+                    frame_number: row.frame_number,
+                    record_version: sanitize_terminal_inline(&row.record_version),
+                    sni: sanitize_terminal_inline(&row.sni),
+                    alpn: sanitize_terminal_inline(&row.alpn),
+                })
+                .collect();
+            let warnings = rep
+                .warnings
+                .iter()
+                .map(|w| sanitize_terminal_inline(w))
+                .collect();
+            let preview = rep
+                .stream_preview
+                .as_ref()
+                .map(|p| sanitize_terminal_text(p, true));
+            state.decrypt_http_rows = http_rows;
+            state.decrypt_meta_rows = meta_rows;
+            state.decrypt_warnings = warnings;
+            state.decrypt_preview = preview;
+            state.decrypt_cache_key = Some(key);
+        }
+    }
 
     ScrollArea::vertical()
         .id_salt("tls_view_scroll")
@@ -253,34 +583,9 @@ pub fn show_tls_view(
 
             ui.add_space(8.0);
 
-            // JA3 table with noise whitelist evaluation
-            let mut ja3_suppressed = 0usize;
-            let mut ja3_exempt = 0usize;
-            let mut ja3_rows: Vec<(&TlsCountEntry, NoiseDecision)> = summary
-                .ja3_top
-                .iter()
-                .filter_map(|r| {
-                    if !matches_query(r, &needle) {
-                        return None;
-                    }
-                    let decision = ja3_alerts.evaluate_tls_entry(noise_whitelist, r);
-                    match decision {
-                        NoiseDecision::Suppress { .. } => {
-                            ja3_suppressed += 1;
-                            if state.hide_whitelisted_ja3 {
-                                return None;
-                            }
-                        }
-                        NoiseDecision::Exempt { .. } => {
-                            ja3_exempt += 1;
-                        }
-                        NoiseDecision::Keep => {}
-                    }
-                    Some((r, decision))
-                })
-                .collect();
-            ja3_rows.sort_by_key(|(_, d)| !d.is_exempt());
-            ja3_rows.truncate(200);
+            let ja3_rows = &state.ja3_view_rows;
+            let ja3_suppressed = state.ja3_view_suppressed;
+            let ja3_exempt = state.ja3_view_exempt;
             card_frame(t).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -338,13 +643,14 @@ pub fn show_tls_view(
                             });
                         })
                         .body(|mut body| {
-                            for (row, decision) in ja3_rows {
+                            for row_view in ja3_rows {
+                                let row = &summary.ja3_top[row_view.row_idx];
                                 body.row(20.0, |mut r| {
                                     r.col(|ui| {
                                         ui.horizontal(|ui| {
                                             if ui
                                                 .link(
-                                                    RichText::new(&row.value)
+                                                    RichText::new(&row_view.value)
                                                         .monospace()
                                                         .size(11.5),
                                                 )
@@ -355,18 +661,20 @@ pub fn show_tls_view(
                                                     row.value
                                                 )));
                                             }
-                                            match decision {
-                                                NoiseDecision::Suppress { ref matched_rule } => {
+                                            match &row_view.decision {
+                                                NoiseDecision::Suppress { matched_rule } => {
                                                     ui.label(
                                                         RichText::new("[白名单]")
                                                             .size(10.0)
                                                             .color(t.text_muted),
                                                     )
-                                                    .on_hover_text(format!("命中 {matched_rule}"));
+                                                    .on_hover_ui(|ui| {
+                                                        ui.label(format!("命中 {matched_rule}"));
+                                                    });
                                                 }
                                                 NoiseDecision::Exempt {
-                                                    ref matched_rule,
-                                                    ref reason,
+                                                    matched_rule,
+                                                    reason,
                                                 } => {
                                                     ui.label(
                                                         RichText::new("[豁免!]")
@@ -374,9 +682,11 @@ pub fn show_tls_view(
                                                             .strong()
                                                             .color(t.err),
                                                     )
-                                                    .on_hover_text(format!(
-                                                        "命中 {matched_rule}，因 {reason} 豁免"
-                                                    ));
+                                                    .on_hover_ui(|ui| {
+                                                        ui.label(format!(
+                                                            "命中 {matched_rule}，因 {reason} 豁免"
+                                                        ));
+                                                    });
                                                 }
                                                 NoiseDecision::Keep => {}
                                             }
@@ -389,21 +699,11 @@ pub fn show_tls_view(
                                         ui.label(format!("#{}", row.first_frame));
                                     });
                                     r.col(|ui| {
-                                        let s = row
-                                            .sample_sni
-                                            .as_deref()
-                                            .map(sanitize_terminal_inline)
-                                            .unwrap_or_else(|| "—".to_string());
-                                        ui.label(s);
+                                        ui.label(&row_view.sni);
                                     });
                                     r.col(|ui| {
-                                        let raw = row
-                                            .sample_raw
-                                            .as_deref()
-                                            .map(sanitize_terminal_inline)
-                                            .unwrap_or_default();
                                         ui.label(
-                                            RichText::new(raw)
+                                            RichText::new(&row_view.raw)
                                                 .monospace()
                                                 .size(11.0)
                                                 .color(t.text_muted),
@@ -417,13 +717,8 @@ pub fn show_tls_view(
 
             ui.add_space(8.0);
 
-            // JA3S table
-            let ja3s_rows: Vec<&TlsCountEntry> = summary
-                .ja3s_top
-                .iter()
-                .filter(|r| matches_query(r, &needle))
-                .take(200)
-                .collect();
+            // JA3S table (cached filtered + sanitized rows)
+            let ja3s_rows = &state.ja3s_rows;
             card_frame(t).show(ui, |ui| {
                 ui.label(
                     RichText::new(format!(
@@ -461,11 +756,16 @@ pub fn show_tls_view(
                             });
                         })
                         .body(|mut body| {
-                            for row in ja3s_rows {
+                            for row_view in ja3s_rows {
+                                let row = &summary.ja3s_top[row_view.row_idx];
                                 body.row(20.0, |mut r| {
                                     r.col(|ui| {
                                         if ui
-                                            .link(RichText::new(&row.value).monospace().size(11.5))
+                                            .link(
+                                                RichText::new(&row_view.value)
+                                                    .monospace()
+                                                    .size(11.5),
+                                            )
                                             .clicked()
                                         {
                                             action = Some(TlsAction::ApplyFilter(format!(
@@ -481,13 +781,8 @@ pub fn show_tls_view(
                                         ui.label(format!("#{}", row.first_frame));
                                     });
                                     r.col(|ui| {
-                                        let raw = row
-                                            .sample_raw
-                                            .as_deref()
-                                            .map(sanitize_terminal_inline)
-                                            .unwrap_or_default();
                                         ui.label(
-                                            RichText::new(raw)
+                                            RichText::new(&row_view.raw)
                                                 .monospace()
                                                 .size(11.0)
                                                 .color(t.text_muted),
@@ -501,6 +796,10 @@ pub fn show_tls_view(
 
             // Decrypted HTTP/1.x & HTTP/2 results
             if let Some(ref rep) = state.decrypt_report {
+                let http_rows = &state.decrypt_http_rows;
+                let meta_rows = &state.decrypt_meta_rows;
+                let warnings = &state.decrypt_warnings;
+                let preview = state.decrypt_preview.as_deref();
                 ui.add_space(8.0);
                 card_frame(t).show(ui, |ui| {
                     ui.label(
@@ -515,12 +814,8 @@ pub fn show_tls_view(
                         .strong()
                         .color(t.text_primary),
                     );
-                    for w in &rep.warnings {
-                        ui.label(
-                            RichText::new(format!("警告：{}", sanitize_terminal_inline(w)))
-                                .size(11.5)
-                                .color(t.warn),
-                        );
+                    for w in warnings {
+                        ui.label(RichText::new(format!("警告：{w}")).size(11.5).color(t.warn));
                     }
                     if rep.http_truncated || rep.metadata_truncated || rep.preview_truncated {
                         ui.label(
@@ -529,7 +824,7 @@ pub fn show_tls_view(
                                 .color(t.warn),
                         );
                     }
-                    if !rep.decrypted_http_rows.is_empty() {
+                    if !http_rows.is_empty() {
                         ui.add_space(4.0);
                         TableBuilder::new(ui)
                             .id_salt("tls_decrypted_http_table")
@@ -561,38 +856,87 @@ pub fn show_tls_view(
                                 });
                             })
                             .body(|mut body| {
-                                for row in &rep.decrypted_http_rows {
+                                for row in http_rows {
                                     body.row(20.0, |mut r| {
                                         r.col(|ui| {
                                             ui.label(format!("#{}", row.frame_number));
                                         });
                                         r.col(|ui| {
-                                            ui.label(sanitize_terminal_inline(&row.proto));
+                                            ui.label(&row.proto);
                                         });
                                         r.col(|ui| {
-                                            ui.label(sanitize_terminal_inline(&row.method));
+                                            ui.label(&row.method);
                                         });
                                         r.col(|ui| {
-                                            ui.label(sanitize_terminal_inline(&row.host));
+                                            ui.label(&row.host);
                                         });
                                         r.col(|ui| {
-                                            ui.label(sanitize_terminal_inline(&row.uri));
+                                            ui.label(&row.uri);
                                         });
                                         r.col(|ui| {
-                                            ui.label(sanitize_terminal_inline(&row.status));
+                                            ui.label(&row.status);
                                         });
                                     });
                                 }
                             });
                     }
-                    if let Some(ref preview) = rep.stream_preview {
+                    if !meta_rows.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("TLS 握手元数据明细（{}）", meta_rows.len()))
+                                .size(12.0)
+                                .strong()
+                                .color(t.text_primary),
+                        );
+                        ScrollArea::vertical()
+                            .id_salt("tls_metadata_scroll")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                TableBuilder::new(ui)
+                                    .id_salt("tls_metadata_table")
+                                    .striped(true)
+                                    .column(Column::initial(54.0))
+                                    .column(Column::initial(100.0).resizable(true))
+                                    .column(Column::initial(220.0).resizable(true))
+                                    .column(Column::remainder().at_least(100.0))
+                                    .header(20.0, |mut h| {
+                                        h.col(|ui| {
+                                            ui.strong("帧号");
+                                        });
+                                        h.col(|ui| {
+                                            ui.strong("记录版本");
+                                        });
+                                        h.col(|ui| {
+                                            ui.strong("SNI");
+                                        });
+                                        h.col(|ui| {
+                                            ui.strong("ALPN");
+                                        });
+                                    })
+                                    .body(|mut body| {
+                                        for row in meta_rows {
+                                            body.row(20.0, |mut r| {
+                                                r.col(|ui| {
+                                                    ui.label(format!("#{}", row.frame_number));
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(&row.record_version);
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(&row.sni);
+                                                });
+                                                r.col(|ui| {
+                                                    ui.label(&row.alpn);
+                                                });
+                                            });
+                                        }
+                                    });
+                            });
+                    }
+                    if let Some(preview) = preview {
                         ui.add_space(6.0);
                         ui.label(RichText::new("流明文预览").size(12.0).strong());
-                        ui.label(
-                            RichText::new(sanitize_terminal_text(preview, true))
-                                .monospace()
-                                .size(11.0),
-                        );
+                        ui.label(RichText::new(preview).monospace().size(11.0));
                     }
                 });
             }
@@ -618,6 +962,7 @@ mod tests {
                 used_keylog: true,
                 ..TlsDecryptReport::default()
             }),
+            ..Default::default()
         };
         state.reset_for_new_capture();
         assert!(state.keylog_path.is_empty());

@@ -27,6 +27,20 @@ fn default_tshark_timeout() -> u64 {
     30
 }
 
+const MAX_RECENT_FILES: usize = 8;
+
+fn absolute_env_dir(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return None;
+    }
+    Some(path)
+}
+
 impl Default for UserPrefs {
     fn default() -> Self {
         Self {
@@ -65,15 +79,16 @@ impl UserPrefs {
     pub fn push_recent(&mut self, path: PathBuf) {
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path);
-        self.recent_files.truncate(8);
+        self.recent_files.truncate(MAX_RECENT_FILES);
     }
 
     /// Detect a pre-existing, real (non-symlink) sibling `data/` directory next
     /// to `exe_path` for portable configuration storage. Never creates it.
     pub fn portable_data_dir_from_exe(exe_path: &Path) -> Option<PathBuf> {
         let dir = exe_path.parent()?.join("data");
+        futilewire_core::fs_safe::validate_ancestors_real_dirs(&dir, "便携数据目录").ok()?;
         let meta = std::fs::symlink_metadata(&dir).ok()?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        if futilewire_core::fs_safe::is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
             return None;
         }
         Some(dir)
@@ -88,17 +103,13 @@ impl UserPrefs {
             return Some(portable_dir.join("prefs.json"));
         }
         #[cfg(windows)]
-        {
-            std::env::var_os("APPDATA")
-                .map(|dir| PathBuf::from(dir).join("futilewire").join("prefs.json"))
-        }
+        let config_root = absolute_env_dir("APPDATA").or_else(|| {
+            absolute_env_dir("USERPROFILE").map(|home| home.join("AppData").join("Roaming"))
+        });
         #[cfg(not(windows))]
-        {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-                .map(|dir| dir.join("futilewire").join("prefs.json"))
-        }
+        let config_root = absolute_env_dir("XDG_CONFIG_HOME")
+            .or_else(|| absolute_env_dir("HOME").map(|home| home.join(".config")));
+        config_root.map(|dir| dir.join("futilewire").join("prefs.json"))
     }
 
     fn config_path() -> Option<PathBuf> {
@@ -106,14 +117,74 @@ impl UserPrefs {
         Self::resolve_config_path_with_exe(exe.as_deref())
     }
 
+    fn parse_prefs_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(bytes).map_err(|err| format!("无效 UTF-8：{err}"))?;
+        serde_json::from_str(text).map_err(|err| format!("JSON 解析失败：{err}"))
+    }
+
+    fn preserve_corrupt_config(path: &Path) -> std::io::Result<PathBuf> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let file_name = path.file_name().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "配置文件路径缺少文件名")
+        })?;
+        let mut backup_name = file_name.to_os_string();
+        backup_name.push(format!(".corrupt.{nanos}.bak"));
+        let backup = path.with_file_name(backup_name);
+        match std::fs::rename(path, &backup) {
+            Ok(()) => Ok(backup),
+            Err(rename_err) => std::fs::copy(path, &backup)
+                .map(|_| backup)
+                .map_err(|copy_err| {
+                    std::io::Error::new(
+                        copy_err.kind(),
+                        format!("重命名失败（{rename_err}），复制备份也失败：{copy_err}"),
+                    )
+                }),
+        }
+    }
+
     pub fn load() -> Self {
+        const MAX_PREFS_BYTES: usize = 2 * 1024 * 1024;
         let Some(path) = Self::config_path() else {
             return Self::default();
         };
-        let mut prefs: Self = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut prefs = match futilewire_core::fs_safe::read_bounded_regular_file(
+            &path,
+            MAX_PREFS_BYTES,
+            "配置文件",
+        ) {
+            Ok(bytes) => match Self::parse_prefs_bytes(&bytes) {
+                Ok(parsed) => parsed,
+                Err(diag) => {
+                    eprintln!(
+                        "偏好设置解析失败（{}）：{diag}；将保留损坏配置备份并使用默认设置",
+                        path.display()
+                    );
+                    match Self::preserve_corrupt_config(&path) {
+                        Ok(backup) => {
+                            eprintln!("已备份损坏的偏好设置到：{}", backup.display());
+                        }
+                        Err(err) => {
+                            eprintln!("无法备份损坏的偏好设置（{}）：{err}", path.display());
+                        }
+                    }
+                    Self::default()
+                }
+            },
+            Err(futilewire_core::CoreError::Io(err))
+                if err.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Self::default()
+            }
+            Err(err) => {
+                eprintln!("读取偏好设置失败（{}）：{err}", path.display());
+                Self::default()
+            }
+        };
+        prefs.recent_files.truncate(MAX_RECENT_FILES);
         if prefs.tshark_timeout_secs == 0 {
             prefs.tshark_timeout_secs = default_tshark_timeout();
         } else {
@@ -124,11 +195,20 @@ impl UserPrefs {
         prefs
     }
 
-    pub fn save_avoiding_captures(&self, capture_paths: &[&Path]) {
+    pub fn save_avoiding_captures(&self, capture_paths: &[&Path]) -> std::io::Result<()> {
         let Some(path) = Self::config_path() else {
-            return;
+            return Ok(());
         };
-        let _ = Self::save_to_checked(&path, self, capture_paths);
+        let mut all_capture_paths: Vec<&Path> =
+            Vec::with_capacity(capture_paths.len() + self.recent_files.len());
+        all_capture_paths.extend_from_slice(capture_paths);
+        for recent in &self.recent_files {
+            let recent = recent.as_path();
+            if !all_capture_paths.contains(&recent) {
+                all_capture_paths.push(recent);
+            }
+        }
+        Self::save_to_checked(&path, self, &all_capture_paths)
     }
 
     /// Save preferences while refusing symlinks and any path located inside an
@@ -158,12 +238,14 @@ impl UserPrefs {
     }
 
     pub fn save_to(path: &Path, prefs: &Self) -> std::io::Result<()> {
+        futilewire_core::fs_safe::validate_ancestors_real_dirs(path, "配置文件")
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+            && futilewire_core::fs_safe::is_symlink_or_reparse(&meta)
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "拒绝写入符号链接配置文件",
+                "拒绝写入符号链接或重解析点配置文件",
             ));
         }
         let parent = path
@@ -171,14 +253,17 @@ impl UserPrefs {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         if let Ok(meta) = std::fs::symlink_metadata(parent)
-            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+            && (futilewire_core::fs_safe::is_symlink_or_reparse(&meta)
+                || !meta.file_type().is_dir())
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "拒绝写入符号链接或非目录的配置目录",
+                "拒绝写入符号链接、重解析点或非目录的配置目录",
             ));
         }
         std::fs::create_dir_all(parent)?;
+        futilewire_core::fs_safe::validate_ancestors_real_dirs(path, "配置文件")
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
         let json = serde_json::to_string_pretty(prefs).map_err(std::io::Error::other)?;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -194,19 +279,23 @@ impl UserPrefs {
         }
         let mut file = opts.open(&tmp)?;
         use std::io::Write as _;
-        if let Err(err) = file.write_all(json.as_bytes()).and_then(|_| file.flush()) {
+        if let Err(err) = file
+            .write_all(json.as_bytes())
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+        {
             drop(file);
             let _ = std::fs::remove_file(&tmp);
             return Err(err);
         }
         drop(file);
         if let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_symlink()
+            && futilewire_core::fs_safe::is_symlink_or_reparse(&meta)
         {
             let _ = std::fs::remove_file(&tmp);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "目标配置文件在写入期间变为符号链接",
+                "目标配置文件在写入期间变为符号链接或重解析点",
             ));
         }
         if let Err(err) = std::fs::rename(&tmp, path) {

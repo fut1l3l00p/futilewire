@@ -69,6 +69,11 @@ pub struct TimelineBucket {
 pub struct TimelineHistogram {
     pub min_ts_us: i64,
     pub max_ts_us: i64,
+    /// Nominal average bucket width in microseconds (`ceil((span + 1) / bucket_count)`,
+    /// clamped to at least 1). Exact bucket bounds are stored in each
+    /// [`TimelineBucket::start_ts_us`] / `end_ts_us` and may differ by 1 us due to
+    /// integer partitioning; this field is descriptive metadata only and is not
+    /// used for bucket lookup (see [`TimelineHistogram::bucket_index_for_ts`]).
     pub bucket_width_us: i64,
     pub buckets: Vec<TimelineBucket>,
     pub max_packet_count: u64,
@@ -123,14 +128,18 @@ impl TimelineHistogram {
 }
 
 /// Format an absolute timestamp relative to `base_ts_us` as e.g. `+1.234s` or `-0.050s`.
+///
+/// Uses integer microsecond arithmetic rounded to the nearest millisecond. Values
+/// whose rounded magnitude is zero always render with a `+` sign, avoiding `-0.000s`.
 pub fn format_relative_ts_us(ts_us: i64, base_ts_us: i64) -> String {
     let diff = (ts_us as i128) - (base_ts_us as i128);
-    let secs = diff as f64 / 1_000_000.0;
-    if secs >= 0.0 {
-        format!("+{secs:.3}s")
-    } else {
-        format!("{secs:.3}s")
-    }
+    let abs_us = (if diff < 0 { -diff } else { diff }) as u128;
+    // Round to nearest millisecond, carrying into seconds.
+    let total_ms = (abs_us + 500) / 1_000;
+    let secs = total_ms / 1_000;
+    let millis = total_ms % 1_000;
+    let sign = if diff < 0 && total_ms > 0 { '-' } else { '+' };
+    format!("{sign}{secs}.{millis:03}s")
 }
 
 /// Build an overflow-safe, bounded timeline histogram from packet timestamps and alerts.
@@ -175,17 +184,22 @@ pub fn build_timeline_histogram(
     let actual_n = if span <= 0 { 1 } else { clamped_n };
     let n_i128 = actual_n as i128;
     let denom = span.saturating_add(1).max(1);
+    // Nominal width kept for callers that display an approximate bucket scale;
+    // bucket assignment itself uses exact ceil-partitioned boundaries below.
     let bucket_width_us = ((denom + n_i128 - 1) / n_i128).max(1).min(i64::MAX as i128) as i64;
 
     let min_i128 = min_ts_us as i128;
     let mut buckets = Vec::with_capacity(actual_n);
+    // Use ceiling division for bucket starts so that `rel * n / denom == i`
+    // holds iff `rel in [ceil(i * denom / n), ceil((i + 1) * denom / n) - 1]`.
+    let ceil_div = |num: i128, den: i128| -> i128 { (num + den - 1) / den };
     for i in 0..actual_n {
         let ii = i as i128;
-        let b_start = min_i128 + (ii.saturating_mul(denom)) / n_i128;
+        let b_start = min_i128 + ceil_div(ii.saturating_mul(denom), n_i128);
         let b_end = if i + 1 == actual_n {
             max_ts_us as i128
         } else {
-            let next_start = min_i128 + ((ii + 1).saturating_mul(denom)) / n_i128;
+            let next_start = min_i128 + ceil_div((ii + 1).saturating_mul(denom), n_i128);
             (next_start - 1).max(b_start)
         };
         buckets.push(TimelineBucket {
@@ -283,6 +297,7 @@ mod tests {
             btsnoop_datalink: 0,
             btsnoop_flags: Vec::new(),
             max_global_bytes: 1024 * 1024,
+            capture_identity: None,
         }
     }
 

@@ -4,7 +4,8 @@
 //! - Anomalies: Port/Host scans, Long connections, Rare SNI, Non-standard port protocol mismatch
 //! - Causal offline Storyline (stage ordering, bidirectional frame/stream links, Markdown/JSON export)
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -90,7 +91,7 @@ impl BeaconKeyFilter {
         }
     }
 
-    fn indices(&self, key: &(IpAddr, IpAddr, u16, TransportProto)) -> (usize, usize) {
+    fn indices(&self, key: &BeaconKey) -> (usize, usize) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut h);
@@ -99,13 +100,13 @@ impl BeaconKeyFilter {
         ((a as usize) & self.mask, (b as usize) & self.mask)
     }
 
-    fn record(&mut self, key: &(IpAddr, IpAddr, u16, TransportProto)) {
+    fn record(&mut self, key: &BeaconKey) {
         let (i1, i2) = self.indices(key);
         self.t1[i1] = self.t1[i1].saturating_add(1);
         self.t2[i2] = self.t2[i2].saturating_add(1);
     }
 
-    fn maybe_at_least(&self, key: &(IpAddr, IpAddr, u16, TransportProto), min_count: u8) -> bool {
+    fn maybe_at_least(&self, key: &BeaconKey, min_count: u8) -> bool {
         let (i1, i2) = self.indices(key);
         self.t1[i1] >= min_count && self.t2[i2] >= min_count
     }
@@ -495,43 +496,136 @@ pub struct StorylineReport {
     #[serde(default)]
     pub beacon_keys_truncated: bool,
     #[serde(default)]
+    pub beacons_truncated: bool,
+    #[serde(default)]
     pub sni_truncated: bool,
+    #[serde(default)]
+    pub endpoint_accumulator_truncated: bool,
+    #[serde(default)]
+    pub stream_tracker_truncated: bool,
+    #[serde(default)]
+    pub scan_accumulator_truncated: bool,
+    #[serde(default)]
+    pub tracker_items_truncated: bool,
 }
 
 impl StorylineReport {
     /// Returns detection degradation notices carried over from `IntelReport` (M13-02).
     pub fn degradation_notes(&self) -> Vec<String> {
-        collect_degradation_notes(
+        let mut notes = collect_degradation_notes(
             self.packet_fallback_skipped,
             self.beacon_samples_truncated,
             self.beacon_keys_truncated,
-            false,
+            self.beacons_truncated,
             self.sni_truncated,
-        )
+        );
+        if self.endpoint_accumulator_truncated {
+            notes.push("端点画像累积表已达上限，部分端点可能未纳入。".to_string());
+        }
+        if self.stream_tracker_truncated {
+            notes.push("流心跳跟踪器达到上限，部分流未纳入周期检测。".to_string());
+        }
+        if self.scan_accumulator_truncated {
+            notes.push("扫描检测累积器达到上限，部分源/目标未纳入统计。".to_string());
+        }
+        if self.tracker_items_truncated {
+            notes.push("长连接/端口错配/异常跟踪条目达到上限，已截断输出。".to_string());
+        }
+        notes
+    }
+}
+
+/// O(1) stream lookup by ID: direct index probe for dense captures, lazily
+/// building an ID-index map only when sparse IDs break direct indexing.
+struct StreamLookup<'a> {
+    index: &'a CaptureIndex,
+    sparse: Option<HashMap<u32, usize>>,
+}
+
+impl<'a> StreamLookup<'a> {
+    fn new(index: &'a CaptureIndex) -> Self {
+        Self {
+            index,
+            sparse: None,
+        }
+    }
+
+    fn get(&mut self, stream_id: u32) -> Option<&'a crate::model::StreamSummary> {
+        if let Some(st) = self.index.streams.get(stream_id as usize)
+            && st.id == stream_id
+        {
+            return Some(st);
+        }
+        if self.sparse.is_none() {
+            let mut map = HashMap::with_capacity(self.index.streams.len());
+            for (ord, st) in self.index.streams.iter().enumerate() {
+                map.insert(st.id, ord);
+            }
+            self.sparse = Some(map);
+        }
+        let ord = *self.sparse.as_ref()?.get(&stream_id)?;
+        self.index.streams.get(ord)
     }
 }
 
 /// Strictly bounded Top-K collector maintaining exact `total` count while
 /// keeping heap memory capped at `cap` items (M11-02).
+///
+/// The best item sorts as [`CmpOrdering::Less`], so the root of the max-heap is
+/// the current worst element and replacements run in `O(log cap)` instead of a
+/// full linear rescan (FW-18).
 struct BoundedTopK<T, F> {
     items: Vec<T>,
     cap: usize,
     total: usize,
-    worst_idx: usize,
     cmp: F,
 }
 
 impl<T, F> BoundedTopK<T, F>
 where
-    F: Fn(&T, &T) -> std::cmp::Ordering,
+    F: Fn(&T, &T) -> CmpOrdering,
 {
     fn new(cap: usize, cmp: F) -> Self {
         Self {
             items: Vec::with_capacity(cap.min(256)),
             cap,
             total: 0,
-            worst_idx: 0,
             cmp,
+        }
+    }
+
+    fn sift_up(&mut self, mut idx: usize) {
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if (self.cmp)(&self.items[idx], &self.items[parent]) == CmpOrdering::Greater {
+                self.items.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn sift_down(&mut self, mut idx: usize) {
+        let len = self.items.len();
+        loop {
+            let left = idx * 2 + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let mut worst_child = left;
+            if right < len
+                && (self.cmp)(&self.items[right], &self.items[left]) == CmpOrdering::Greater
+            {
+                worst_child = right;
+            }
+            if (self.cmp)(&self.items[worst_child], &self.items[idx]) == CmpOrdering::Greater {
+                self.items.swap(idx, worst_child);
+                idx = worst_child;
+            } else {
+                break;
+            }
         }
     }
 
@@ -541,25 +635,14 @@ where
             return;
         }
         if self.items.len() < self.cap {
-            let idx = self.items.len();
-            let is_worse = idx > 0
-                && (self.cmp)(&item, &self.items[self.worst_idx]) == std::cmp::Ordering::Greater;
             self.items.push(item);
-            if idx == 0 || is_worse {
-                self.worst_idx = idx;
-            }
+            let last = self.items.len() - 1;
+            self.sift_up(last);
             return;
         }
-        if (self.cmp)(&item, &self.items[self.worst_idx]) == std::cmp::Ordering::Less {
-            self.items[self.worst_idx] = item;
-            let mut new_worst = 0;
-            for i in 1..self.items.len() {
-                if (self.cmp)(&self.items[i], &self.items[new_worst]) == std::cmp::Ordering::Greater
-                {
-                    new_worst = i;
-                }
-            }
-            self.worst_idx = new_worst;
+        if (self.cmp)(&item, &self.items[0]) == CmpOrdering::Less {
+            self.items[0] = item;
+            self.sift_down(0);
         }
     }
 
@@ -570,20 +653,217 @@ where
     }
 }
 
+/// Bounded map that evicts the lowest-scored entry instead of permanently
+/// rejecting later targets once the cap is reached (FW-18).
+struct TrackedEntry<V> {
+    value: V,
+    seq: u64,
+    version: u64,
+}
+
+struct EvictingMap<K, V, F> {
+    map: HashMap<K, TrackedEntry<V>>,
+    cap: usize,
+    heap: BinaryHeap<Reverse<(u64, u64, u64, K)>>,
+    next_seq: u64,
+    score: F,
+}
+
+impl<K, V, F> EvictingMap<K, V, F>
+where
+    K: Clone + Eq + std::hash::Hash + Ord,
+    F: Fn(&K, &V) -> u64,
+{
+    fn new(cap: usize, score: F) -> Self {
+        Self {
+            map: HashMap::new(),
+            cap,
+            heap: BinaryHeap::new(),
+            next_seq: 0,
+            score,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key).map(|entry| &mut entry.value)
+    }
+
+    fn push_snapshot(&mut self, key: K, score: u64, seq: u64, version: u64) {
+        self.heap.push(Reverse((score, seq, version, key)));
+    }
+
+    fn refresh(&mut self, key: &K) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        entry.version += 1;
+        let score = (self.score)(key, &entry.value);
+        let seq = entry.seq;
+        let version = entry.version;
+        self.push_snapshot(key.clone(), score, seq, version);
+    }
+
+    fn peek_valid_min_score(&mut self) -> Option<u64> {
+        loop {
+            let (score, seq, version, key) = match self.heap.peek() {
+                Some(Reverse((score, seq, version, key))) => (*score, *seq, *version, key.clone()),
+                None => return None,
+            };
+            match self.map.get(&key) {
+                Some(entry) if entry.seq == seq && entry.version == version => return Some(score),
+                _ => {
+                    let _ = self.heap.pop();
+                }
+            }
+        }
+    }
+
+    fn pop_valid_min(&mut self) -> Option<(K, u64)> {
+        loop {
+            let Reverse((score, seq, version, key)) = self.heap.pop()?;
+            match self.map.get(&key) {
+                Some(entry) if entry.seq == seq && entry.version == version => {
+                    return Some((key, score));
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    fn insert_tracked(&mut self, key: K, value: V, score: u64) -> Option<&mut V> {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let lookup_key = key.clone();
+        self.map.insert(
+            key.clone(),
+            TrackedEntry {
+                value,
+                seq,
+                version: 0,
+            },
+        );
+        self.push_snapshot(key, score, seq, 0);
+        self.map.get_mut(&lookup_key).map(|entry| &mut entry.value)
+    }
+
+    /// Insert a new value, evicting the lowest-scored tracked entry when the
+    /// cap is reached. Returns `(value, inserted)`; `None` rejects the item.
+    fn get_or_insert<M>(&mut self, key: K, make: M, truncated: &mut bool) -> Option<(&mut V, bool)>
+    where
+        M: FnOnce() -> V,
+    {
+        if self.map.contains_key(&key) {
+            return self
+                .map
+                .get_mut(&key)
+                .map(|entry| (&mut entry.value, false));
+        }
+        if self.cap == 0 {
+            *truncated = true;
+            return None;
+        }
+        let new_value = make();
+        let new_score = (self.score)(&key, &new_value);
+        if self.map.len() >= self.cap {
+            *truncated = true;
+            let victim_score = self.peek_valid_min_score()?;
+            if new_score < victim_score {
+                return None;
+            }
+            let (victim_key, _) = self.pop_valid_min()?;
+            let _ = self.map.remove(&victim_key);
+        }
+        let value = self.insert_tracked(key, new_value, new_score)?;
+        Some((value, true))
+    }
+
+    /// Insert a new value, preferentially evicting entries for which
+    /// `should_evict` returns `true` even if the new entry initially scores
+    /// lower (used for beacon groups whose first sample is short).
+    fn get_or_insert_evicting<M, C>(
+        &mut self,
+        key: K,
+        make: M,
+        truncated: &mut bool,
+        mut should_evict: C,
+    ) -> Option<(&mut V, bool)>
+    where
+        M: FnOnce() -> V,
+        C: FnMut(&K, &mut V) -> bool,
+    {
+        if self.map.contains_key(&key) {
+            return self
+                .map
+                .get_mut(&key)
+                .map(|entry| (&mut entry.value, false));
+        }
+        if self.cap == 0 {
+            *truncated = true;
+            return None;
+        }
+        let new_value = make();
+        let new_score = (self.score)(&key, &new_value);
+        if self.map.len() >= self.cap {
+            *truncated = true;
+            let max_attempts = self.map.len();
+            let mut attempts = 0usize;
+            let mut evicted = false;
+            while attempts < max_attempts {
+                let Some((victim_key, _)) = self.pop_valid_min() else {
+                    break;
+                };
+                let Some(entry) = self.map.get_mut(&victim_key) else {
+                    continue;
+                };
+                if should_evict(&victim_key, &mut entry.value) {
+                    let _ = self.map.remove(&victim_key);
+                    evicted = true;
+                    break;
+                }
+                entry.version += 1;
+                let seq = entry.seq;
+                let version = entry.version;
+                let score = (self.score)(&victim_key, &entry.value);
+                self.push_snapshot(victim_key, score, seq, version);
+                attempts += 1;
+            }
+            if !evicted {
+                return None;
+            }
+        }
+        let value = self.insert_tracked(key, new_value, new_score)?;
+        Some((value, true))
+    }
+
+    fn into_pairs(self) -> impl Iterator<Item = (K, V)> {
+        self.map.into_iter().map(|(key, entry)| (key, entry.value))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Math & helper utilities
 // ---------------------------------------------------------------------------
 
 fn median_f64(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
+    let len = values.len();
+    if len == 0 {
         return 0.0;
     }
-    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
-        (values[mid - 1] + values[mid]) / 2.0
+    let mid = len / 2;
+    values.select_nth_unstable_by(mid, f64::total_cmp);
+    let upper = values[mid];
+    if len.is_multiple_of(2) {
+        let lower = values[..mid]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        (lower + upper) / 2.0
     } else {
-        values[mid]
+        upper
     }
 }
 
@@ -599,18 +879,44 @@ fn severity_from_score(score: u32) -> Severity {
     }
 }
 
+const HTTP_PORTS: &[u16] = &[80, 8000, 8008, 8080, 8081, 8443, 8888, 9000];
+const TLS_PORTS: &[u16] = &[443, 8443, 465, 636, 993, 995, 5223, 9443];
+const DNS_PORTS: &[u16] = &[53, 853, 5353];
+const FTP_PORTS: &[u16] = &[20, 21, 2121];
+const SMTP_PORTS: &[u16] = &[25, 465, 587];
+const WELL_KNOWN_SERVER_PORTS: &[u16] = &[
+    20, 21, 22, 25, 53, 80, 110, 123, 143, 443, 465, 587, 993, 995,
+];
+const COMMON_CLIENT_SERVICE_PORTS: &[u16] = &[
+    21, 22, 25, 53, 80, 110, 123, 143, 443, 465, 587, 993, 995, 8000, 8008, 8080, 8443, 8888,
+];
+const INFRA_UDP_PERIODIC_PORTS: &[u16] = &[53, 67, 68, 123, 137, 138, 1900, 5353, 5355];
+
+fn is_http_port(port: u16) -> bool {
+    HTTP_PORTS.contains(&port)
+}
+
+fn is_tls_port(port: u16) -> bool {
+    TLS_PORTS.contains(&port)
+}
+
+/// Unified web-service port classification shared by port-mismatch detection,
+/// reverse-reply filtering, and Storyline ATT&CK protocol mapping.
+fn is_web_service_port(port: u16) -> bool {
+    is_http_port(port) || is_tls_port(port)
+}
+
 fn is_standard_port(app: &str, port: u16) -> bool {
-    let a = app.to_ascii_uppercase();
-    if a == "HTTP" {
-        matches!(port, 80 | 8000 | 8008 | 8080 | 8081 | 8443 | 8888 | 9000)
-    } else if a == "TLS" || a == "HTTPS" {
-        matches!(port, 443 | 8443 | 465 | 636 | 993 | 995 | 5223 | 9443)
-    } else if a == "DNS" {
-        matches!(port, 53 | 853 | 5353)
-    } else if a == "FTP" {
-        matches!(port, 20 | 21 | 2121)
-    } else if a == "SMTP" {
-        matches!(port, 25 | 465 | 587)
+    if app.eq_ignore_ascii_case("HTTP") {
+        is_http_port(port)
+    } else if app.eq_ignore_ascii_case("TLS") || app.eq_ignore_ascii_case("HTTPS") {
+        is_tls_port(port)
+    } else if app.eq_ignore_ascii_case("DNS") {
+        DNS_PORTS.contains(&port)
+    } else if app.eq_ignore_ascii_case("FTP") {
+        FTP_PORTS.contains(&port)
+    } else if app.eq_ignore_ascii_case("SMTP") {
+        SMTP_PORTS.contains(&port)
     } else {
         true
     }
@@ -622,34 +928,12 @@ fn is_reversed_server_reply(app: Option<&str>, src_port: u16, dst_port: u16) -> 
     }
     match app {
         Some(a) => is_standard_port(a, src_port),
-        None => matches!(
-            src_port,
-            20 | 21 | 22 | 25 | 53 | 80 | 110 | 123 | 143 | 443 | 465 | 587 | 993 | 995
-        ),
+        None => WELL_KNOWN_SERVER_PORTS.contains(&src_port),
     }
 }
 
 fn is_common_client_service_port(port: u16) -> bool {
-    matches!(
-        port,
-        21 | 22
-            | 25
-            | 53
-            | 80
-            | 110
-            | 123
-            | 143
-            | 443
-            | 465
-            | 587
-            | 993
-            | 995
-            | 8000
-            | 8008
-            | 8080
-            | 8443
-            | 8888
-    )
+    COMMON_CLIENT_SERVICE_PORTS.contains(&port)
 }
 
 fn is_broadcast_or_multicast(ip: IpAddr) -> bool {
@@ -661,12 +945,31 @@ fn is_broadcast_or_multicast(ip: IpAddr) -> bool {
 
 fn is_infra_periodic_port(proto: TransportProto, dst_port: u16) -> bool {
     match proto {
-        TransportProto::Udp => matches!(
-            dst_port,
-            53 | 67 | 68 | 123 | 137 | 138 | 1900 | 5353 | 5355
-        ),
+        TransportProto::Udp => INFRA_UDP_PERIODIC_PORTS.contains(&dst_port),
         TransportProto::Tcp => dst_port == 53,
         _ => false,
+    }
+}
+
+fn is_suspicious_sni_tld(sni: &str) -> bool {
+    [
+        ".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".onion",
+    ]
+    .iter()
+    .any(|t| sni.ends_with(t))
+}
+
+fn is_high_value_sni(sni: &str) -> bool {
+    sni.parse::<IpAddr>().is_ok() || is_suspicious_sni_tld(sni)
+}
+
+fn sni_priority(sni: &str, count: usize) -> u64 {
+    let count = count.min(u32::MAX as usize) as u64;
+    let rarity = (u32::MAX as u64).saturating_sub(count);
+    if is_high_value_sni(sni) {
+        (1u64 << 63).saturating_add(rarity)
+    } else {
+        rarity
     }
 }
 
@@ -687,7 +990,19 @@ fn parse_icmp_mode_ips(mode: &str) -> Option<(IpAddr, IpAddr)> {
 }
 
 fn md_escape_cell(s: &str) -> String {
-    s.replace(['\r', '\n'], " ").replace('|', "\\|")
+    let single_line = s.replace(['\r', '\n'], " ");
+    let sanitized = crate::model::sanitize_terminal_inline(&single_line);
+    let mut out = String::with_capacity(sanitized.len() + 8);
+    for ch in sanitized.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn ts_ms_for_packet(index: &CaptureIndex, pkt_idx: u32) -> Option<i64> {
@@ -717,6 +1032,12 @@ fn host_only(host: &str) -> &str {
 // Core intel analyzer
 // ---------------------------------------------------------------------------
 
+const EP_ALERT_WEIGHT: u64 = 1 << 40;
+const EP_STREAM_WEIGHT: u64 = 1024;
+const EP_LONG_CONN_WEIGHT: u64 = 4096;
+const EP_HTTP_WEIGHT: u64 = 16;
+const EP_HTTP_ERR_WEIGHT: u64 = 64;
+
 #[derive(Default)]
 struct EpAcc {
     bytes_sent: u64,
@@ -733,21 +1054,98 @@ struct EpAcc {
     sample_stream_id: Option<u32>,
     first_frame: Option<u32>,
     max_alert_sev: u8, // 0=none, 1=med, 2=high, 3=crit
+    tracker_seq: u64,
 }
 
-fn ep_entry<'a>(
-    eps: &'a mut HashMap<IpAddr, EpAcc>,
-    ip: IpAddr,
+fn endpoint_value(acc: &EpAcc) -> u64 {
+    let alerts = acc.alerts.total() as u64;
+    let bytes = acc.bytes_sent.saturating_add(acc.bytes_recv);
+    alerts
+        .saturating_mul(EP_ALERT_WEIGHT)
+        .saturating_add(bytes)
+        .saturating_add((acc.stream_count as u64).saturating_mul(EP_STREAM_WEIGHT))
+        .saturating_add((acc.long_conn_count as u64).saturating_mul(EP_LONG_CONN_WEIGHT))
+        .saturating_add((acc.http_total as u64).saturating_mul(EP_HTTP_WEIGHT))
+        .saturating_add(((acc.http_4xx + acc.http_5xx) as u64).saturating_mul(EP_HTTP_ERR_WEIGHT))
+}
+
+/// Bounded endpoint accumulator with priority eviction: low-value noise
+/// endpoints are replaced by high-value targets (e.g. alert-bearing hosts)
+/// instead of permanently occupying the cap (FW-18).
+struct EndpointTracker {
+    map: HashMap<IpAddr, EpAcc>,
     cap: usize,
-    truncated: &mut bool,
-) -> Option<&'a mut EpAcc> {
-    if eps.contains_key(&ip) {
-        eps.get_mut(&ip)
-    } else if eps.len() < cap {
-        Some(eps.entry(ip).or_default())
-    } else {
-        *truncated = true;
-        None
+    heap: BinaryHeap<Reverse<(u64, u64, IpAddr)>>,
+    next_seq: u64,
+}
+
+impl EndpointTracker {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            cap,
+            heap: BinaryHeap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn push_snapshot(&mut self, ip: IpAddr, value: u64, seq: u64) {
+        self.heap.push(Reverse((value, seq, ip)));
+    }
+
+    fn peek_min_current(&mut self) -> Option<(u64, IpAddr)> {
+        loop {
+            let Reverse((value, seq, ip)) = *self.heap.peek()?;
+            let Some(acc) = self.map.get(&ip) else {
+                let _ = self.heap.pop();
+                continue;
+            };
+            if acc.tracker_seq != seq {
+                let _ = self.heap.pop();
+                continue;
+            }
+            let current = endpoint_value(acc);
+            if current != value {
+                let _ = self.heap.pop();
+                self.push_snapshot(ip, current, seq);
+                continue;
+            }
+            return Some((current, ip));
+        }
+    }
+
+    fn entry(&mut self, ip: IpAddr, weight: u64, truncated: &mut bool) -> Option<&mut EpAcc> {
+        if self.map.contains_key(&ip) {
+            return self.map.get_mut(&ip);
+        }
+        if self.cap == 0 {
+            *truncated = true;
+            return None;
+        }
+        if self.map.len() >= self.cap {
+            *truncated = true;
+            let (min_value, min_ip) = self.peek_min_current()?;
+            if weight <= min_value {
+                return None;
+            }
+            let _ = self.map.remove(&min_ip);
+            if matches!(self.heap.peek(), Some(Reverse((_, _, top_ip))) if *top_ip == min_ip) {
+                let _ = self.heap.pop();
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let acc = EpAcc {
+            tracker_seq: seq,
+            ..Default::default()
+        };
+        self.map.insert(ip, acc);
+        self.push_snapshot(ip, 0, seq);
+        self.map.get_mut(&ip)
+    }
+
+    fn into_map(self) -> HashMap<IpAddr, EpAcc> {
+        self.map
     }
 }
 
@@ -757,18 +1155,74 @@ fn insert_tracker_item<T: Eq + std::hash::Hash>(
     cap: usize,
     truncated: &mut bool,
 ) {
-    if set.contains(&value) {
-        return;
-    }
     if set.len() < cap {
         set.insert(value);
-    } else {
+    } else if !set.contains(&value) {
         *truncated = true;
     }
 }
 
 type VScanEntry = (HashSet<u16>, usize, usize, u32, u32);
 type HScanEntry = (HashSet<IpAddr>, usize, usize, u32, u32);
+type BeaconSample = (i64, u64, u32, u32);
+type SniEntry = (usize, IpAddr, IpAddr, u16, u32, u32);
+
+fn transport_proto_rank(proto: TransportProto) -> (u8, u8) {
+    match proto {
+        TransportProto::Tcp => (0, 0),
+        TransportProto::Udp => (1, 0),
+        TransportProto::Icmp => (2, 0),
+        TransportProto::Other(v) => (3, v),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BeaconKey {
+    src: IpAddr,
+    dst: IpAddr,
+    dst_port: u16,
+    proto: TransportProto,
+}
+
+impl BeaconKey {
+    fn new(src: IpAddr, dst: IpAddr, dst_port: u16, proto: TransportProto) -> Self {
+        Self {
+            src,
+            dst,
+            dst_port,
+            proto,
+        }
+    }
+}
+
+impl Ord for BeaconKey {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.src
+            .cmp(&other.src)
+            .then_with(|| self.dst.cmp(&other.dst))
+            .then_with(|| self.dst_port.cmp(&other.dst_port))
+            .then_with(|| transport_proto_rank(self.proto).cmp(&transport_proto_rank(other.proto)))
+    }
+}
+
+impl PartialOrd for BeaconKey {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct BeaconGroup {
+    samples: Vec<BeaconSample>,
+    protected: bool,
+}
+
+fn beacon_group_score(_: &BeaconKey, group: &BeaconGroup) -> u64 {
+    if group.protected {
+        u64::MAX
+    } else {
+        group.samples.len() as u64
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_intel(
@@ -839,18 +1293,34 @@ fn analyze_intel_with_limits(
     }
 
     // 1. Stream-level aggregation for endpoints, scans, long conns, port mismatches, beacons.
-    let mut eps: HashMap<IpAddr, EpAcc> = HashMap::new();
-    let mut stream_src_dst: HashMap<u32, (IpAddr, IpAddr)> = HashMap::new();
+    let mut eps = EndpointTracker::new(limits.max_intel_endpoints);
+    let mut stream_lookup = StreamLookup::new(index);
     // Vertical scan: (src, dst) -> (distinct dst_ports, total flows, small/unanswered flows, sample stream, first frame)
-    let mut vscan: HashMap<(IpAddr, IpAddr), VScanEntry> = HashMap::new();
+    let vscan_score = |_: &(IpAddr, IpAddr), entry: &VScanEntry| -> u64 {
+        (entry.0.len() as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add((entry.1 as u64).saturating_mul(1000))
+            .saturating_add(entry.2 as u64)
+    };
+    let mut vscan: EvictingMap<(IpAddr, IpAddr), VScanEntry, _> =
+        EvictingMap::new(limits.max_scan_trackers, vscan_score);
     // Horizontal scan: (src, dst_port) -> (distinct dsts, total flows, small/unanswered flows, sample stream, first frame)
-    let mut hscan: HashMap<(IpAddr, u16), HScanEntry> = HashMap::new();
-    type BeaconKey = (IpAddr, IpAddr, u16, TransportProto);
-    type BeaconSample = (i64, u64, u32, u32);
-    // Beacon grouping by stream start timestamps: (src, dst, dst_port, proto) -> Vec<(ts_ms, bytes, stream_id, frame)>
-    let mut beacon_streams: HashMap<BeaconKey, Vec<BeaconSample>> = HashMap::new();
+    let hscan_score = |_: &(IpAddr, u16), entry: &HScanEntry| -> u64 {
+        (entry.0.len() as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add((entry.1 as u64).saturating_mul(1000))
+            .saturating_add(entry.2 as u64)
+    };
+    let mut hscan: EvictingMap<(IpAddr, u16), HScanEntry, _> =
+        EvictingMap::new(limits.max_scan_trackers, hscan_score);
+    let mut beacon_scratch = BeaconScratch::default();
+    // Beacon grouping by stream start timestamps: (src, dst, dst_port, proto) -> samples
+    let mut beacon_streams: EvictingMap<BeaconKey, BeaconGroup, _> =
+        EvictingMap::new(limits.max_beacon_stream_keys, beacon_group_score);
+    let sni_score = |sni: &String, entry: &SniEntry| -> u64 { sni_priority(sni, entry.0) };
     // SNI tracking
-    let mut sni_counts: HashMap<String, (usize, IpAddr, IpAddr, u16, u32, u32)> = HashMap::new();
+    let mut sni_counts: EvictingMap<String, SniEntry, _> =
+        EvictingMap::new(limits.max_tracked_snis, sni_score);
 
     // Pre-pass counting filter for stream-level beacon candidates (M12-01):
     // skips 1..3-sample noise flows without allocating HashMap entries.
@@ -865,7 +1335,7 @@ fn analyze_intel_with_limits(
         if ts_ms_for_packet(index, st.first_pkt).is_some()
             && ts_ms_for_packet(index, st.last_pkt).is_some()
         {
-            let bkey = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            let bkey = BeaconKey::new(st.src_ip, st.dst_ip, st.dst_port, st.proto);
             stream_beacon_filter.record(&bkey);
         }
     }
@@ -904,17 +1374,18 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if stream_src_dst.contains_key(&st.id) || stream_src_dst.len() < limits.max_intel_endpoints
-        {
-            stream_src_dst.insert(st.id, (st.src_ip, st.dst_ip));
-        } else {
+        // Stream endpoint resolution now uses O(1) on-demand lookup instead of a
+        // capped map, so every stream participates in correlation. Keep the
+        // injected-limit truncation flag for tests that override the cap.
+        if limits.max_intel_endpoints < MAX_INTEL_ENDPOINTS && ord >= limits.max_intel_endpoints {
             report.stream_tracker_truncated = true;
         }
 
-        if let Some(src_acc) = ep_entry(
-            &mut eps,
+        let total_stream_bytes = st.bytes_a2b.saturating_add(st.bytes_b2a);
+        let stream_weight = total_stream_bytes.saturating_add(EP_STREAM_WEIGHT);
+        if let Some(src_acc) = eps.entry(
             st.src_ip,
-            limits.max_intel_endpoints,
+            stream_weight,
             &mut report.endpoint_accumulator_truncated,
         ) {
             src_acc.bytes_sent = src_acc.bytes_sent.saturating_add(st.bytes_a2b);
@@ -938,10 +1409,9 @@ fn analyze_intel_with_limits(
             }
         }
 
-        if let Some(dst_acc) = ep_entry(
-            &mut eps,
+        if let Some(dst_acc) = eps.entry(
             st.dst_ip,
-            limits.max_intel_endpoints,
+            stream_weight,
             &mut report.endpoint_accumulator_truncated,
         ) {
             dst_acc.bytes_sent = dst_acc.bytes_sent.saturating_add(st.bytes_b2a);
@@ -959,7 +1429,6 @@ fn analyze_intel_with_limits(
             }
         }
 
-        let total_stream_bytes = st.bytes_a2b.saturating_add(st.bytes_b2a);
         let is_small_or_unanswered = st.bytes_b2a == 0 || total_stream_bytes <= 256;
         // Exclude any established bidirectional bulk flow (including passive FTP data streams
         // whose `app_proto` is `None` in the core reader) and well-known reversed server replies (M11-01).
@@ -968,10 +1437,23 @@ fn analyze_intel_with_limits(
             is_reversed_server_reply(st.app_proto.as_deref(), st.src_port, st.dst_port);
         if !is_established_bulk_data && !is_reversed_reply {
             let vkey = (st.src_ip, st.dst_ip);
-            if vscan.contains_key(&vkey) || vscan.len() < limits.max_scan_trackers {
-                let vs = vscan.entry(vkey).or_insert_with(|| {
-                    (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1))
-                });
+            let mut refresh_vscan = false;
+            if let Some((vs, inserted)) = vscan.get_or_insert(
+                vkey,
+                || {
+                    let mut ports = HashSet::new();
+                    ports.insert(st.dst_port);
+                    (
+                        ports,
+                        1,
+                        if is_small_or_unanswered { 1 } else { 0 },
+                        st.id,
+                        st.first_pkt.saturating_add(1),
+                    )
+                },
+                &mut report.scan_accumulator_truncated,
+            ) && !inserted
+            {
                 insert_tracker_item(
                     &mut vs.0,
                     st.dst_port,
@@ -982,16 +1464,31 @@ fn analyze_intel_with_limits(
                 if is_small_or_unanswered {
                     vs.2 += 1;
                 }
-            } else {
-                report.scan_accumulator_truncated = true;
+                refresh_vscan = true;
+            }
+            if refresh_vscan {
+                vscan.refresh(&vkey);
             }
         }
 
         let hkey = (st.src_ip, st.dst_port);
-        if hscan.contains_key(&hkey) || hscan.len() < limits.max_scan_trackers {
-            let hs = hscan
-                .entry(hkey)
-                .or_insert_with(|| (HashSet::new(), 0, 0, st.id, st.first_pkt.saturating_add(1)));
+        let mut refresh_hscan = false;
+        if let Some((hs, inserted)) = hscan.get_or_insert(
+            hkey,
+            || {
+                let mut dsts = HashSet::new();
+                dsts.insert(st.dst_ip);
+                (
+                    dsts,
+                    1,
+                    if is_small_or_unanswered { 1 } else { 0 },
+                    st.id,
+                    st.first_pkt.saturating_add(1),
+                )
+            },
+            &mut report.scan_accumulator_truncated,
+        ) && !inserted
+        {
             insert_tracker_item(
                 &mut hs.0,
                 st.dst_ip,
@@ -1002,8 +1499,10 @@ fn analyze_intel_with_limits(
             if is_small_or_unanswered {
                 hs.2 += 1;
             }
-        } else {
-            report.scan_accumulator_truncated = true;
+            refresh_hscan = true;
+        }
+        if refresh_hscan {
+            hscan.refresh(&hkey);
         }
 
         // Long connection detection
@@ -1012,10 +1511,9 @@ fn analyze_intel_with_limits(
         if let (Some(a), Some(b)) = (t0, t1) {
             let dur = b.saturating_sub(a).max(0) as u64;
             if dur >= LONG_CONN_THRESHOLD_MS {
-                if let Some(acc) = ep_entry(
-                    &mut eps,
+                if let Some(acc) = eps.entry(
                     st.src_ip,
-                    limits.max_intel_endpoints,
+                    EP_LONG_CONN_WEIGHT,
                     &mut report.endpoint_accumulator_truncated,
                 ) {
                     acc.long_conn_count += 1;
@@ -1034,24 +1532,47 @@ fn analyze_intel_with_limits(
                 });
             }
             if !is_broadcast_or_multicast(st.dst_ip) {
-                let bkey = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+                let bkey = BeaconKey::new(st.src_ip, st.dst_ip, st.dst_port, st.proto);
                 if stream_beacon_filter.maybe_at_least(&bkey, limits.beacon_stream_min_samples) {
-                    if beacon_streams.contains_key(&bkey)
-                        || beacon_streams.len() < limits.max_beacon_stream_keys
+                    let frame = st.first_pkt.saturating_add(1);
+                    let mut refresh_beacon = false;
+                    let mut sample_truncated = false;
                     {
-                        let entry = beacon_streams.entry(bkey).or_default();
-                        if entry.len() < limits.max_beacon_samples_per_key {
-                            entry.push((
-                                a,
-                                total_stream_bytes,
-                                st.id,
-                                st.first_pkt.saturating_add(1),
-                            ));
-                        } else {
-                            report.beacon_samples_truncated = true;
+                        let inserted_group = beacon_streams.get_or_insert_evicting(
+                            bkey,
+                            || BeaconGroup {
+                                samples: vec![(a, total_stream_bytes, st.id, frame)],
+                                protected: false,
+                            },
+                            &mut report.beacon_keys_truncated,
+                            |key, group| {
+                                group.samples.sort_by_key(|s| s.0);
+                                if compute_beacon_metrics(*key, &group.samples, &mut beacon_scratch)
+                                    .is_some()
+                                {
+                                    group.protected = true;
+                                    false
+                                } else {
+                                    true
+                                }
+                            },
+                        );
+                        if let Some((group, inserted)) = inserted_group
+                            && !inserted
+                        {
+                            if group.samples.len() < limits.max_beacon_samples_per_key {
+                                group.samples.push((a, total_stream_bytes, st.id, frame));
+                                refresh_beacon = true;
+                            } else {
+                                sample_truncated = true;
+                            }
                         }
-                    } else {
-                        report.beacon_keys_truncated = true;
+                    }
+                    if refresh_beacon {
+                        beacon_streams.refresh(&bkey);
+                    }
+                    if sample_truncated {
+                        report.beacon_samples_truncated = true;
                     }
                 }
             }
@@ -1063,10 +1584,9 @@ fn analyze_intel_with_limits(
             && !is_standard_port(app, st.dst_port)
             && !is_reversed_reply
         {
-            if let Some(acc) = ep_entry(
-                &mut eps,
+            if let Some(acc) = eps.entry(
                 st.src_ip,
-                limits.max_intel_endpoints,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc.alerts.port_mismatch += 1;
@@ -1095,13 +1615,21 @@ fn analyze_intel_with_limits(
     report.total_port_mismatches = pm_total;
     report.port_mismatches_truncated = pm_trunc;
 
-    // Rare SNI extraction from sparse packet metadata
-    for (ord, (&pkt_idx, meta)) in index.meta.iter().enumerate() {
+    // Rare SNI extraction from sparse packet metadata (packet-order deterministic)
+    let mut sni_packets: Vec<u32> = index.meta.keys().copied().collect();
+    sni_packets.sort_unstable();
+    let mut sni_low = String::new();
+    for (ord, pkt_idx) in sni_packets.into_iter().enumerate() {
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
+        let Some(meta) = index.meta.get(&pkt_idx) else {
+            continue;
+        };
         if let Some(ref sni) = meta.tls_sni {
-            let sni_low = sni.trim().to_ascii_lowercase();
+            sni_low.clear();
+            sni_low.push_str(sni.trim());
+            sni_low.make_ascii_lowercase();
             if sni_low.is_empty() {
                 continue;
             }
@@ -1109,39 +1637,33 @@ fn analyze_intel_with_limits(
                 Some(r) => r,
                 None => continue,
             };
-            let (src, dst, dport) = if let Some((s, d)) = stream_src_dst.get(&rec.stream_id) {
-                let dp = index
-                    .streams
-                    .get(rec.stream_id as usize)
-                    .map(|st| st.dst_port)
-                    .unwrap_or(443);
-                (*s, *d, dp)
-            } else {
+            let Some(st) = stream_lookup.get(rec.stream_id) else {
                 continue;
             };
+            let (src, dst, dport) = (st.src_ip, st.dst_ip, st.dst_port);
+            let mut refresh_sni = false;
             if let Some(e) = sni_counts.get_mut(&sni_low) {
                 e.0 += 1;
-            } else if sni_counts.len() < limits.max_tracked_snis {
-                sni_counts.insert(
-                    sni_low,
-                    (1, src, dst, dport, rec.stream_id, pkt_idx.saturating_add(1)),
-                );
+                refresh_sni = true;
             } else {
-                report.sni_truncated = true;
+                let _ = sni_counts.get_or_insert(
+                    sni_low.clone(),
+                    || (1, src, dst, dport, rec.stream_id, pkt_idx.saturating_add(1)),
+                    &mut report.sni_truncated,
+                );
+            }
+            if refresh_sni {
+                sni_counts.refresh(&sni_low);
             }
         }
     }
     let distinct_snis = sni_counts.len();
-    for (ord, (sni, (cnt, src, dst, dport, sid, frame))) in sni_counts.into_iter().enumerate() {
+    for (ord, (sni, (cnt, src, dst, dport, sid, frame))) in sni_counts.into_pairs().enumerate() {
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
         let is_ip_sni = sni.parse::<IpAddr>().is_ok();
-        let is_susp_tld = [
-            ".xyz", ".top", ".tk", ".ml", ".ga", ".cf", ".gq", ".pw", ".onion",
-        ]
-        .iter()
-        .any(|t| sni.ends_with(t));
+        let is_susp_tld = is_suspicious_sni_tld(&sni);
         let is_rare = distinct_snis >= 10 && cnt == 1;
         if is_ip_sni || is_susp_tld || is_rare {
             let reason = if is_ip_sni {
@@ -1170,7 +1692,7 @@ fn analyze_intel_with_limits(
 
     // 2. Port & host scan detection (count all alerts deterministically with bounded Top-K details)
     for (ord, ((src, dst), (ports, total_flows, small_flows, sid, frame))) in
-        vscan.into_iter().enumerate()
+        vscan.into_pairs().enumerate()
     {
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
@@ -1186,10 +1708,9 @@ fn analyze_intel_with_limits(
             } else {
                 Severity::Medium
             };
-            if let Some(acc) = ep_entry(
-                &mut eps,
+            if let Some(acc) = eps.entry(
                 src,
-                limits.max_intel_endpoints,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc.alerts.scan += 1;
@@ -1206,7 +1727,7 @@ fn analyze_intel_with_limits(
         }
     }
     for (ord, ((src, port), (dsts, total_flows, small_flows, sid, frame))) in
-        hscan.into_iter().enumerate()
+        hscan.into_pairs().enumerate()
     {
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
@@ -1229,10 +1750,9 @@ fn analyze_intel_with_limits(
             } else {
                 Severity::Medium
             };
-            if let Some(acc) = ep_entry(
-                &mut eps,
+            if let Some(acc) = eps.entry(
                 src,
-                limits.max_intel_endpoints,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc.alerts.scan += 1;
@@ -1254,24 +1774,24 @@ fn analyze_intel_with_limits(
     report.scans_truncated = sc_trunc;
 
     // 3. Improved RITA Beacon / Heartbeat detection (stream-level first, packet-level fallback for single/few long TCP/UDP flows)
-    let mut beacon_pairs_seen: HashSet<(IpAddr, IpAddr, u16, TransportProto)> = HashSet::new();
-    for (ord, (key, mut samples)) in beacon_streams.into_iter().enumerate() {
+    let mut beacon_pairs_seen: HashSet<BeaconKey> = HashSet::new();
+    for (ord, (key, group)) in beacon_streams.into_pairs().enumerate() {
         if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if is_broadcast_or_multicast(key.1)
+        let mut samples = group.samples;
+        if is_broadcast_or_multicast(key.dst)
             || samples.len() < limits.beacon_stream_min_samples as usize
         {
             continue;
         }
         samples.sort_by_key(|s| s.0);
-        if let Some(bc) = evaluate_beacon_samples(key, &samples, "stream") {
+        if let Some(bc) = evaluate_beacon_samples(key, &samples, "stream", &mut beacon_scratch) {
             beacon_pairs_seen.insert(key);
             if bc.severity != Severity::Low
-                && let Some(acc) = ep_entry(
-                    &mut eps,
-                    key.0,
-                    limits.max_intel_endpoints,
+                && let Some(acc) = eps.entry(
+                    key.src,
+                    EP_ALERT_WEIGHT,
                     &mut report.endpoint_accumulator_truncated,
                 )
             {
@@ -1302,19 +1822,20 @@ fn analyze_intel_with_limits(
                     continue;
                 }
             }
-            let Some(st) = index.streams.get(rec.stream_id as usize) else {
+            let Some(st) = stream_lookup.get(rec.stream_id) else {
                 continue;
             };
             if is_broadcast_or_multicast(st.dst_ip) {
                 continue;
             }
-            let key = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            let key = BeaconKey::new(st.src_ip, st.dst_ip, st.dst_port, st.proto);
             if !beacon_pairs_seen.contains(&key) {
                 pkt_beacon_filter.record(&key);
             }
         }
 
-        let mut pkt_flows: HashMap<BeaconKey, Vec<BeaconSample>> = HashMap::new();
+        let mut pkt_flows: EvictingMap<BeaconKey, BeaconGroup, _> =
+            EvictingMap::new(limits.max_beacon_stream_keys, beacon_group_score);
         for (pkt_idx, rec) in index.packets.iter().enumerate() {
             if pkt_idx & 4095 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return report;
@@ -1337,48 +1858,71 @@ fn analyze_intel_with_limits(
                     continue;
                 }
             }
-            let Some(st) = index.streams.get(rec.stream_id as usize) else {
+            let Some(st) = stream_lookup.get(rec.stream_id) else {
                 continue;
             };
             if is_broadcast_or_multicast(st.dst_ip) {
                 continue;
             }
-            let key = (st.src_ip, st.dst_ip, st.dst_port, st.proto);
+            let key = BeaconKey::new(st.src_ip, st.dst_ip, st.dst_port, st.proto);
             if beacon_pairs_seen.contains(&key)
                 || !pkt_beacon_filter.maybe_at_least(&key, limits.beacon_packet_min_samples)
             {
                 continue;
             }
-            if pkt_flows.contains_key(&key) || pkt_flows.len() < limits.max_beacon_stream_keys {
-                let entry = pkt_flows.entry(key).or_default();
-                if entry.len() < limits.max_beacon_samples_per_key {
-                    entry.push((
-                        rec.ts_rel_us / 1000,
-                        rec.origlen as u64,
-                        st.id,
-                        (pkt_idx as u32).saturating_add(1),
-                    ));
-                } else {
-                    report.beacon_samples_truncated = true;
+            let sample = (
+                rec.ts_rel_us / 1000,
+                rec.origlen as u64,
+                st.id,
+                (pkt_idx as u32).saturating_add(1),
+            );
+            let mut refresh_pkt = false;
+            let mut sample_truncated = false;
+            {
+                let inserted_flow = pkt_flows.get_or_insert_evicting(
+                    key,
+                    || BeaconGroup {
+                        samples: vec![sample],
+                        protected: false,
+                    },
+                    &mut report.beacon_keys_truncated,
+                    |victim_key, group| {
+                        beacon_group_should_evict(victim_key, group, &mut beacon_scratch)
+                    },
+                );
+                if let Some((group, inserted)) = inserted_flow
+                    && !inserted
+                {
+                    if group.samples.len() < limits.max_beacon_samples_per_key {
+                        group.samples.push(sample);
+                        refresh_pkt = true;
+                    } else {
+                        sample_truncated = true;
+                    }
                 }
-            } else {
-                report.beacon_keys_truncated = true;
+            }
+            if refresh_pkt {
+                pkt_flows.refresh(&key);
+            }
+            if sample_truncated {
+                report.beacon_samples_truncated = true;
             }
         }
-        for (ord, (key, mut samples)) in pkt_flows.into_iter().enumerate() {
+        for (ord, (key, group)) in pkt_flows.into_pairs().enumerate() {
             if ord & 255 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return report;
             }
+            let mut samples = group.samples;
             if samples.len() < limits.beacon_packet_min_samples as usize {
                 continue;
             }
             samples.sort_by_key(|s| s.0);
-            if let Some(bc) = evaluate_beacon_samples(key, &samples, "packet") {
+            if let Some(bc) = evaluate_beacon_samples(key, &samples, "packet", &mut beacon_scratch)
+            {
                 if bc.severity != Severity::Low
-                    && let Some(acc) = ep_entry(
-                        &mut eps,
-                        key.0,
-                        limits.max_intel_endpoints,
+                    && let Some(acc) = eps.entry(
+                        key.src,
+                        EP_ALERT_WEIGHT,
                         &mut report.endpoint_accumulator_truncated,
                     )
                 {
@@ -1400,11 +1944,10 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if let Some((src, _)) = stream_src_dst.get(&txn.stream_id)
-            && let Some(acc) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+        if let Some(src) = stream_lookup.get(txn.stream_id).map(|st| st.src_ip)
+            && let Some(acc) = eps.entry(
+                src,
+                EP_HTTP_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             )
         {
@@ -1435,11 +1978,10 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if let Some((src, _)) = stream_src_dst.get(&wf.stream_id)
-            && let Some(acc) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+        if let Some(src) = stream_lookup.get(wf.stream_id).map(|st| st.src_ip)
+            && let Some(acc) = eps.entry(
+                src,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             )
         {
@@ -1451,25 +1993,26 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if let Some((src, dst)) = stream_src_dst.get(&ws.stream_id) {
+        if let Some((src, dst)) = stream_lookup
+            .get(ws.stream_id)
+            .map(|st| (st.src_ip, st.dst_ip))
+        {
             let sev = match ws.confidence {
                 WebshellConfidence::Confirmed => Severity::Critical,
                 WebshellConfidence::High => Severity::High,
                 WebshellConfidence::Medium => Severity::Medium,
             };
-            if let Some(acc_s) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+            if let Some(acc_s) = eps.entry(
+                src,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc_s.alerts.webshell += 1;
                 bump_sev(&mut acc_s.max_alert_sev, sev);
             }
-            if let Some(acc_d) = ep_entry(
-                &mut eps,
-                *dst,
-                limits.max_intel_endpoints,
+            if let Some(acc_d) = eps.entry(
+                dst,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc_d.alerts.webshell += 1;
@@ -1481,25 +2024,26 @@ fn analyze_intel_with_limits(
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
-        if let Some((src, dst)) = stream_src_dst.get(&tn.stream_id) {
+        if let Some((src, dst)) = stream_lookup
+            .get(tn.stream_id)
+            .map(|st| (st.src_ip, st.dst_ip))
+        {
             let sev = match tn.confidence {
                 WebshellConfidence::Confirmed => Severity::Critical,
                 WebshellConfidence::High => Severity::High,
                 WebshellConfidence::Medium => Severity::Medium,
             };
-            if let Some(acc_s) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+            if let Some(acc_s) = eps.entry(
+                src,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc_s.alerts.tunnel += 1;
                 bump_sev(&mut acc_s.max_alert_sev, sev);
             }
-            if let Some(acc_d) = ep_entry(
-                &mut eps,
-                *dst,
-                limits.max_intel_endpoints,
+            if let Some(acc_d) = eps.entry(
+                dst,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc_d.alerts.tunnel += 1;
@@ -1515,27 +2059,26 @@ fn analyze_intel_with_limits(
         let resolved_sid = sb.stream_id.or_else(|| {
             sb.first_frame
                 .or_else(|| sb.positions.first().and_then(|c| c.frame_number))
-                .and_then(|f| index.packets.get(f.saturating_sub(1) as usize))
+                .and_then(|f| f.checked_sub(1))
+                .and_then(|idx| index.packets.get(idx as usize))
                 .map(|rec| rec.stream_id)
                 .filter(|&sid| sid != crate::model::NO_STREAM)
         });
         if let Some(sid) = resolved_sid
-            && let Some((src, dst)) = stream_src_dst.get(&sid)
+            && let Some((src, dst)) = stream_lookup.get(sid).map(|st| (st.src_ip, st.dst_ip))
         {
-            if let Some(acc_s) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+            if let Some(acc_s) = eps.entry(
+                src,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             ) {
                 acc_s.alerts.sqli_blind += 1;
                 bump_sev(&mut acc_s.max_alert_sev, Severity::High);
             }
             if dst != src
-                && let Some(acc_d) = ep_entry(
-                    &mut eps,
-                    *dst,
-                    limits.max_intel_endpoints,
+                && let Some(acc_d) = eps.entry(
+                    dst,
+                    EP_ALERT_WEIGHT,
                     &mut report.endpoint_accumulator_truncated,
                 )
             {
@@ -1546,10 +2089,9 @@ fn analyze_intel_with_limits(
         }
         if !credited
             && let Ok(ip) = host_only(&sb.host).parse::<IpAddr>()
-            && let Some(acc) = ep_entry(
-                &mut eps,
+            && let Some(acc) = eps.entry(
                 ip,
-                limits.max_intel_endpoints,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             )
         {
@@ -1562,12 +2104,12 @@ fn analyze_intel_with_limits(
             return report;
         }
         if let Some(frame_1b) = dc.first_frame
-            && let Some(rec) = index.packets.get(frame_1b.saturating_sub(1) as usize)
-            && let Some((src, _)) = stream_src_dst.get(&rec.stream_id)
-            && let Some(acc) = ep_entry(
-                &mut eps,
-                *src,
-                limits.max_intel_endpoints,
+            && let Some(pkt_idx) = frame_1b.checked_sub(1)
+            && let Some(rec) = index.packets.get(pkt_idx as usize)
+            && let Some(src) = stream_lookup.get(rec.stream_id).map(|st| st.src_ip)
+            && let Some(acc) = eps.entry(
+                src,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             )
         {
@@ -1588,10 +2130,9 @@ fn analyze_intel_with_limits(
             .and_then(|s| s.parse::<IpAddr>().ok())
             .or_else(|| parse_icmp_mode_ips(&ic.mode).map(|(s, _)| s));
         if let Some(src_ip) = src_ip
-            && let Some(acc) = ep_entry(
-                &mut eps,
+            && let Some(acc) = eps.entry(
                 src_ip,
-                limits.max_intel_endpoints,
+                EP_ALERT_WEIGHT,
                 &mut report.endpoint_accumulator_truncated,
             )
         {
@@ -1620,7 +2161,7 @@ fn analyze_intel_with_limits(
                 .then_with(|| a.ip.cmp(&b.ip))
         },
     );
-    for (ord, (ip, acc)) in eps.into_iter().enumerate() {
+    for (ord, (ip, acc)) in eps.into_map().into_iter().enumerate() {
         if ord & 1023 == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return report;
         }
@@ -1768,11 +2309,33 @@ fn analyze_intel_with_limits(
     report
 }
 
-fn evaluate_beacon_samples(
-    key: (IpAddr, IpAddr, u16, TransportProto),
-    samples: &[(i64, u64, u32, u32)],
-    source: &str,
-) -> Option<BeaconCandidate> {
+#[derive(Default)]
+struct BeaconScratch {
+    deltas: Vec<f64>,
+    median_buf: Vec<f64>,
+    dev_buf: Vec<f64>,
+    size_buf: Vec<f64>,
+}
+
+struct BeaconMetrics {
+    span_ms: u64,
+    median_ms: f64,
+    mean_ms: f64,
+    madm_ms: f64,
+    jitter_ratio: f64,
+    size_cv: f64,
+    score: f32,
+    severity: Severity,
+    infra_downgraded: bool,
+}
+
+/// Evaluate periodicity using reusable scratch buffers without allocating the
+/// final result or formatting strings until the candidate is confirmed.
+fn compute_beacon_metrics(
+    key: BeaconKey,
+    samples: &[BeaconSample],
+    scratch: &mut BeaconScratch,
+) -> Option<BeaconMetrics> {
     if samples.len() < 4 {
         return None;
     }
@@ -1780,38 +2343,43 @@ fn evaluate_beacon_samples(
     if span_ms < 5_000 {
         return None;
     }
-    let mut deltas = Vec::with_capacity(samples.len() - 1);
+    scratch.deltas.clear();
     for w in samples.windows(2) {
         let dt = (w[1].0 - w[0].0) as f64;
         if dt > 0.0 {
-            deltas.push(dt);
+            scratch.deltas.push(dt);
         }
     }
-    if deltas.len() < 3 {
+    if scratch.deltas.len() < 3 {
         return None;
     }
-    let mean_ms = deltas.iter().sum::<f64>() / deltas.len() as f64;
-    let mut d_copy = deltas.clone();
-    let median_ms = median_f64(&mut d_copy);
+    let mean_ms = scratch.deltas.iter().sum::<f64>() / scratch.deltas.len() as f64;
+    scratch.median_buf.clear();
+    scratch.median_buf.extend_from_slice(&scratch.deltas);
+    let median_ms = median_f64(&mut scratch.median_buf);
     if median_ms < 500.0 {
         return None;
     }
-    let mut abs_devs: Vec<f64> = deltas.iter().map(|d| (d - median_ms).abs()).collect();
-    let madm_ms = median_f64(&mut abs_devs);
+    scratch.dev_buf.clear();
+    scratch
+        .dev_buf
+        .extend(scratch.deltas.iter().map(|d| (d - median_ms).abs()));
+    let madm_ms = median_f64(&mut scratch.dev_buf);
     let jitter_ratio = madm_ms / median_ms;
     if jitter_ratio > 0.35 {
         return None;
     }
 
     // Payload size consistency (MAD / median)
-    let mut sizes: Vec<f64> = samples.iter().map(|s| s.1 as f64).collect();
-    let med_size = median_f64(&mut sizes);
+    scratch.size_buf.clear();
+    scratch.size_buf.extend(samples.iter().map(|s| s.1 as f64));
+    let med_size = median_f64(&mut scratch.size_buf);
     let size_cv = if med_size > 0.0 {
-        let mut s_devs: Vec<f64> = samples
-            .iter()
-            .map(|s| (s.1 as f64 - med_size).abs())
-            .collect();
-        median_f64(&mut s_devs) / med_size
+        scratch.dev_buf.clear();
+        scratch
+            .dev_buf
+            .extend(samples.iter().map(|s| (s.1 as f64 - med_size).abs()));
+        median_f64(&mut scratch.dev_buf) / med_size
     } else {
         0.0
     };
@@ -1820,21 +2388,50 @@ fn evaluate_beacon_samples(
     let size_bonus = if size_cv <= 0.25 { 0.1 } else { 0.0 };
     let count_bonus = ((samples.len().min(30) as f32) / 30.0) * 0.15;
     let raw_score = (consistency * 0.75 + size_bonus + count_bonus).clamp(0.0, 1.0);
-    let (score, severity, note) = if is_infra_periodic_port(key.3, key.2) {
-        (
-            (raw_score * 0.4).clamp(0.0, 1.0),
-            Severity::Low,
-            Some("常见基础设施周期协议端口，已降权（不计入端点风险分）".to_string()),
-        )
+    let (score, severity, infra_downgraded) = if is_infra_periodic_port(key.proto, key.dst_port) {
+        ((raw_score * 0.4).clamp(0.0, 1.0), Severity::Low, true)
     } else {
         let sev = if jitter_ratio <= 0.15 && samples.len() >= 5 {
             Severity::High
         } else {
             Severity::Medium
         };
-        (raw_score, sev, None)
+        (raw_score, sev, false)
     };
+    Some(BeaconMetrics {
+        span_ms,
+        median_ms,
+        mean_ms,
+        madm_ms,
+        jitter_ratio,
+        size_cv,
+        score,
+        severity,
+        infra_downgraded,
+    })
+}
 
+fn beacon_group_should_evict(
+    key: &BeaconKey,
+    group: &mut BeaconGroup,
+    scratch: &mut BeaconScratch,
+) -> bool {
+    group.samples.sort_by_key(|s| s.0);
+    if compute_beacon_metrics(*key, &group.samples, scratch).is_some() {
+        group.protected = true;
+        false
+    } else {
+        true
+    }
+}
+
+fn evaluate_beacon_samples(
+    key: BeaconKey,
+    samples: &[BeaconSample],
+    source: &str,
+    scratch: &mut BeaconScratch,
+) -> Option<BeaconCandidate> {
+    let metrics = compute_beacon_metrics(key, samples, scratch)?;
     let step = (samples.len() / MAX_BEACON_PULSE_POINTS).max(1);
     let pulses: Vec<BeaconPulse> = samples
         .iter()
@@ -1845,22 +2442,27 @@ fn evaluate_beacon_samples(
             bytes: s.1,
         })
         .collect();
+    let note = if metrics.infra_downgraded {
+        Some("常见基础设施周期协议端口，已降权（不计入端点风险分）".to_string())
+    } else {
+        None
+    };
 
     Some(BeaconCandidate {
-        src_ip: key.0.to_string(),
-        dst_ip: key.1.to_string(),
-        dst_port: key.2,
-        proto: format!("{:?}", key.3),
+        src_ip: key.src.to_string(),
+        dst_ip: key.dst.to_string(),
+        dst_port: key.dst_port,
+        proto: format!("{:?}", key.proto),
         sample_count: samples.len(),
-        span_ms,
-        median_interval_ms: median_ms,
-        mean_interval_ms: mean_ms,
-        madm_ms,
-        jitter_ratio,
-        size_cv,
-        bucket: BeaconBucket::from_median_ms(median_ms),
-        score,
-        severity,
+        span_ms: metrics.span_ms,
+        median_interval_ms: metrics.median_ms,
+        mean_interval_ms: metrics.mean_ms,
+        madm_ms: metrics.madm_ms,
+        jitter_ratio: metrics.jitter_ratio,
+        size_cv: metrics.size_cv,
+        bucket: BeaconBucket::from_median_ms(metrics.median_ms),
+        score: metrics.score,
+        severity: metrics.severity,
         source: source.to_string(),
         sample_stream_id: samples[0].2,
         first_frame: samples[0].3,
@@ -1888,11 +2490,9 @@ pub fn build_storyline(
     clues: &[ClueHit],
 ) -> StorylineReport {
     let mut events = Vec::new();
-    let stream_ips: HashMap<u32, (String, String)> = index
-        .streams
-        .iter()
-        .map(|s| (s.id, (s.src_ip.to_string(), s.dst_ip.to_string())))
-        .collect();
+    // Resolve stream endpoints lazily via O(1) dense/sparse lookup so an
+    // empty storyline never pre-formats IP strings for every stream (FW-30).
+    let mut stream_lookup = StreamLookup::new(index);
 
     let ts_for_frame = |frame_1b: Option<u32>| -> Option<i64> {
         let f = frame_1b?.checked_sub(1)?;
@@ -1981,10 +2581,9 @@ pub fn build_storyline(
                 evidence: format!("{} | {}", wf.category.label(), wf.rule),
             }],
         };
-        let (src, dst) = stream_ips
-            .get(&wf.stream_id)
-            .cloned()
-            .map(|(a, b)| (Some(a), Some(b)))
+        let (src, dst) = stream_lookup
+            .get(wf.stream_id)
+            .map(|st| (Some(st.src_ip.to_string()), Some(st.dst_ip.to_string())))
             .unwrap_or((None, None));
         let frame_1b = wf.frame_number;
         events.push(StorylineEvent {
@@ -2015,10 +2614,9 @@ pub fn build_storyline(
             WebshellConfidence::High => Severity::High,
             WebshellConfidence::Medium => Severity::Medium,
         };
-        let (src, dst) = stream_ips
-            .get(&ws.stream_id)
-            .cloned()
-            .map(|(a, b)| (Some(a), Some(b)))
+        let (src, dst) = stream_lookup
+            .get(ws.stream_id)
+            .map(|st| (Some(st.src_ip.to_string()), Some(st.dst_ip.to_string())))
             .unwrap_or((None, None));
         let mut detail = format!("加密={} 置信度={}", ws.cipher, ws.confidence.label());
         if let Some(ref k) = ws.matched_key {
@@ -2057,10 +2655,9 @@ pub fn build_storyline(
             WebshellConfidence::High => Severity::High,
             WebshellConfidence::Medium => Severity::Medium,
         };
-        let (src, dst) = stream_ips
-            .get(&tn.stream_id)
-            .cloned()
-            .map(|(a, b)| (Some(a), Some(b)))
+        let (src, dst) = stream_lookup
+            .get(tn.stream_id)
+            .map(|st| (Some(st.src_ip.to_string()), Some(st.dst_ip.to_string())))
             .unwrap_or((None, None));
         let (tech_id, tech_name) = match tn.kind {
             crate::webshell::TunnelKind::Suo5
@@ -2095,12 +2692,9 @@ pub fn build_storyline(
     }
 
     for bc in &intel.beacons {
-        let (tech_id, tech_name) = if bc.dst_port == 53 {
+        let (tech_id, tech_name) = if DNS_PORTS.contains(&bc.dst_port) {
             ("T1071.004", "应用层协议：DNS")
-        } else if matches!(
-            bc.dst_port,
-            80 | 443 | 8000 | 8008 | 8080 | 8081 | 8443 | 8888 | 9000 | 9443
-        ) {
+        } else if is_web_service_port(bc.dst_port) {
             ("T1071.001", "应用层协议：Web 协议")
         } else {
             ("T1071", "应用层协议")
@@ -2155,13 +2749,14 @@ pub fn build_storyline(
             .or_else(|| sb.positions.first().and_then(|c| c.frame_number));
         let resolved_sid = sb.stream_id.or_else(|| {
             first_frame
-                .and_then(|f| index.packets.get(f.saturating_sub(1) as usize))
+                .and_then(|f| f.checked_sub(1))
+                .and_then(|idx| index.packets.get(idx as usize))
                 .map(|rec| rec.stream_id)
                 .filter(|&sid| sid != crate::model::NO_STREAM)
         });
         let (src, dst) = resolved_sid
-            .and_then(|sid| stream_ips.get(&sid).cloned())
-            .map(|(a, b)| (Some(a), Some(b)))
+            .and_then(|sid| stream_lookup.get(sid))
+            .map(|st| (Some(st.src_ip.to_string()), Some(st.dst_ip.to_string())))
             .unwrap_or_else(|| (Some(sb.host.clone()), None));
         events.push(StorylineEvent {
             id: 0,
@@ -2262,15 +2857,15 @@ pub fn build_storyline(
         } else {
             Severity::Medium
         };
-        let (src, dst) = stream_ips
-            .get(&art.stream_id)
-            .cloned()
-            .map(|(a, b)| (Some(a), Some(b)))
-            .unwrap_or((None, None));
-        let first_frame = index
-            .streams
-            .get(art.stream_id as usize)
-            .map(|s| s.first_pkt.saturating_add(1));
+        let (src, dst, first_frame) = match stream_lookup.get(art.stream_id) {
+            Some(st) => (
+                Some(st.src_ip.to_string()),
+                Some(st.dst_ip.to_string()),
+                Some(st.first_pkt.saturating_add(1)),
+            ),
+            None => (None, None, None),
+        };
+        let sha_prefix: String = art.sha256.chars().take(12).collect();
         events.push(StorylineEvent {
             id: 0,
             stage: StorylineStage::Clue,
@@ -2278,9 +2873,7 @@ pub fn build_storyline(
             title: format!("可疑提取文件：{} ({:?})", art.filename, art.risks),
             detail: format!(
                 "SHA256={} | {} B | {}",
-                &art.sha256[..art.sha256.len().min(12)],
-                art.size,
-                art.detected_mime
+                sha_prefix, art.size, art.detected_mime
             ),
             src_ip: src,
             dst_ip: dst,
@@ -2361,6 +2954,7 @@ pub fn build_storyline(
     let has_degradation = intel.packet_fallback_skipped
         || intel.beacon_samples_truncated
         || intel.beacon_keys_truncated
+        || intel.beacons_truncated
         || intel.sni_truncated
         || intel.endpoint_accumulator_truncated
         || intel.stream_tracker_truncated
@@ -2414,7 +3008,12 @@ pub fn build_storyline(
         packet_fallback_skipped: intel.packet_fallback_skipped,
         beacon_samples_truncated: intel.beacon_samples_truncated,
         beacon_keys_truncated: intel.beacon_keys_truncated,
+        beacons_truncated: intel.beacons_truncated,
         sni_truncated: intel.sni_truncated,
+        endpoint_accumulator_truncated: intel.endpoint_accumulator_truncated,
+        stream_tracker_truncated: intel.stream_tracker_truncated,
+        scan_accumulator_truncated: intel.scan_accumulator_truncated,
+        tracker_items_truncated: intel.tracker_items_truncated,
     }
 }
 
@@ -2441,7 +3040,7 @@ fn ics_tactic_mapping(tactic: &str) -> (&'static str, String) {
             "破坏过程控制 (Impair Process Control)".to_string(),
         ),
         "impact" => ("TA0105", "影响 (Impact)".to_string()),
-        "credential access" => ("TA0110", "持久化 (Persistence)".to_string()),
+        "credential access" => ("TA0006", "凭据访问 (Credential Access)".to_string()),
         _ => ("", tactic.to_string()),
     }
 }
@@ -2955,17 +3554,20 @@ pub fn extend_storyline_with_m4(
 pub fn render_storyline_markdown(report: &StorylineReport) -> String {
     let mut out = String::new();
     out.push_str("# futilewire 离线攻击线报告\n\n");
-    out.push_str(&format!("- 文件：`{}`\n", report.file));
-    out.push_str(&format!("- 格式：`{}`\n", report.format));
+    out.push_str(&format!("- 文件：`{}`\n", md_escape_cell(&report.file)));
+    out.push_str(&format!("- 格式：`{}`\n", md_escape_cell(&report.format)));
     out.push_str(&format!("- 数据包：{}\n", report.stats.packet_count));
     out.push_str(&format!(
         "- 时长：{:.2} s\n",
         report.stats.duration_ms as f64 / 1000.0
     ));
-    out.push_str(&format!("- 摘要：{}\n\n", report.summary));
+    out.push_str(&format!("- 摘要：{}\n\n", md_escape_cell(&report.summary)));
     let deg_notes = report.degradation_notes();
     if !deg_notes.is_empty() {
-        out.push_str(&format!("> 降级提示：{}。\n\n", deg_notes.join("；")));
+        out.push_str(&format!(
+            "> 降级提示：{}。\n\n",
+            md_escape_cell(&deg_notes.join("；"))
+        ));
     }
 
     if !report.top_endpoints.is_empty() {
@@ -2999,10 +3601,10 @@ pub fn render_storyline_markdown(report: &StorylineReport) -> String {
         for b in &report.beacons {
             out.push_str(&format!(
                 "| `{}` -> `{}:{}` | {} | {} | {:.2}s | {:.3} | {} | {:.2} |\n",
-                b.src_ip,
-                b.dst_ip,
+                md_escape_cell(&b.src_ip),
+                md_escape_cell(&b.dst_ip),
                 b.dst_port,
-                b.proto,
+                md_escape_cell(&b.proto),
                 b.bucket.label(),
                 b.median_interval_ms / 1000.0,
                 b.jitter_ratio,
@@ -3034,7 +3636,10 @@ pub fn render_storyline_markdown(report: &StorylineReport) -> String {
                 "端点/心跳/扫描概览表仅展示 TOP {MAX_STORYLINE_TOP_LIST}"
             ));
         }
-        out.push_str(&format!("> 提示：{}。\n\n", notes.join("；")));
+        out.push_str(&format!(
+            "> 提示：{}。\n\n",
+            md_escape_cell(&notes.join("；"))
+        ));
     }
     if report.events.is_empty() {
         out.push_str("未发现显著攻击或异常事件。\n");
@@ -3052,7 +3657,13 @@ pub fn render_storyline_markdown(report: &StorylineReport) -> String {
                 let tags: Vec<String> = ev
                     .attack_mappings
                     .iter()
-                    .map(|m| format!("{}/{}", m.tactic_id, m.technique_id))
+                    .map(|m| {
+                        format!(
+                            "{}/{}",
+                            md_escape_cell(&m.tactic_id),
+                            md_escape_cell(&m.technique_id)
+                        )
+                    })
                     .collect();
                 format!(" `[ATT&CK: {}]`", tags.join(", "))
             };
@@ -3064,7 +3675,7 @@ pub fn render_storyline_markdown(report: &StorylineReport) -> String {
                 attack_tag,
                 md_escape_cell(&ev.title),
                 loc,
-                ev.source_module,
+                md_escape_cell(&ev.source_module),
                 md_escape_cell(&ev.detail)
             ));
         }
@@ -3208,6 +3819,7 @@ mod tests {
             streams,
             secrets: Vec::new(),
             stats: CaptureStats::default(),
+            capture_identity: None,
         }
     }
 
@@ -3304,6 +3916,7 @@ mod tests {
             streams,
             secrets: Vec::new(),
             stats: CaptureStats::default(),
+            capture_identity: None,
         };
         let intel = analyze_intel(&index, &[], &[], &[], &[], &[], &[], &[]);
         assert_eq!(intel.scans.len(), 1);
@@ -3348,6 +3961,7 @@ mod tests {
             streams,
             secrets: Vec::new(),
             stats: CaptureStats::default(),
+            capture_identity: None,
         }
     }
 
@@ -4694,6 +5308,11 @@ mod tests {
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         let auth = AuthLateralReport {
             groups: vec![AuthGroup {
@@ -4848,6 +5467,11 @@ mod tests {
             beacon_samples_truncated: false,
             beacon_keys_truncated: false,
             sni_truncated: false,
+            beacons_truncated: false,
+            endpoint_accumulator_truncated: false,
+            stream_tracker_truncated: false,
+            scan_accumulator_truncated: false,
+            tracker_items_truncated: false,
         };
         let ics = IcsReport {
             total_anomalies: 1,
